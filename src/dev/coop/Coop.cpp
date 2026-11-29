@@ -233,6 +233,19 @@ void apply_viewport_layout(bool main_camera = true) {
 
 // Online, another player's view hides viewport 0 (update_online_view below); the single view shows it again.
 bool online_hid_main = false;
+// ... and the other players' viewports: sRender::buildDisplayList draws every active viewport with a region, camera or
+// not, in scene order (viewport n is scene 7 - n), so viewport 1 drew an empty full-screen frame over player 3's view
+// (viewport 2) and viewports 1 and 2 over player 4's.
+bool online_hid[kMaxPlayers] = {};
+
+void show_online_hidden(sCamera* s_cam) {
+    for (int v = 1; v < kMaxPlayers; v++) {
+        if (online_hid[v]) {
+            s_cam->viewports[v].mActive = 1;
+            online_hid[v] = false;
+        }
+    }
+}
 
 // The extra players' cameras off their viewports (a viewport without a camera isn't drawn), except viewport `keep` and
 // the detached window's, which keeps its view.
@@ -259,6 +272,7 @@ void apply_single_view() {
         s_cam->viewports[0].mActive = 1;
         online_hid_main = false;
     }
+    show_online_hidden(s_cam);
     clear_extra_views(s_cam, -1);
 }
 
@@ -324,12 +338,20 @@ void update_online_view(sCamera* s_cam) {
         vp.mActive = 1;
         s_cam->viewports[0].mActive = 0;
         online_hid_main = true;
+        const int detached = vpwin::detached_viewport();
+        for (int v = 1; v < kMaxPlayers; v++) {
+            if (v != me && v != detached && s_cam->viewports[v].mActive) {
+                s_cam->viewports[v].mActive = 0;
+                online_hid[v] = true;
+            }
+        }
     } else {
         s_cam->viewports[0].mMode = REGION_FULLSCREEN;
         if (online_hid_main) {
             s_cam->viewports[0].mActive = 1;
             online_hid_main = false;
         }
+        show_online_hidden(s_cam);
     }
 }
 
