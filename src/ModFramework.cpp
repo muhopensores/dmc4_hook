@@ -31,6 +31,7 @@
 #include "sdk/World2Screen.hpp"
 #include "sdk/sMouse.hpp"
 #include "dev/netplay/AllocatorThings.hpp" // TODO(): remove
+#include "sdk/sDevil4Main.hpp"
 
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam);
 //extern IMGUI_IMPL_API void ImGui_ImplWin32_EnableDpiAwareness();
@@ -184,7 +185,8 @@ void ModFramework::on_frame() {
     }
     assert(g_context && "No imgui context!");
 
-    std::chrono::high_resolution_clock::time_point now_time = std::chrono::high_resolution_clock::now();
+    // TODO(deep): make sure nothing broke with sMain->deltaTime instead of our own time counting
+    //std::chrono::high_resolution_clock::time_point now_time = std::chrono::high_resolution_clock::now();
     w2s::dd_update(); // Used in imgui w2s
 
     m_input->update();
@@ -211,7 +213,11 @@ void ModFramework::on_frame() {
     console->draw(m_draw_console);
 
     if (m_error.empty() && m_game_data_initialized) {
-        std::chrono::duration<float, std::milli> delta = now_time - m_prev_time;
+        //std::chrono::duration<float, std::milli> delta = now_time - m_prev_time;
+        static sDevil4Main** const main_ptr = (sDevil4Main**)0x00E5574C;
+        static sDevil4Main* const main = *main_ptr;
+        const float game_dt = ((double)1000.0f / (double)main->mFps) * main->mDeltaTimeNorm;
+        std::chrono::duration<float, std::milli> delta (game_dt);
         m_mods->on_frame(delta);
     }
 
@@ -230,7 +236,7 @@ void ModFramework::on_frame() {
             m_imfont_queue_reload_flag = false;
         }
     }
-    m_prev_time = now_time;
+    //m_prev_time = now_time;
     // w2s::dd_flush(); // d3d9 rendering, commented out because crash on reset
 }
 
