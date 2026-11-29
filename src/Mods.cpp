@@ -1,3 +1,4 @@
+#include "sdk/ConfigFile.hpp"
 #include "Mods.hpp"
 #include "utility/Hash.hpp"
 #include "utility/Locales.hpp"
@@ -249,7 +250,7 @@ std::optional<std::string> Mods::on_initialize(Mod::ModType type) const {
         }
     }
 
-    utility::Config cfg{CONFIG_FILENAME};
+    utility::Config cfg{config_file::name()};
     for (auto& mod : m_mods) {
         if (mod->get_mod_type() != type) {
             continue;
@@ -291,6 +292,8 @@ void Mods::on_config_save() {
         }
     }
 
+    session_settings::keep_own(cfg);   // a guest of an online session saves its own settings, not the host's
+
     ModFramework* framework = g_framework.get();
     framework->get_menu_key_struct()->on_config_save(cfg);
     framework->get_menu_button_struct()->on_config_save(cfg);
@@ -298,7 +301,11 @@ void Mods::on_config_save() {
 
     MutatorRegistry::inst().save_config(cfg);
 
-    if (!cfg.save(CONFIG_FILENAME)) {
+    if (!config_file::writable()) {
+        spdlog::info("Config not saved: a test run reads {} without changing it", config_file::name());
+        return;
+    }
+    if (!cfg.save(config_file::name())) {
         spdlog::info("Failed to save config");
         return;
     }
@@ -345,7 +352,15 @@ void Mods::on_frame(fmilliseconds& dt) {
 void Mods::on_draw_ui(uint32_t hash, int display) {
     auto itr = std::find(m_hash.begin(), m_hash.end(), hash);
     if (itr != m_hash.cend()) {
-        m_mods[std::distance(m_hash.begin(), itr)]->on_gui_frame(display);
+        Mod* mod = m_mods[std::distance(m_hash.begin(), itr)].get();
+        const bool fixed = session_settings::fixed(mod);   // an online session's host settings (session_settings)
+        if (fixed) {
+            ImGui::BeginDisabled();
+        }
+        mod->on_gui_frame(display);
+        if (fixed) {
+            ImGui::EndDisabled();
+        }
     }
     else {
         spdlog::error("Mods::onDrawUI not found in hashindex!");

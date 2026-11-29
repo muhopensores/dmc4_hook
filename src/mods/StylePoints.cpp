@@ -1,4 +1,5 @@
-﻿#include "StylePoints.hpp"
+﻿#include "../sdk/ConfigFile.hpp"
+#include "StylePoints.hpp"
 #include <Config.hpp>
 #include "sdk/Devil4.hpp"
 #include "sdk/aGame.hpp"
@@ -928,14 +929,17 @@ ImVec4 GetTrickColor(float totalScore, float fade) {
 }
 
 void SaveUnlockToConfig() {
+    if (!config_file::writable()) {
+        return;
+    }
     ModFramework* framework = g_framework.get();
     utility::Config cfg{};
-    cfg.load(CONFIG_FILENAME);
+    cfg.load(config_file::name());
     for (const auto& combo : unlocked_combos) {
         std::string configKey = "combo_unlock_" + std::string(combo.name);
         cfg.set<bool>(configKey, combo.unlocked);
     }
-    cfg.save(CONFIG_FILENAME);
+    cfg.save(config_file::name());
 }
 
 static void DrawTrickScores() {

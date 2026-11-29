@@ -418,6 +418,8 @@ set(DEV_SRC
   dev/netplay/SessionCheck.cpp
   dev/netplay/SessionSave.hpp
   dev/netplay/SessionSave.cpp
+  dev/netplay/SessionSettings.hpp
+  dev/netplay/SessionSettings.cpp
   dev/netplay/FramePacer.hpp
   dev/movedef/XmlMove.hpp
   dev/movedef/XmlMove.cpp
@@ -604,6 +606,11 @@ set(SDK_SRC
     sdk/LocalWorld.cpp
     sdk/Rollback.hpp
     sdk/Rollback.cpp
+    sdk/LoadedFiles.hpp
+    sdk/LoadedFiles.cpp
+    sdk/NetInput.hpp
+    sdk/NetInput.cpp
+    sdk/ConfigFile.hpp
     sdk/PresentationRng.hpp
     sdk/PresentationRng.cpp
     sdk/SimView.hpp

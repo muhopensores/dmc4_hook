@@ -5,6 +5,7 @@
 #include "../../sdk/Devil4.hpp"
 #include "../../sdk/MotionRegistry.hpp"
 #include "../../sdk/ArcRows.hpp"
+#include "../../sdk/Rollback.hpp"
 #include "../../mods/GerbShell.hpp"
 #include <algorithm>
 #include <cmath>
@@ -1784,6 +1785,17 @@ std::optional<std::string> install() {
     nero_hit_original = hook_nero_hit->get_original();
 
     motion_registry::reserve("Coop PvP (held Nero)", motion_registry::NERO, kNeroVictimBank);
+    // Rollback netplay: the players' targets are linked into the game's lock-on list, which goes back with the frames
+    // (kept apart, a rewind left the list holding a target of ours that had been cleared since, and the next lock-on
+    // search read its model, null: a crash), and the holds, grab timers, bombs and banks decide what the next frames do.
+    rollback::add_range("Coop PvP lock-on targets", lock_targets, sizeof lock_targets);
+    rollback::add_range("Coop PvP holds", victims, sizeof victims);
+    rollback::add_range("Coop PvP grabbed", was_grabbed, sizeof was_grabbed);
+    rollback::add_range("Coop PvP grab grace", grace_left, sizeof grace_left);
+    rollback::add_range("Coop PvP grab window", window_left, sizeof window_left);
+    rollback::add_range("Coop PvP bombs", bombs, sizeof bombs);
+    rollback::add_range("Coop PvP next bomb", &bomb_next, sizeof bomb_next);
+    rollback::add_range("Coop PvP victim banks", victim_bank, sizeof victim_bank);
     return std::nullopt;
 }
 
@@ -1821,9 +1833,15 @@ void victims_tick() {
     }
 }
 
-void tick() {
+void sim_tick() {
     lock_tick();
     victims_tick();
+}
+
+void tick() {
+    if (!Coop::mod_enabled) {
+        sim_tick();   // Coop's tick doesn't run: the players' targets leave the list, the holds end
+    }
     if (active()) {
         if (!rows.arc && !rows_tried) {
             rows_tried = true;

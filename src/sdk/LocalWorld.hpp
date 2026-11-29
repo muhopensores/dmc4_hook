@@ -50,10 +50,14 @@ struct Scope {
     bool ok;                // false: the local heap couldn't be made, nothing was swapped
 };
 
+bool in_scope();            // a Scope is open on this thread
 void tick();                // the local line's three passes; called once per forward tick
 // Presentation code that allocates from the synced heaps itself, every frame, outside any Scope (the GPU particles in the
 // frame's prelude): allocations returning into these ranges are made in the local heap too.
 void route_code(uintptr_t begin, uintptr_t end);
+// Inside a routed range: code whose allocations stay on the heap they were asked from (the classes' newInstance of units
+// the synced world creates and links: a unit in the local heap on a synced line outlived every rewind).
+void keep_code(uintptr_t begin, uintptr_t end);
 bool contains(uintptr_t p); // inside the local heap
 uintptr_t allocator();      // the local heap's MtHeapAllocator, 0 before it exists
 

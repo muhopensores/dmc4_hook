@@ -1,5 +1,6 @@
 #include "XmlMove.hpp"
 #include "../../sdk/Enums_Internal.hpp"   // CANCEL_NO
+#include "../../sdk/LoadedFiles.hpp"
 #include <pugixml.hpp>
 #include <spdlog/spdlog.h>
 #include <algorithm>
@@ -180,6 +181,7 @@ bool load(const char* path, File& out) {
         spdlog::error("MoveDef: {} : {} (offset {})", path, res.description(), res.offset);
         return false;
     }
+    loaded_files::note(path);
     if (!doc.document_element()) {      // comments only (the panel's example.xml until its move is taken out of the comment)
         spdlog::info("MoveDef: {} holds only comments, skipped", path);
         return false;

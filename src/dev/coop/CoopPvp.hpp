@@ -65,6 +65,7 @@ inline constexpr int flinch[3][5] = {{-1, -1, 3, 2, 1}, {-1, -1, -1, 3, 2}, {-1,
 inline constexpr int blow[3][5]   = {{-1, -1, -1, 2, 1}, {-1, -1, -1, 3, 1}, {-1, -1, -1, 2, 1}};
 
 std::optional<std::string> install();   // the hooks; an error text on failure
+void sim_tick();                        // each game tick (Coop's tick, re-simulated ones too): the players' targets, the holds
 void tick();                            // game thread, once a frame: the em_dante rows in while PvP hits is on
 void retry();                           // try loading them again (PvP toggled)
 void stage_end();

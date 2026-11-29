@@ -498,6 +498,10 @@ void save_carry() {
             carry[i] = {true, field(pl, kHp), field(pl, kDt)};
         }
     }
+    if (test_switch("DMC4_TEST_CARRY_SKEW")) {
+        spdlog::info("Coop: carry saved: player 1 {} ({} HP), player 2 {} ({} HP)", carry[0].saved, carry[0].hp,
+            carry[1].saved, carry[1].hp);
+    }
 }
 
 void apply_carry() {
@@ -516,6 +520,9 @@ void apply_carry() {
         field(pl, kHp) = std::clamp(carry[i].hp + d_hp, 1.0f, field(pl, kHpMax));
         field(pl, kDt) = std::clamp(carry[i].dt + d_dt, 0.0f, field(pl, kDtMax));
         carry[i].saved = false;
+        if (test_switch("DMC4_TEST_CARRY_SKEW")) {
+            spdlog::info("Coop: carry applied: player {} gets {} HP", i + 1, field(pl, kHp));
+        }
     }
     if (!waiting) {
         carry[0].saved = false;
@@ -756,6 +763,7 @@ void coop_sim_tick() {
         extra |= players[i].unit != 0;
     }
     coop_context::game_tick(extra);
+    coop_pvp::sim_tick();
 }
 
 bool sim_ticked_at_site = false;   // this frame's coop_sim_tick ran at the pad tick site: TICK_START leaves it
@@ -1295,6 +1303,18 @@ void coop::place_for_session() {
     place_side_by_side();
 }
 
+void coop::forget_carry() {
+    if (test_switch("DMC4_TEST_CARRY_SKEW")) {
+        spdlog::info("Coop: the run starts, carry {}", test_switch("DMC4_TEST_KEEP_CARRY") ? "kept" : "forgotten");
+    }
+    if (test_switch("DMC4_TEST_KEEP_CARRY")) {
+        return;   // test switch: the carry stays (the A / B of DMC4_TEST_CARRY_SKEW)
+    }
+    for (Carry& c : carry) {
+        c = Carry{};
+    }
+}
+
 void Coop::toggle(bool enable) {
     if (enable) {
         devil4_sdk::get_stuff_from_files((MtDTI*)0x00EAD4A0, "rom\\player\\uPlayerNero",
@@ -1560,7 +1580,8 @@ void Coop::on_gui_frame(int display) {
         help_marker(_("Players 2-4 feel their own hits on their own pad. Player 1's rumble is the game's"));
     }
 
-    if (from_host) {
+    const bool run_fixed = coop_online::rules_fixed();
+    if (from_host || run_fixed) {
         ImGui::BeginDisabled();
     }
     ImGui::Checkbox(_("Players push each other"), &coop_pvp::push);
@@ -1587,10 +1608,14 @@ void Coop::on_gui_frame(int display) {
                       "would"));
         ImGui::Unindent(lineIndent);
     }
-    if (from_host) {
+    if (from_host || run_fixed) {
         ImGui::EndDisabled();
         ImGui::SameLine();
-        ImGui::TextDisabled(_("(player 1's)"));
+        ImGui::TextDisabled(from_host ? _("(player 1's)") : _("(fixed during the run)"));
+        ImGui::SameLine();
+        help_marker(from_host ? _("Online, the host's rules: every machine simulates every player, so they play by the same")
+                              : _("Online, the rules can't change during a run played together: every machine would take "
+                                  "the change on another frame. Change them in the Mission Menu"));
     }
     if (coop_pvp::hits && !coop_pvp::grabs_ready()) {
         ImGui::SameLine();
@@ -1684,6 +1709,16 @@ void Coop::on_stage_start() {
 
 void Coop::on_stage_end() {
     save_carry();   // the players are still alive here
+    // test switch DMC4_TEST_CARRY_SKEW=<hp>: players 2-4's kept HP lowered by it on this machine, as when its run ended at
+    // another moment than the others'
+    if (const char* skew = test_switch("DMC4_TEST_CARRY_SKEW")) {
+        for (int i = 1; i < kMaxPlayers; i++) {
+            if (carry[i].saved) {
+                carry[i].hp -= (float)std::atof(skew);
+                spdlog::info("Coop: test carry skew, player {} keeps {} HP", i + 1, carry[i].hp);
+            }
+        }
+    }
     coop_pvp::stage_end();
     // aRoom::cleanRoom is about to free the extra cameras: sCamera must not keep them. The screens after the mission
     // (results, shop) draw in view 0, which goes back to the whole screen.

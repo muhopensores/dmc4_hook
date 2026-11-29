@@ -5,6 +5,7 @@
 #include "sdk/MtString.hpp"
 #include "sdk/MtThread.hpp"
 #include "sdk/cSystem.hpp"
+#include "sdk/LoadedFiles.hpp"
 
 #include "Windows.h"
 
@@ -301,6 +302,7 @@ void __stdcall wew(MtDTI* dti, char* path) {
         if (!(strcmp(key,"sys")==0||strcmp(key,"mov")==0||strcmp(key,"rom")==0 ||strcmp(key,"id\\") == 0)) // new
             if (ArcInit)
                 exists=true;
+        loaded_files::note(buf);   // online, the machines compare what they play with
         s_devil4_resource->m_optimize_enable = false;
         s_devil4_resource->m_build_complete = false;
         // really_unsafe_string_write(path);

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <charconv>
 #include <map>
 #include <optional>
 #include <exception>
@@ -75,7 +76,15 @@ namespace utility {
         // set method for arithmetic types.
         template <typename T>
         void set(const std::string& key, typename std::enable_if_t<is_arithmetic_not_bool_v<T>, T> value) {
-            set(key, std::to_string(value));
+            if constexpr (std::is_floating_point_v<T>) {
+                // the shortest text that reads back as the same value (to_string keeps 6 decimals): what is loaded again,
+                // or loaded on another machine (an online session's host settings), is the value in memory
+                char text[64];
+                const auto res = std::to_chars(text, text + sizeof text, value);
+                set(key, std::string(text, res.ptr));
+            } else {
+                set(key, std::to_string(value));
+            }
         }
 
         // set method for boolean types.

@@ -420,6 +420,36 @@ static bool read_unit_vtable(const cUnit* unit, uintptr_t& vtable)
     }
 }
 
+// The enemy line also holds units that aren't fighting enemies: uEm015Ctrl (a uEnemy of 0x15D0 bytes), an em015 group's
+// controller, sits at a player's feet with the group's ID. Read at uEnemy's offsets (up to the battle flag 0x28D6, the
+// lock-on target 0x1D80) and at its ID's damage block and collision manager, it gave words past its end (the next heap
+// block: each machine's own) and its command timer at 0x1500, which a per-machine heap test kept on one machine and
+// zeroed on the other: the checksum split from f0 and at every one of its commands (Bloody Palace 79), and a resync
+// wrote the host's words into it. The snapshot takes enemies (uEnemy) big enough for every field it reads, and the boss
+// Dante (a uPlayer on that line); the heaps' rollback covers the rest.
+constexpr uintptr_t kEnemyDti = 0xE596C8;       // uEnemy::DTI
+constexpr uintptr_t kDanteBossDti = 0xE5A420;   // uPlayerDanteBoss::DTI
+constexpr uint32_t kEnemyFieldsEnd = (uint32_t)kBattleFlagOffset + 1;   // the furthest field the snapshot reads
+static bool snapshot_enemy(cUnit* unit)
+{
+    uintptr_t vtable = 0;
+    if (!read_unit_vtable(unit, vtable) || !vtable) {
+        return false;
+    }
+    using GetDti = uintptr_t(__fastcall*)(cUnit*, uintptr_t);
+    const uintptr_t own = ((GetDti)*(const uintptr_t*)(vtable + 0x10))(unit, 0);   // MtObject vtable +0x10: getDTI
+    if (!own || (*(const uint32_t*)(own + 0x18) & 0xFFFFFFu) < kEnemyFieldsEnd) {   // MtDTI +0x18: the class size
+        return false;
+    }
+    uintptr_t dti = own;
+    for (int depth = 0; dti && depth < 32; ++depth, dti = *(const uintptr_t*)(dti + 0x10)) {   // MtDTI +0x10: the parent
+        if (dti == kEnemyDti || dti == kDanteBossDti) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static bool is_player_unit(cUnit* unit)
 {
     uintptr_t vtable = 0;
@@ -1913,6 +1943,9 @@ bool capture_battle(sDevil4Main* main, uint64_t sim_time_us, BattleSnapshot& out
     walked = 0;
     for (cUnit* unit = (cUnit*)unit_system->mMoveLine[kLineEnemy].mTop;
         unit && walked < kMaxLineWalk; unit = unit->mp_next_unit, ++walked) {
+        if (!snapshot_enemy(unit)) {
+            continue;
+        }
         if (out.enemy_count >= kMaxEnemies) {
             reason = "more enemies on the line than the snapshot holds";
             return false;
@@ -1968,7 +2001,7 @@ bool restore_battle(sDevil4Main* main, const BattleSnapshot& snap, uint64_t& sim
     }
     walked = 0;
     for (cUnit* unit = enemy_line; unit && walked < kMaxLineWalk; unit = unit->mp_next_unit, ++walked) {
-        ++enemies_seen;
+        enemies_seen += snapshot_enemy(unit) ? 1 : 0;
     }
     if (players_seen != snap.player_count || enemies_seen != snap.enemy_count) {
         reason = "unit counts changed since the state was saved";
@@ -1999,6 +2032,9 @@ bool restore_battle(sDevil4Main* main, const BattleSnapshot& snap, uint64_t& sim
     index = 0;
     for (cUnit* unit = enemy_line; unit && walked < kMaxLineWalk && index < snap.enemy_count;
         unit = unit->mp_next_unit, ++walked) {
+        if (!snapshot_enemy(unit)) {
+            continue;
+        }
         const EnemyState& enemy = snap.enemies[index];
         if (enemy.id != (int32_t)((uEnemy_Old*)unit)->ID) {
             reason = "enemy line order changed since the state was saved";
@@ -2042,7 +2078,9 @@ bool restore_battle(sDevil4Main* main, const BattleSnapshot& snap, uint64_t& sim
     index = 0;
     for (cUnit* unit = enemy_line; unit && walked < kMaxLineWalk && index < snap.enemy_count;
         unit = unit->mp_next_unit, ++walked) {
-        apply_enemy((uEnemy_Old*)unit, snap.enemies[index++]);
+        if (snapshot_enemy(unit)) {
+            apply_enemy((uEnemy_Old*)unit, snap.enemies[index++]);
+        }
     }
     // the parts where this machine has each one's unit; a shell only one machine has stays as it is (test switch
     // DMC4_NO_PART_APPLY: compared only, never written)

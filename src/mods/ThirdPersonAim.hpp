@@ -96,6 +96,6 @@ public:
     void on_gui_frame(int display) override;
 
 private:
-    std::unique_ptr<FunctionHook> hook_sync, hook_lock, hook_turn, hook_cmd, hook_pre, hook_post, hook_ext_setup, hook_ext_dtor;
+    std::unique_ptr<FunctionHook> hook_sync, hook_lock, hook_turn, hook_cmd, hook_pre, hook_post, hook_ext_setup, hook_ext_dtor, hook_model;
     std::unique_ptr<Patch> patch_player, patch_rail[6];
 };

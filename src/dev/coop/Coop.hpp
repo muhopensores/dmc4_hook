@@ -47,6 +47,9 @@ constexpr uintptr_t kControlNumber = 0x1405;
 
 // Netplay, before a session's first save: the players side by side, the same on every machine (Coop.cpp).
 void place_for_session();
+// Online, a run played together starts: players 2-4 start from player 1's HP and Devil Trigger, as on every machine.
+// What each machine kept from its own last stage (the carry) differs: the runs before ended at another moment on each.
+void forget_carry();
 
 } // namespace coop
 

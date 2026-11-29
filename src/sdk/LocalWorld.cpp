@@ -190,6 +190,8 @@ struct CodeRange {
 };
 CodeRange g_routes[8];
 int g_route_count = 0;
+CodeRange g_keeps[16];
+int g_keep_count = 0;
 std::atomic<uint32_t> g_routed{0};
 
 bool routed_heap(uintptr_t heap)
@@ -226,6 +228,13 @@ void* __fastcall alloc_detour(uintptr_t self, void*, size_t size, int align)
         const uintptr_t from = (uintptr_t)_ReturnAddress();
         for (int i = 0; i < g_route_count; ++i) {
             if (from >= g_routes[i].begin && from < g_routes[i].end && routed_heap(self)) {
+                bool keep = false;
+                for (int k = 0; k < g_keep_count && !keep; ++k) {
+                    keep = from >= g_keeps[k].begin && from < g_keeps[k].end;
+                }
+                if (keep) {
+                    break;
+                }
                 g_routed.fetch_add(1, std::memory_order_relaxed);
                 self = g_local;
                 break;
@@ -377,6 +386,13 @@ void route_code(uintptr_t begin, uintptr_t end)
     }
 }
 
+void keep_code(uintptr_t begin, uintptr_t end)
+{
+    if (g_keep_count < 16) {
+        g_keeps[g_keep_count++] = {begin, end};
+    }
+}
+
 void set_zero_fill(bool on)
 {
     g_zero_fill.store(on, std::memory_order_relaxed);
@@ -398,6 +414,11 @@ void set_enabled(bool on)
 bool enabled()
 {
     return g_enabled;
+}
+
+bool in_scope()
+{
+    return g_depth > 0 && GetCurrentThreadId() == g_scope_thread;
 }
 
 Scope::Scope() : ok(false)

@@ -1,3 +1,4 @@
+#include <cstring>
 #include "DebugServer.hpp"
 #include "Server.hpp"
 #include "Tools.hpp"
@@ -13,6 +14,21 @@ bool DebugServer::dev_tools_at_start = false;
 namespace {
 
 std::string g_error;
+bool g_cfg_enabled = false;   // the cfg's debug_server_enabled
+// test switch DMC4_DEBUG_SERVER: on, with Dev tools, whatever the cfg says (test instances); the cfg keeps its own values
+bool forced()
+{
+    static const char* const v = test_switch("DMC4_DEBUG_SERVER");
+    static const bool on = v != nullptr && std::strcmp(v, "0") != 0;
+    return on;
+}
+
+bool forced_off()   // test switch DMC4_DEBUG_SERVER=0: off whatever the cfg says (a second instance on the same port)
+{
+    static const char* const v = test_switch("DMC4_DEBUG_SERVER");
+    static const bool off = v != nullptr && std::strcmp(v, "0") == 0;
+    return off;
+}
 
 void drain_jobs(void*) {
     debug_server::sdl_frame();       // load_gen first, so this frame's jobs see the new one
@@ -51,15 +67,16 @@ void DebugServer::on_frame(fmilliseconds&) { debug_server::screenshot_present();
 
 void DebugServer::on_config_load(const utility::Config& cfg) {
     server_port = cfg.get<int>("debug_server_port").value_or(13350);
-    mod_enabled = cfg.get<bool>("debug_server_enabled").value_or(false);
+    g_cfg_enabled = cfg.get<bool>("debug_server_enabled").value_or(false);
+    mod_enabled = (g_cfg_enabled || forced()) && !forced_off();
     dev_tools_at_start = cfg.get<bool>("debug_server_dev_tools").value_or(false);
-    debug_server::set_dev_tools(dev_tools_at_start);
+    debug_server::set_dev_tools(dev_tools_at_start || forced());
     if (mod_enabled) apply(true);
 }
 
 void DebugServer::on_config_save(utility::Config& cfg) {
     cfg.set<int>("debug_server_port", server_port);
-    cfg.set<bool>("debug_server_enabled", mod_enabled);
+    cfg.set<bool>("debug_server_enabled", forced() || forced_off() ? g_cfg_enabled : mod_enabled);
     cfg.set<bool>("debug_server_dev_tools", dev_tools_at_start);   // the cfg's choice, not this session's checkbox
 }
 
