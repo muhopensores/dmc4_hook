@@ -104,9 +104,11 @@ struct Start {
     int16_t mission = 1;
     int16_t floor = 1;
     uint8_t character = 6;    // player 1's, the menu's (0-3 Dante, 4-7 Nero)
-    uint8_t spare = 0;
+    uint8_t rules = 0;        // the co-op rules as the host had them (kStart* bits): the whole run plays by them
     uint8_t characters[4] = {};   // players 2-4's (co-op: 0 Nero, 1 Dante) as the host had them: the whole run spawns them so
 };
+constexpr uint8_t kStartRules = 0x80, kStartPush = 0x01, kStartHits = 0x02, kStartPlayersFirst = 0x04,
+                  kStartDtFromPlayers = 0x08;
 void start(const Start& s);     // host: sent until every other machine confirms it
 bool start_confirmed();         // host: every machine has it
 bool take_start(Start& out);    // the others: the host's start, once

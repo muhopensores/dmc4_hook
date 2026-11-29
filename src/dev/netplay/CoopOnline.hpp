@@ -27,6 +27,7 @@ namespace coop_online {
 bool online();                      // the panel's Online mode (netplay's online component)
 void set_online(bool on);           // off: leaves the lobby and the session
 bool rules_from_host();             // online, this machine isn't player 1: the players and rules are the host's
+bool rules_fixed();                 // online, a run played together is going: the rules stay as it started
 int local_player();                 // the player this machine plays online (0 otherwise)
 bool session_armed();               // online: the next stage load starts a session (the host started it for everyone)
 const char* player_status(int player);   // "this machine", "waiting", "connected, in a stage", ...

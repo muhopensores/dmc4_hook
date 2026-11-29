@@ -1,5 +1,6 @@
 #include "ModelExtension.hpp"
 #include "../../sdk/PresentationRng.hpp"
+#include "../../sdk/LoadedFiles.hpp"
 #include "../../sdk/CnsChain.hpp"
 #include "../../sdk/ChainLink.hpp"
 #include "../../sdk/ChainSolver.hpp"
@@ -1388,6 +1389,7 @@ void reload() {
             pugi::xml_document doc;
             const pugi::xml_parse_result res = doc.load_file(f.c_str());
             if (!res) { spdlog::warn("ModelExtension: {}: {} (offset {})", name, res.description(), (long long)res.offset); continue; }
+            loaded_files::note(f);
             const pugi::xml_node root = doc.child("extensions");
             if (!root) { spdlog::warn("ModelExtension: {}: no <extensions> root", name); continue; }
             for (const pugi::xml_node m : root.children("model")) {

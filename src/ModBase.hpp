@@ -37,7 +37,7 @@ public:
 
     static void help_marker(const char* desc) {
         ImGui::TextDisabled("(?)");
-        if (ImGui::IsItemHovered())
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
         {
             ImGui::BeginTooltip();
             ImGui::PushTextWrapPos(ImGui::GetFontSize() * 35.0f);

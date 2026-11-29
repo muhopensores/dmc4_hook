@@ -5,6 +5,7 @@
 #include "../sdk/Devil4.hpp"
 #include "../sdk/InputCommand.hpp"
 #include "../sdk/Players.hpp"
+#include "../sdk/NetInput.hpp"
 #include "../sdk/MoveRegistry.hpp"
 #include "../sdk/MotionRegistry.hpp"
 #include "../sdk/CtnScript.hpp"
@@ -367,6 +368,12 @@ static int      g_capture = -1;                  // the row whose trigger is bei
 static uint32_t g_capture_bits = 0;              // pad capture: the buttons pressed together so far
 
 static bool keyboard_allowed() { return !g_framework->m_draw_ui && GetForegroundWindow() == g_framework->get_window_handle(); }
+// A row's keyboard key on this machine; read through net_input, so online it is the player's at that player's machine.
+int g_key_bit[2] = {-1, -1};
+bool key_sample(int row) {
+    const CustomInput& ci = custom_input[row];
+    return ci.source == SRC_KEY && ci.bits && keyboard_allowed() && (GetAsyncKeyState((int)ci.bits) & 0x8000) != 0;
+}
 
 // getLockOnTarget (vtbl 170, thiscall (this, a2, a3, exclude), retn 0Ch) as the game's lever check asks it: (0, 0, 0)
 static uintptr_t lock_target(uintptr_t pl) {
@@ -430,7 +437,7 @@ void custom_tick(uintptr_t pl) {
             pressed = held && !s.custom_held[i];
             break;
         case SRC_KEY:
-            held = player_info::has_keyboard(pl) && keyboard_allowed() && (GetAsyncKeyState((int)ci.bits) & 0x8000) != 0;
+            held = net_input::held(pl, g_key_bit[i]);
             pressed = held && !s.custom_held[i];
             break;
         default: break;
@@ -525,6 +532,9 @@ static void input_editor(int row, const char* title) {
 using namespace gerb;
 
 std::optional<std::string> Gerb::on_initialize() {
+    for (int i = 0; i < 2; ++i) {
+        gerb::g_key_bit[i] = net_input::add_key("Gerb", &gerb::key_sample, i);
+    }
     rollback::add_range("Gerb jumps", gerb::g_jumps, sizeof gerb::g_jumps);   // rollback netplay: goes with the frames
     // the built cancel scripts too: a player's script manager points into them, and a later jump rebuilds the bytes
     rollback::add_range("Gerb cancel scripts", gerb::g_cancel_scripts, sizeof gerb::g_cancel_scripts);

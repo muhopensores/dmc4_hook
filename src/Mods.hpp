@@ -2,6 +2,7 @@
 
 //#define PUBLIC_BUILD
 #include "Mod.hpp"
+#include "dev/netplay/SessionSettings.hpp"
 
 // Default index for a mod type; -1 means "not in the list", caught at runtime by on_draw_ui's guard.
 namespace mod_index {
@@ -49,5 +50,13 @@ template <typename ModDerived> void Mods::on_draw_ui(int display) {
         }
         return;
     }
+    // an online session's host settings: greyed while they can't change (session_settings)
+    const bool fixed = session_settings::fixed(m_mods[index].get());
+    if (fixed) {
+        ImGui::BeginDisabled();
+    }
     static_cast<ModDerived*>(m_mods[index].get())->ModDerived::on_gui_frame(display);
+    if (fixed) {
+        ImGui::EndDisabled();
+    }
 }

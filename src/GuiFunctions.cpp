@@ -15,6 +15,7 @@
 #ifndef PUBLIC_BUILD
 #include "dev/shader_file.hpp"
 #include "utility/LargeAddress.hpp"
+#include "dev/netplay/SessionSettings.hpp"
 #endif
 
 #include <shlobj.h>
@@ -207,7 +208,7 @@ namespace gui {
     // helpmarker function, to avoid typing it every time in the gui section
     void help_marker(const char* desc) {
         ImGui::TextDisabled("(?)");
-        if (ImGui::IsItemHovered()) {
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
             ImGui::BeginTooltip();
             ImGui::PushTextWrapPos(ImGui::GetFontSize() * 35.0f);
             ImGui::TextUnformatted(desc);
@@ -284,6 +285,7 @@ namespace gui {
             pmods->on_config_save();
         }
         draw_large_address_notice();
+        session_settings::draw_notice();
 
         if (ImGui::BeginTabBar("Trainer", ImGuiTabBarFlags_FittingPolicyScroll)) {
             uiHeight = ImGui::GetCursorPosY();

@@ -2,6 +2,7 @@
 #include "../sdk/NeroStand.hpp"
 #include "../sdk/InputCommand.hpp"
 #include "../sdk/Players.hpp"
+#include "../sdk/NetInput.hpp"
 #include "../sdk/Devil4.hpp"
 #include "../sdk/StringData.hpp"
 #include "../sdk/MotionRegistry.hpp"
@@ -217,10 +218,13 @@ void build_commands() {
 
 // The trigger: down now; the press edge comes from the state's last tick.
 bool keyboard_allowed() { return !g_framework->m_draw_ui && GetForegroundWindow() == g_framework->get_window_handle(); }
+// The trigger key on this machine; read through net_input, so online it is the player's at that player's machine.
+int g_key_bit = -1;
+bool key_sample(int) { return trigger_key != 0 && keyboard_allowed() && (GetAsyncKeyState(trigger_key) & 0x8000) != 0; }
 bool input_down(uintptr_t pl, int source, int pad, int key, int game) {
     switch (source) {
     case TRIG_PAD:  return pad != 0 && (at<uint32_t>(pl, kPadBtnOn) & (uint32_t)pad) == (uint32_t)pad;
-    case TRIG_KEY:  return key != 0 && player_info::has_keyboard(pl) && keyboard_allowed() && (GetAsyncKeyState(key) & 0x8000) != 0;
+    case TRIG_KEY:  return key != 0 && key == trigger_key && net_input::held(pl, g_key_bit);
     case TRIG_GAME: return game != 0 && (at<uint32_t>(pl, pl::mBtnOn) & (uint32_t)game) != 0;
     default: return false;
     }
@@ -913,6 +917,7 @@ void GuardianDevil::toggle(bool enable) {
 }
 
 std::optional<std::string> GuardianDevil::on_initialize() {
+    g_key_bit = net_input::add_key("GuardianDevil", &key_sample);
     rollback::add_range("GuardianDevil states", guardian_devil::g_states, sizeof guardian_devil::g_states);   // rollback netplay
     rollback::add_range("GuardianDevil guard pick", &guardian_devil::g_guard_rng, sizeof guardian_devil::g_guard_rng);
     using namespace input_commands;

@@ -9,6 +9,10 @@
 #include "../sdk/Enums_Internal.hpp" // MC_UPPER / MC_AIM
 #include "../sdk/Players.hpp"        // who is a player, who has the keyboard (the mouse goes with it), the players' views
 #include "../sdk/PlayerExt.hpp"      // each player's aim (UPlayerExt::tps)
+#include "../sdk/FrameHooks.hpp"     // netplay runs the ticks: the camera's aim is kept apart (view_of)
+#include "../sdk/NetInput.hpp"       // online, the aim the ticks use comes with each player's input
+#include "../sdk/TestSwitch.hpp"
+#include <cstdio>
 #include <Windows.h>
 #include <algorithm>
 #include <cmath>
@@ -81,8 +85,10 @@ TpsAim* aim_of(uintptr_t pl) {
     return e ? &e->tps : nullptr;
 }
 inline glm::vec3 vec_of(const float* f) { return glm::vec3(f[0], f[1], f[2]); }
-// the mouse (and its buttons) belong to the player with the keyboard
+// the mouse (and its buttons) belong to the player with the keyboard; mouse_here: this machine's mouse moves this
+// player's camera (online: this machine's player)
 inline bool mouse_of(uintptr_t pl) { return use_mouse && player_info::has_keyboard(pl); }
+inline bool mouse_here(uintptr_t pl) { return use_mouse && net_input::devices(pl); }
 
 // Strafe speed: the pose walk is the game's slow lock-on walk. Its velocity (mVel +0xEC0 x / +0xEC8 z) is scaled in the
 // post-action tick (after the walk set it, before moveMotion moves the player by it) and divided back in the next
@@ -142,10 +148,28 @@ alignas(16) uint8_t g_turn[0x60] = {};
 uint32_t g_frame = 0;                    // rendered frames (on_frame): a camera turns by the mouse / stick once per frame
 
 
+// Test switch DMC4_TEST_TPS_AIM=<every>:<frames>: this machine's player aims <frames> of every <every> rendered frames,
+// firing in the second half of each, with the game window in front or not.
+struct TestAim { int every = 0, frames = 0; };
+const TestAim& test_aim() {
+    static const TestAim t = [] {
+        TestAim out;
+        if (const char* v = test_switch("DMC4_TEST_TPS_AIM")) sscanf_s(v, "%d:%d", &out.every, &out.frames);
+        return out;
+    }();
+    return t;
+}
+int test_aim_phase(uintptr_t pl) {   // 0 not aiming, 1 aiming, 2 aiming and firing
+    const TestAim& t = test_aim();
+    if (t.every <= 0 || !net_input::devices(pl)) return 0;
+    const int f = (int)(g_frame % (uint32_t)t.every);
+    return f >= t.frames ? 0 : f * 2 >= t.frames ? 2 : 1;
+}
+
 // the mouse counts with the game in front, unpaused and the dmc4_hook menu closed
 bool aim_allowed() {
     if (!mod_enabled || devil4_sdk::is_paused() || g_framework->m_draw_ui) return false;
-    return GetForegroundWindow() == g_framework->get_window_handle();
+    return test_aim().every > 0 || GetForegroundWindow() == g_framework->get_window_handle();
 }
 
 // The gamepad, from the game's own pad state (mPeripheral +0x1370, any pad the game reads): the buttons held
@@ -157,21 +181,48 @@ bool pad_combo_held(uintptr_t pl) {
     return pl && pad_combo && (at<uint32_t>(pl, kPadBtnOn) & pad_combo) == pad_combo;
 }
 
+constexpr float kPi = 3.14159265f;
+inline float clampf(float v, float lo, float hi) { return v < lo ? lo : v > hi ? hi : v; }
+inline float wrap_pi(float a) { while (a > kPi) a -= 2.0f * kPi; while (a < -kPi) a += 2.0f * kPi; return a; }
+
 // once per camera frame: held = the right button (the keyboard's player) or the pad combination (his own pad) down;
 // toggle = each press flips it (kept through a pause / the menu)
-bool aim_button(uintptr_t pl, TpsAim& s) {
+bool aim_button(uintptr_t pl, uint8_t& toggled, uint8_t& button_last) {
     const bool allowed = aim_allowed();
-    const bool down = allowed && ((mouse_of(pl) && (GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0) || (use_pad && pad_combo_held(pl)));
-    const bool pressed = down && !s.button_last;
-    s.button_last = down;
+    const bool down = allowed && (test_aim_phase(pl) != 0 || (mouse_here(pl) && (GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0) ||
+                                  (use_pad && pad_combo_held(pl)));
+    const bool pressed = down && !button_last;
+    button_last = down;
     if (!toggle_aim) return down;
-    if (pressed) s.toggled = !s.toggled;
-    return allowed && s.toggled;
+    if (pressed) toggled = !toggled;
+    return allowed && toggled;
 }
 
 // aiming right now: his gameplay camera aimed within the last 100 ms (a cutscene camera isn't one of them, and then
-// nothing aims) and the inputs still count
-bool aiming(const TpsAim* s) { return s && s->was_aiming && aim_allowed() && GetTickCount64() - s->cam_ms < 100; }
+// nothing aims) and the inputs still count. Under netplay the tick's (take_recorded_aim: from his input).
+bool aiming(const TpsAim* s) {
+    if (frame_hooks::ticks_driven()) return s && mod_enabled && s->was_aiming;
+    return s && s->was_aiming && aim_allowed() && GetTickCount64() - s->cam_ms < 100;
+}
+
+// What the ticks aim with (the turns, the shots, the virtual lock-on, the spine, the charge): the aim as it is now
+// (offline his camera's, aim_apply; under netplay the tick's from his input) and his gun button.
+struct Sim {
+    bool aiming = false;
+    bool fire = false;           // the left mouse button: the gun
+    float yaw = 0.0f;            // his aim's yaw (the stick turns with it)
+    float aim[3] = {};           // the aim point
+};
+Sim sim_of(uintptr_t pl, const TpsAim& s) {
+    Sim out;
+    out.aiming = aiming(&s);
+    net_input::Aim a;
+    if (net_input::aim(pl, a)) out.fire = out.aiming && a.fire != 0;
+    else out.fire = out.aiming && mouse_of(pl) && (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
+    out.yaw = s.yaw;
+    std::memcpy(out.aim, s.aim, sizeof out.aim);
+    return out;
+}
 
 void mouse_delta(int& dx, int& dy) {
     dx = dy = 0;
@@ -183,7 +234,103 @@ void mouse_delta(int& dx, int& dy) {
     dy = *(int*)(mouse + kMouseDy);
 }
 
-void hand_target(uintptr_t pl, TpsAim& s) {     // the bullets read it; updatePtr drops it (no live parent) between ticks
+// One frame's turn of an aim: this machine's mouse (when it is this player's) and his right stick (degrees per frame,
+// scaled past the dead zone); `read` false keeps the aim, only clamped.
+void turn_aim(uintptr_t pl, float& yaw, float& pitch, bool read) {
+    int dx = 0, dy = 0;
+    float pad_yaw = 0.0f, pad_pitch = 0.0f;
+    if (read) {
+        if (mouse_here(pl)) mouse_delta(dx, dy);
+        const float len = at<float>(pl, kStickRLen);
+        if (use_pad && len > pad_deadzone) {
+            const float m = clampf((len - pad_deadzone) / (kStickMax - pad_deadzone), 0.0f, 1.0f) * pad_speed_deg * kPi / 180.0f;
+            const float h = at<int16_t>(pl, kStickRX) / len, v = -at<int16_t>(pl, kStickRY) / len;   // right +, up +
+            pad_yaw   = (pad_invert_x ? h : -h) * m;   // right lowers the game's yaw
+            pad_pitch = (pad_invert_y ? -v : v) * m;
+        }
+    }
+    yaw   += (invert_x ? dx : -dx) * sensitivity + pad_yaw;   // the game's yaw grows to the left on screen
+    pitch += (invert_y ? dy : -dy) * sensitivity + pad_pitch;
+    pitch  = clampf(pitch, -pitch_down_deg * kPi / 180.0f, pitch_up_deg * kPi / 180.0f);
+    if (yaw > kPi) yaw -= 2.0f * kPi;
+    if (yaw < -kPi) yaw += 2.0f * kPi;
+}
+
+// The shoulder camera of an aim at the player: its look direction, the pivot over the player and where the camera sits
+// with nothing in the way.
+struct Shoulder { glm::vec3 fwd, pivot, eye_free; };
+Shoulder shoulder_of(uintptr_t pl, float yaw, float pitch) {
+    const float cy = std::cos(yaw), sy = std::sin(yaw), cp = std::cos(pitch), spi = std::sin(pitch);
+    Shoulder sh;
+    sh.fwd = glm::vec3(sy * cp, spi, cy * cp);
+    const glm::vec3 right(-cy, 0.0f, sy);       // screen right at this yaw (the game's yaw grows to the left: seen in-game)
+    sh.pivot = glm::vec3(at<MtVector3>(pl, pl::mPos)) + glm::vec3(0.0f, height, 0.0f);
+    sh.eye_free = sh.pivot + right * shoulder - sh.fwd * distance;
+    return sh;
+}
+
+// The shoulder camera written at `cam`'s position / target / up fields. Camera collision: the line pivot -> camera in
+// the camera channels (walls the game's own camera stops at, and the camera-stop walls); on a hit the camera comes in
+// to collision_margin before it, at once, and eases back out (`first`: at once either way). `ease` false: the pull-in
+// as it is (a view only this machine has, online).
+void write_camera(uintptr_t cam, uintptr_t off_pos, uintptr_t off_target, uintptr_t off_up, TpsAim& s, const Shoulder& sh,
+                  bool first, bool ease) {
+    if (ease) {
+        float want = 1.0f;
+        if (cam_collision) {
+            MtLineSegment cs;
+            cs.p0 = sh.pivot;
+            cs.p1 = sh.eye_free;
+            CollParam cp = line_param(COLL_CAMERA | COLL_CAMERASTOP);
+            LineResult ch{};
+            const float len = glm::length(sh.eye_free - sh.pivot);
+            if (len > 1.0f && find_intersection(&cp, &cs, true, &ch))
+                want = clampf((glm::length(glm::vec3(ch.hitPos) - sh.pivot) - collision_margin) / len, 0.05f, 1.0f);
+        }
+        if (first || want < s.cam_frac) s.cam_frac = want;
+        else s.cam_frac += (want - s.cam_frac) * 0.15f;
+    }
+    const glm::vec3 eye = sh.pivot + (sh.eye_free - sh.pivot) * s.cam_frac;
+    at<MtVector3>(cam, off_pos)    = eye;
+    at<MtVector3>(cam, off_target) = eye + sh.fwd * 1000.0f;
+    at<MtVector3>(cam, off_up)     = glm::vec3(0.0f, 1.0f, 0.0f);
+}
+
+// The aim point: the crosshair ray from the pivot's depth on (not from the eye: a wall behind the player would catch
+// it), in the bullets' collision channel; the far end when it hits nothing. From the free camera position: pulled in,
+// the camera still looks along the same line.
+void aim_point(TpsAim& s, const Shoulder& sh) {
+    MtLineSegment seg;
+    seg.p0 = sh.eye_free + sh.fwd * distance;
+    seg.p1 = sh.eye_free + sh.fwd * range;
+    CollParam param = line_param(COLL_SHELL);
+    LineResult hit{};
+    s.hit = find_intersection(&param, &seg, false, &hit);
+    const glm::vec3 aim = s.hit ? glm::vec3(hit.hitPos) : glm::vec3(seg.p1);
+    s.aim[0] = aim.x; s.aim[1] = aim.y; s.aim[2] = aim.z;
+    at<MtVector3>((uintptr_t)s.fake, kTargetPos) = aim;
+}
+
+// Online the camera line runs in the ticks, so the aim can't come from this machine's mouse there: each player's input
+// carries his aim (sample_aim on his machine: the button, the mouse / stick's turn), and the tick takes it here, with
+// the aim point from it, before anything reads it. delta_frame = kCamFresh: his camera has yet to follow (a fresh pull-in).
+constexpr uint32_t kCamFresh = 0xFFFFFFFEu;
+void take_recorded_aim(uintptr_t pl, TpsAim& s) {
+    net_input::Aim a;
+    if (!net_input::aim(pl, a)) return;
+    if (!mod_enabled || !a.aiming) {
+        s.was_aiming = 0;
+        return;
+    }
+    if (!s.was_aiming) s.delta_frame = kCamFresh;
+    s.was_aiming = 1;
+    s.yaw = a.yaw;
+    s.pitch = a.pitch;
+    aim_point(s, shoulder_of(pl, s.yaw, s.pitch));
+}
+
+void hand_target(uintptr_t pl, TpsAim& s, const Sim& a) {   // the bullets read it; updatePtr drops it (no live parent) between ticks
+    at<MtVector3>((uintptr_t)s.fake, kTargetPos) = glm::vec3(a.aim[0], a.aim[1], a.aim[2]);
     at<uintptr_t>(pl, kpLockTarget) = (uintptr_t)s.fake;
 }
 
@@ -200,7 +347,7 @@ void release(uintptr_t pl, TpsAim& s) {         // letting go: no fake left behi
 constexpr uint32_t BTN_LOCKON = 0x10;
 // (TpsAim::virtual_bit: the lock-on bit in his mBtnOn is ours this tick, the virtual lock-on below)
 bool free_aim(uintptr_t pl, const TpsAim* s) {
-    return aiming(s) && (!(at<uint32_t>(pl, pl::mBtnOn) & BTN_LOCKON) || s->virtual_bit);
+    return s && sim_of(pl, *s).aiming && (!(at<uint32_t>(pl, pl::mBtnOn) & BTN_LOCKON) || s->virtual_bit);
 }
 
 // The virtual lock-on: while free-aiming, the moves see the lock-on button held, with the crosshair point as the target
@@ -249,12 +396,9 @@ bool gun_action(uintptr_t pl) {
     return upper == 13 || upper == 16 || pose_walk(pl);
 }
 
-constexpr float kPi = 3.14159265f;
-inline float clampf(float v, float lo, float hi) { return v < lo ? lo : v > hi ? hi : v; }
-inline float wrap_pi(float a) { while (a > kPi) a -= 2.0f * kPi; while (a < -kPi) a += 2.0f * kPi; return a; }
 
 // the yaw from the player to the aim point (the camera sits off to the side, so not the camera's own yaw)
-float aim_yaw(uintptr_t pl, const TpsAim& s) {
+float aim_yaw(uintptr_t pl, const Sim& s) {
     const glm::vec3 p = at<MtVector3>(pl, pl::mPos);
     const float dx = s.aim[0] - p.x, dz = s.aim[2] - p.z;
     return (dx * dx + dz * dz) > 1.0f ? std::atan2(dx, dz) : s.yaw;
@@ -262,7 +406,7 @@ float aim_yaw(uintptr_t pl, const TpsAim& s) {
 
 // Chest first: the body only turns by what the spine can't take. The facing that keeps the aim within body_turn_deg of
 // it, from `now`: `now` itself while inside the limit, else the aim yaw minus the limit on the aim's side.
-float body_yaw_for(uintptr_t pl, const TpsAim& s, float now) {
+float body_yaw_for(uintptr_t pl, const Sim& s, float now) {
     const float aim = aim_yaw(pl, s);
     const float d = wrap_pi(aim - now), lim = body_turn_deg * kPi / 180.0f;
     if (std::fabs(d) <= lim) return now;
@@ -321,7 +465,7 @@ void write_charge(uintptr_t pl, float frames) {
 // the camera is the mouse's, so a held direction ran on the old heading after a camera whip; it is rebuilt here from
 // the shoulder camera's yaw and the live stick (mPeripheral.mAnlgL.radian +0x13C4) and the holds dropped.
 constexpr uintptr_t kAnlgRadian = 0x1420, kCamAnglNow = 0x16F4, kCamAnglIsHold = 0x16FC, kPeriIsHold = 0x1404, kStickRadian = 0x13C4;
-void live_stick(uintptr_t pl, const TpsAim& s) {
+void live_stick(uintptr_t pl, const Sim& s) {
     at<float>(pl, kCamAnglNow) = s.yaw;
     at<bool>(pl, kCamAnglIsHold) = false;
     at<bool>(pl, kPeriIsHold) = false;
@@ -346,9 +490,11 @@ void precheck_tick(uintptr_t pl) {
         if (bits) { g_capture_bits |= bits; g_capture_player = pl; }
         else if (g_capture_bits) { pad_combo = g_capture_bits; g_capture_bits = 0; g_capture_player = 0; g_capturing = false; }
     }
-    if (!aiming(sp)) { s.lmb_last = 0; s.charge = 0.0f; return; }
-    live_stick(pl, s);
-    if (free_aim(pl, sp)) hand_target(pl, s);
+    take_recorded_aim(pl, s);                   // online: his aim from his input
+    const Sim a = sim_of(pl, s);
+    if (!a.aiming) { release(pl, s); s.lmb_last = 0; s.charge = 0.0f; return; }
+    live_stick(pl, a);
+    if (free_aim(pl, sp)) hand_target(pl, s, a);
     else release(pl, s);
     // The gun up while aiming: the game's own gun pose. checkPoseBegin 0x803990 starts it (setActionPose: action 13)
     // while mPose.stat (+0x16D0) is 1, the weapon can pose and mActLimit allows (0x10); checkPoseRunBegin 0x803A40 turns
@@ -364,7 +510,7 @@ void precheck_tick(uintptr_t pl) {
     }
     // the left mouse button is the gun button (the keyboard's player); a pad's own gun button needs nothing (its hold
     // charges natively)
-    const bool lmb = mouse_of(pl) && (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
+    const bool lmb = a.fire;
     if (lmb) at<uint32_t>(pl, pl::mBtnOn) |= BTN_GUN;
     if (lmb && !s.lmb_last) { at<uint32_t>(pl, pl::mBtnTrg) |= BTN_GUN; s.charge = 0.0f; }
     if (charge_shots) {
@@ -398,17 +544,18 @@ void post_action_tick(uintptr_t pl) {
         at<uint32_t>(pl, pl::mBtnOn) &= ~BTN_LOCKON;   // updateLockOn see the button as it is
         s.virtual_bit = 0;
     }
-    scale_walk(pl, s, aiming(sp) && pose_walk(pl));   // the strafe speed (also off again once not aiming / not walking)
-    if (!aiming(sp)) return;
+    const Sim a = sim_of(pl, s);
+    scale_walk(pl, s, a.aiming && pose_walk(pl));   // the strafe speed (also off again once not aiming / not walking)
+    if (!a.aiming) return;
     if (at<int>(pl, pl::mBdyActionLowerNo) != 0x18) inertial_gun_blend(pl);   // the wall run blends its own shots
     if (!free_aim(pl, sp)) { release(pl, s); return; }   // lock-on held: the game's target and turns
-    hand_target(pl, s);
+    hand_target(pl, s, a);
     if (!gun_action(pl)) return;                // not the gun: the move's own turns (toward the crosshair point)
     if (pose_walk(pl)) return;                  // the pose walk faces the aim and strafes: the game's own turn
     const bool stick = at<int>(pl, pl::mAnlgPow) != 0;
     const float goal = stick ? base_yaw(pl)
                      : at<bool>(pl, pl::mRotateIsMove) ? at<float>(pl, pl::mRotateTarget) : at<float>(pl, pl::mRotateNow);
-    const float want = body_yaw_for(pl, s, goal);
+    const float want = body_yaw_for(pl, a, goal);
     const float from = stick ? at<float>(pl, pl::mRotateNow) : goal;   // pushed: turn toward the stick ourselves (the gun
     if (want != from) rotate_request(pl, want, turn_speed_deg * kPi / 180.0f);   // pose's own turn faces its target)
 }
@@ -425,7 +572,7 @@ bool spine_provider(uintptr_t pl, spine_aim::Request& out) {
     if (!gun_action(pl) && !neutral) return false;
     out.aim = true;
     out.wanted_set = true;
-    out.wanted_yaw = aim_yaw(pl, *s);
+    out.wanted_yaw = aim_yaw(pl, sim_of(pl, *s));
     out.ref_facing = true;
     out.aim_arms = true;
     return true;
@@ -461,7 +608,14 @@ static void aim_apply(uintptr_t cam, uintptr_t off_pos, uintptr_t off_target, ui
     TpsAim* sp = aim_of(pl);
     if (!sp) return;
     TpsAim& s = *sp;
-    const bool button = aim_button(pl, s);
+    if (frame_hooks::ticks_driven()) {          // online: the tick took his aim from his input; the camera follows it
+        if (!aiming(sp)) return;
+        const bool first = s.delta_frame == kCamFresh;
+        s.delta_frame = 0;
+        write_camera(cam, off_pos, off_target, off_up, s, shoulder_of(pl, s.yaw, s.pitch), first, true);
+        return;
+    }
+    const bool button = aim_button(pl, s.toggled, s.button_last);
     if (!button) {
         if (s.was_aiming) release(pl, s);
         s.was_aiming = 0;
@@ -472,66 +626,38 @@ static void aim_apply(uintptr_t cam, uintptr_t off_pos, uintptr_t off_target, ui
         s.yaw   = std::atan2(d.x, d.z);
         s.pitch = 0.0f;
     }
-    int dx = 0, dy = 0;                         // once per rendered frame: some boss cameras run sync several times a frame
-    float pad_yaw = 0.0f, pad_pitch = 0.0f;
-    if (g_frame != s.delta_frame) {
-        s.delta_frame = g_frame;
-        if (mouse_of(pl)) mouse_delta(dx, dy);
-        const float len = at<float>(pl, kStickRLen);
-        if (use_pad && len > pad_deadzone) {    // the right stick: degrees per frame, scaled past the dead zone
-            const float m = clampf((len - pad_deadzone) / (kStickMax - pad_deadzone), 0.0f, 1.0f) * pad_speed_deg * kPi / 180.0f;
-            const float h = at<int16_t>(pl, kStickRX) / len, v = -at<int16_t>(pl, kStickRY) / len;   // right +, up +
-            pad_yaw   = (pad_invert_x ? h : -h) * m;   // right lowers the game's yaw
-            pad_pitch = (pad_invert_y ? -v : v) * m;
-        }
-    }
-    s.yaw   += (invert_x ? dx : -dx) * sensitivity + pad_yaw;   // the game's yaw grows to the left on screen
-    s.pitch += (invert_y ? dy : -dy) * sensitivity + pad_pitch;
-    s.pitch  = clampf(s.pitch, -pitch_down_deg * kPi / 180.0f, pitch_up_deg * kPi / 180.0f);
-    if (s.yaw > kPi) s.yaw -= 2.0f * kPi;
-    if (s.yaw < -kPi) s.yaw += 2.0f * kPi;
-
-    const float cy = std::cos(s.yaw), sy = std::sin(s.yaw), cp = std::cos(s.pitch), spi = std::sin(s.pitch);
-    const glm::vec3 fwd(sy * cp, spi, cy * cp);
-    const glm::vec3 right(-cy, 0.0f, sy);       // screen right at this yaw (the game's yaw grows to the left: seen in-game)
-    const glm::vec3 pivot = glm::vec3(at<MtVector3>(pl, pl::mPos)) + glm::vec3(0.0f, height, 0.0f);
-    const glm::vec3 eye_free = pivot + right * shoulder - fwd * distance;   // where the camera sits with nothing in the way
-    // camera collision: the line pivot -> camera in the camera channels (walls the game's own camera stops at, and the
-    // camera-stop walls); on a hit the camera comes in to collision_margin before it, at once, and eases back out
-    const bool first = !s.was_aiming;
-    float want = 1.0f;
-    if (cam_collision) {
-        MtLineSegment cs;
-        cs.p0 = pivot;
-        cs.p1 = eye_free;
-        CollParam cp = line_param(COLL_CAMERA | COLL_CAMERASTOP);
-        LineResult ch{};
-        const float len = glm::length(eye_free - pivot);
-        if (len > 1.0f && find_intersection(&cp, &cs, true, &ch))
-            want = clampf((glm::length(glm::vec3(ch.hitPos) - pivot) - collision_margin) / len, 0.05f, 1.0f);
-    }
-    if (first || want < s.cam_frac) s.cam_frac = want;
-    else s.cam_frac += (want - s.cam_frac) * 0.15f;
-    const glm::vec3 eye = pivot + (eye_free - pivot) * s.cam_frac;
-    at<MtVector3>(cam, off_pos)    = eye;
-    at<MtVector3>(cam, off_target) = eye + fwd * 1000.0f;
-    at<MtVector3>(cam, off_up)     = glm::vec3(0.0f, 1.0f, 0.0f);
-
-    // the aim point: the crosshair ray from the pivot's depth on (not from the eye: a wall behind the player would
-    // catch it), in the bullets' collision channel; the far end when it hits nothing. From the free camera position:
-    // pulled in, the camera still looks along the same line
-    MtLineSegment seg;
-    seg.p0 = eye_free + fwd * distance;
-    seg.p1 = eye_free + fwd * range;
-    CollParam param = line_param(COLL_SHELL);
-    LineResult hit{};
-    s.hit = find_intersection(&param, &seg, false, &hit);
-    const glm::vec3 aim = s.hit ? glm::vec3(hit.hitPos) : glm::vec3(seg.p1);
-    s.aim[0] = aim.x; s.aim[1] = aim.y; s.aim[2] = aim.z;
-    at<MtVector3>((uintptr_t)s.fake, kTargetPos) = aim;
-
+    const bool read = g_frame != s.delta_frame;  // once per rendered frame: some boss cameras run sync several times a frame
+    s.delta_frame = g_frame;
+    turn_aim(pl, s.yaw, s.pitch, read);
+    const Shoulder sh = shoulder_of(pl, s.yaw, s.pitch);
+    write_camera(cam, off_pos, off_target, off_up, s, sh, !s.was_aiming, true);
+    aim_point(s, sh);
     s.was_aiming = 1;
     s.cam_ms = GetTickCount64();
+}
+
+// net_input's aim, online: this machine's player's, sampled once per presented frame at the input capture, outside the
+// ticks: his aim button and the turn his mouse and right stick give it, as aim_apply turns it offline, and the left
+// mouse button. Its own state here: the ticks' (his UPlayerExt) is rewound with them.
+struct LocalAim { float yaw = 0.0f, pitch = 0.0f; uint8_t was = 0, toggled = 0, button_last = 0; };
+LocalAim g_local;
+static void sample_aim(uintptr_t pl, net_input::Aim& out) {
+    if (!mod_enabled || !aim_of(pl) || !aim_button(pl, g_local.toggled, g_local.button_last)) {
+        g_local.was = 0;
+        return;
+    }
+    if (!g_local.was) {                         // start from where his view looks
+        const uintptr_t cam = viewport0_camera();
+        const glm::vec3 d = cam ? glm::vec3(at<MtVector3>(cam, kCamTarget)) - glm::vec3(at<MtVector3>(cam, kCamPos)) : glm::vec3(0.0f);
+        g_local.yaw = (d.x * d.x + d.z * d.z) > 1e-6f ? std::atan2(d.x, d.z) : at<float>(pl, pl::mRotateNow);
+        g_local.pitch = 0.0f;
+    }
+    turn_aim(pl, g_local.yaw, g_local.pitch, true);
+    g_local.was = 1;
+    out.aiming = 1;
+    out.fire = test_aim_phase(pl) == 2 || (mouse_here(pl) && (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0);
+    out.yaw = g_local.yaw;
+    out.pitch = g_local.pitch;
 }
 
 // From the uDevilCamera::sync hook: the boss cameras. sync builds the view with MtMatrix::setLookAtRH 0x8B9470
@@ -549,9 +675,15 @@ bool __stdcall aim_camera(uintptr_t cam) {         // true = fields lent, give t
     uint8_t saved[0x30];
     std::memcpy(saved, (void*)(cam + kCamPos), sizeof saved);
     const float roll = at<float>(cam, kCamRoll);
-    aim_apply(cam, kCamPos, kCamTarget, kCamUp);
-    const TpsAim* s = aim_of((uintptr_t)devil4_sdk::get_local_player());   // the player the camera ran for
-    if (!s || !s->was_aiming || !aim_allowed()) return false;   // not aiming: nothing was written
+    const uintptr_t pl = (uintptr_t)devil4_sdk::get_local_player();   // the player the camera ran for
+    TpsAim* s = aim_of(pl);
+    if (frame_hooks::ticks_driven()) {          // online: this machine's view only, the tick's aim and pull-in
+        if (!aiming(s)) return false;
+        write_camera(cam, kCamPos, kCamTarget, kCamUp, *s, shoulder_of(pl, s->yaw, s->pitch), false, false);
+    } else {
+        aim_apply(cam, kCamPos, kCamTarget, kCamUp);
+        if (!s || !s->was_aiming || !aim_allowed()) return false;   // not aiming: nothing was written
+    }
     std::memcpy(s_lent_fields, saved, sizeof saved);
     s_lent_roll = roll;
     s_lent_cam = cam;
@@ -681,6 +813,24 @@ naked void detour_cmd() {
     }
 }
 
+// sub_808600 (uPlDanteShl001's target check: its shooter's mpLockTarget, read directly every frame) reads the target's
+// model (+0x08) unchecked, and the fake target has none (its actor is null on purpose): Dante's shot crashed there
+// while he aimed. 0x808624 `mov eax, [edi+8]; mov eax, [eax+4]` (6 bytes): a null model fails the check (0x80863B, the
+// function's own "no": xor al, al), as a target out of range does.
+uintptr_t jmp_ret_model = 0x80862A;
+uintptr_t jmp_no_model = 0x80863B;
+naked void detour_target_model() {
+    _asm {
+        mov eax, [edi + 8]
+        test eax, eax
+        jz no_model
+        mov eax, [eax + 4]
+        jmp dword ptr [jmp_ret_model]
+    no_model:
+        jmp dword ptr [jmp_no_model]
+    }
+}
+
 // uPlayer::setLockOnTargetAngle_2 0x820CE0 (target@eax, this@esi, 3 stack arguments): turns the actor toward the
 // target's +0x10 (snap or cRotateCtrl::request). For the fake target it gets a turn point instead, along the facing
 // that keeps the aim within body_turn_deg (chest first). The 6 bytes replaced are `push ebp; mov ebp, esp;
@@ -691,7 +841,7 @@ static uintptr_t __stdcall turn_point(uintptr_t target, uintptr_t pl) {
     if (pose_walk(pl)) return target;           // the pose walk: the body faces the aim, the legs strafe
     if (!gun_action(pl)) return target;         // not the gun: face the crosshair point, as a lock-on target (melee,
                                                 // Trickster: its lever direction is measured against this turn)
-    const float yaw = body_yaw_for(pl, *s, base_yaw(pl));
+    const float yaw = body_yaw_for(pl, sim_of(pl, *s), base_yaw(pl));
     const glm::vec3 p = at<MtVector3>(pl, pl::mPos);
     at<MtVector3>((uintptr_t)g_turn, kTargetPos) = p + glm::vec3(std::sin(yaw), 0.0f, std::cos(yaw)) * 100.0f;
     return (uintptr_t)g_turn;
@@ -735,6 +885,10 @@ std::optional<std::string> ThirdPersonAim::on_initialize() {
         spdlog::error("ThirdPersonAim: failed to hook uPlayer::setLockOnTargetAngle_2 (0x820CE0)");
         return "Failed to init ThirdPersonAim (turn hook)";
     }
+    if (!install_hook_absolute(0x808624, hook_model, &detour_target_model, &jmp_ret_model, 6)) {
+        spdlog::error("ThirdPersonAim: failed to hook the Dante shell's target check (0x808624)");
+        return "Failed to init ThirdPersonAim (shell target hook)";
+    }
     if (!install_hook_absolute(0x805920, hook_cmd, &detour_cmd, &jmp_ret_cmd, 5)) {
         spdlog::error("ThirdPersonAim: failed to hook uPlayer::executeCommandCheck (0x805920)");
         return "Failed to init ThirdPersonAim (virtual lock-on hook)";
@@ -748,6 +902,7 @@ std::optional<std::string> ThirdPersonAim::on_initialize() {
         player_ext::hook_installed = true;
     }
     spine_aim::add_provider(&spine_provider);           // the chest leads the aim
+    net_input::set_aim_source(&sample_aim);             // online, each player's aim travels with his input
     if (!input_commands::hook_installed) {
         if (!install_hook_absolute(0x7A83B5, hook_pre, &input_commands::detour, &input_commands::jmp_ret, 8)) {
             spdlog::error("ThirdPersonAim: failed to hook uPlayer::main after executeCommandCheck (0x7A83B5)");
@@ -798,7 +953,8 @@ void ThirdPersonAim::on_gui_frame(int display) {
     help_marker(_("Hold the right mouse button to aim over the shoulder with the mouse; the left mouse button fires the gun. "
                   "The bullets, the body turn and the up / down aim go to where the crosshair points (a red dot: it is on a "
                   "surface). In co-op every player aims with his own gamepad (the combination below and his right stick), and "
-                  "the player with the keyboard also with the mouse; each gets the shoulder camera and crosshair in his own view."));
+                  "the player with the keyboard also with the mouse; each gets the shoulder camera and crosshair in his own view. "
+                  "Online each player aims with his own mouse or pad."));
     if (!mod_enabled) return;
     ImGui::Indent(lineIndent);
     ImGui::Checkbox(_("Toggle aim"), &toggle_aim);
@@ -906,8 +1062,8 @@ void ThirdPersonAim::on_gui_frame(int display) {
                         s->yaw * 180.0f / kPi, s->pitch * 180.0f / kPi, s->aim[0], s->aim[1], s->aim[2], s->hit ? "hit" : "far",
                         at<uintptr_t>(pl, kpLockTarget) == (uintptr_t)s->fake ? "yes" : "no", s->cam_frac, s->charge);
             ImGui::Text("    facing %.0f | aim yaw %.0f | aim off the facing %.0f | upper %d lower %d",
-                        at<float>(pl, pl::mRotateNow) * 180.0f / kPi, aim_yaw(pl, *s) * 180.0f / kPi,
-                        wrap_pi(aim_yaw(pl, *s) - at<float>(pl, pl::mRotateNow)) * 180.0f / kPi, at<int>(pl, kBdyUpperNo),
+                        at<float>(pl, pl::mRotateNow) * 180.0f / kPi, aim_yaw(pl, sim_of(pl, *s)) * 180.0f / kPi,
+                        wrap_pi(aim_yaw(pl, sim_of(pl, *s)) - at<float>(pl, pl::mRotateNow)) * 180.0f / kPi, at<int>(pl, kBdyUpperNo),
                         at<int>(pl, pl::mBdyActionLowerNo));
         }
         spine_aim::draw_readout(player_info::keyboard_player());

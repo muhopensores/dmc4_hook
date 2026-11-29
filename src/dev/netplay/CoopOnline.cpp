@@ -29,7 +29,10 @@
 #include "dev/water/WaterWakes.hpp"
 #include "sdk/PlayerTypes.hpp"
 #include "dev/netplay/SessionSave.hpp"
+#include "dev/netplay/SessionSettings.hpp"
 #include "sdk/Rollback.hpp"
+#include "sdk/LoadedFiles.hpp"
+#include "sdk/NetInput.hpp"
 #include "sdk/Players.hpp"
 #include "sdk/sArea.hpp"
 #include "sdk/Devil4.hpp"
@@ -224,10 +227,13 @@ static bool g_speed_watch = false;   // DMC4_WATCH_SPEED: the watch is on sDevil
 static bool g_watch_values = false;  // DMC4_WATCH_PERM: the watched word's value goes with each writer
 static int g_tick_frame = -1;   // the frame run_simulation_tick is simulating (an advance event's), -1 = none
 static bool g_in_sim_tick = false;   // inside run_simulation_tick
+static bool g_rules_fixed = false;   // the lobby: a run played together (or a session) is going
 static uintptr_t g_watched_water = 0;   // DMC4_TRACE_UNIT_ALLOCS: the last water watch_water saw, and its state
 static char g_water_state[200] = {};
 static int g_test_leave_at = 0, g_test_quit_at = 0;   // DMC4_TEST_LEAVE / DMC4_TEST_QUIT (test_leave_tick)
 static bool g_test_leave_due = false;
+static int g_test_restart_at = 0;                     // DMC4_TEST_RESTART (test_leave_tick)
+static bool g_test_restart_due = false;
 // A guest whose host is gone leaves (session, lobby, the host's rules) and goes back to the Mission Menu; so does a
 // machine that leaves a running session. g_host_gone: set by the session's disconnect event for player 1 or the lobby
 // losing the host (OnlineComponent::check_host_gone acts on it, outside the tick).
@@ -957,10 +963,34 @@ struct NetplayInputInfo {
     uint8_t mTrgR;              // PAD_DATA::Rz - right trigger raw
     uint8_t mFlags;             // kInputPause: this player asks for a pause (Esc / Start, their trainer open, their pause hotkey)
     uint8_t mRules;             // player 1's: the host rules version in force (host_rules); 0 for the others
+    // what mods read from this player's own keyboard and mouse, and his third-person aim (net_input::Record, flat: the
+    // serializer counts plain members)
+    uint32_t mModKeys;          // a bit per net_input key
+    uint32_t mAimFlags;         // 1 aiming, 2 the gun (left mouse button) held
+    float mAimYaw, mAimPitch;   // his aim
 };
-static_assert(sizeof(NetplayInputInfo) == 36, "input record layout (36 bytes, sent whole)");
+static_assert(sizeof(NetplayInputInfo) == 52, "input record layout (52 bytes, sent whole)");
 constexpr uint8_t kInputPause = 1;
 constexpr uint32_t kPadStart = 0x8;   // cPadInfo::mBtn: Start
+
+static void put_mod_input(NetplayInputInfo& out, const net_input::Record& r)
+{
+    out.mModKeys = r.keys;
+    out.mAimFlags = (r.aim.aiming ? 1u : 0u) | (r.aim.fire ? 2u : 0u);
+    out.mAimYaw = r.aim.yaw;
+    out.mAimPitch = r.aim.pitch;
+}
+
+static net_input::Record mod_input_of(const NetplayInputInfo& in)
+{
+    net_input::Record r;
+    r.keys = in.mModKeys;
+    r.aim.aiming = (in.mAimFlags & 1u) ? 1 : 0;
+    r.aim.fire = (in.mAimFlags & 2u) ? 1 : 0;
+    r.aim.yaw = in.mAimYaw;
+    r.aim.pitch = in.mAimPitch;
+    return r;
+}
 
 // Test switch DMC4_RANDOM_LIVE for online soak runs: this machine's control plays random face buttons, shoulders, d-pad
 // and left stick (never Select / L3 / R3 / Start: the pause menu), seeded by the control so the machines differ.
@@ -1005,6 +1035,73 @@ static void random_online_input(NetplayInputInfo& input, int control)
     input.mTrgR = tr;
 }
 
+// Test switch DMC4_RANDOM_LIVE=moves: input shaped like move commands, so the mods' commands (MoveDef moves, Gerb,
+// Gunslinger, Guardian Devil, the styles ...) come up far more often than in random_online_input's mashing. Each pick
+// (8-31 frames): lock-on (R1) held 7 times in 10, one stick direction (or none), one button tapped (2-8 frames) or held
+// to the pick's end, now and then a second one with it; a quarter of the picks with a direction first push the
+// opposite way for 5 frames and press the button at frame 10 (back -> forward + button). Start is never pressed.
+static void random_move_input(NetplayInputInfo& input, int control)
+{
+    static uint32_t x = 0x7F4A7C15u ^ (uint32_t)(control * 0x85EBCA6Bu + 1);
+    auto next = [] {
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        return x;
+    };
+    static const uint32_t kButtons[] = {0x1000, 0x8000, 0x4000, 0x2000, 0x0100, 0x0400, 0x0800, 0x0010, 0x0020,
+                                        0x0040, 0x0080, 0x0001, 0x0002, 0x0004};
+    constexpr uint32_t kCount = (uint32_t)(sizeof kButtons / sizeof *kButtons);
+    constexpr uint32_t kLockOn = 0x0200;
+    static uint32_t previous_on = 0, button = 0, second = 0;
+    static int left = 0, length = 0, dir = -1, tap_at = 0, tap_len = 0;
+    static bool lock = false, rush = false, held = false;
+    static float rx = 0.0f, ry = 0.0f;
+    if (left <= 0) {
+        length = 8 + (int)(next() % 24);
+        lock = next() % 10 < 7;
+        dir = (int)(next() % 9) - 1;
+        rush = dir >= 0 && next() % 4 == 0;
+        button = next() % 8 == 0 ? 0 : kButtons[next() % kCount];
+        second = next() % 10 == 0 ? kButtons[next() % kCount] : 0;
+        held = next() % 5 == 0;
+        tap_len = 2 + (int)(next() % 7);
+        if (rush) {
+            length = std::max(length, 10 + tap_len + 2);
+            tap_at = 10;
+        } else {
+            tap_at = (int)(next() % (uint32_t)std::max(1, length - tap_len));
+        }
+        const bool turning = next() % 4 == 0;
+        rx = turning ? (float)((int)(next() % 2001) - 1000) / 1000.0f : 0.0f;
+        ry = turning ? (float)((int)(next() % 2001) - 1000) / 1000.0f : 0.0f;
+        left = length;
+    }
+    const int t = length - left;
+    --left;
+    const int d = rush && t < 5 ? (dir + 4) % 8 : dir;
+    float ax = 0.0f, ay = 0.0f;
+    if (d >= 0) {
+        ax = std::cos(d * 0.78539816f);
+        ay = std::sin(d * 0.78539816f);
+    }
+    uint32_t on = lock ? kLockOn : 0u;
+    if (button && t >= tap_at && (held || t < tap_at + tap_len)) {
+        on |= button | second;
+    }
+    input.mBtnOn = on;
+    input.mBtnTrg = on & ~previous_on;
+    input.mBtnRel = previous_on & ~on;
+    input.mBtnRep = input.mBtnTrg;
+    previous_on = on;
+    input.mAnlgX = ax;
+    input.mAnlgY = ay;
+    input.mAnlgRX = rx;
+    input.mAnlgRY = ry;
+    input.mTrgL = (on & 0x0400) ? 255 : 0;
+    input.mTrgR = (on & 0x0800) ? 255 : 0;
+}
+
 static void run_simulation_tick(sDevil4Main* main, GekkoGameEvent* event, SimCtx& ctx);
 static void apply_recorded_input(const unsigned char* inputs);
 static void fill_live_input(NetplayInputInfo& input, sDevil4Pad* pad);
@@ -1045,21 +1142,32 @@ static Coop* get_coop_mod();
 static std::unique_ptr<FunctionHook> g_request_se_hook;
 static bool g_sound_from_resim = false;   // debug: let re-simulated frames queue sounds
 using RequestSeFn = void(__stdcall*)(int, void*, int, int, void*, int, int, int);
+// a word read for a diagnostic line, 0 where nothing can be read
+static uint32_t peek_word(uintptr_t p)
+{
+    __try {
+        return *(const uint32_t*)p;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return 0;
+    }
+}
+
 static void __stdcall request_se_detour(int a1, void* res, int a3, int a4, void* a5, int a6, int a7, int a8)
 {
     if (g_sctx.g_resimulating && !g_sound_from_resim) {
         return;
     }
-    if (res && heap_snapshot::active() && !heap_snapshot::resource_live((uintptr_t)res)) {
-        // diagnostics: a sound asked for with a resource that is no longer loaded, and who asked
+    if (res && res != (void*)-1 && heap_snapshot::active() && !heap_snapshot::resource_live((uintptr_t)res)) {
+        // diagnostics: a sound asked for with a resource that is no longer loaded, and who asked (-1: the game's "none")
         static int logged = 0;
         if (logged++ < 10) {
             void* frames[14];
             const USHORT n = RtlCaptureStackBackTrace(0, 14, frames, nullptr);
             static const uintptr_t dll = (uintptr_t)GetModuleHandleA("dinput8.dll");
             char text[400];
+            const uintptr_t r = (uintptr_t)res;
             int at = snprintf(text, sizeof text, "requestSe with a resource no longer loaded %08X (first word %08X), stack",
-                (unsigned)(uintptr_t)res, *(const uint32_t*)res);
+                (unsigned)r, peek_word(r));
             for (USHORT k = 0; k < n && at < (int)sizeof text - 16; ++k) {
                 const uintptr_t a = (uintptr_t)frames[k];
                 at += snprintf(text + at, sizeof text - at, a >= dll && a < dll + 0x1500000 ? " d+%X" : " %08X",
@@ -1499,6 +1607,23 @@ static void resync_empty_image(std::vector<uint8_t>& out)
     out.assign((const uint8_t*)head, (const uint8_t*)head + sizeof head);
 }
 
+// Words of the image lines' units that are each machine's own, never written by a resync. uCameraCtrl +0x20 is the
+// camera's aspect ratio: its viewport's shape (split screen, a view in its own window). The simulation's view tests use
+// a fixed one (sdk/SimView).
+static void mask_own_words(uint32_t vtable, std::vector<uint8_t>& mask)
+{
+    struct Word {
+        uint32_t vtable, offset;
+    };
+    static const Word kWords[] = {{0x00BC6C20, 0x20}};
+    for (const Word& w : kWords) {
+        const size_t i = w.offset / 4;
+        if (vtable == w.vtable && i / 8 < mask.size()) {
+            mask[i / 8] |= (uint8_t)(1u << (i % 8));
+        }
+    }
+}
+
 // The host: the image lines' units as the save of `frame` left them.
 static bool resync_build_image(int frame, std::vector<uint8_t>& out)
 {
@@ -1569,6 +1694,7 @@ static bool resync_build_image(int frame, std::vector<uint8_t>& out)
             const ImageUnit head{(uint8_t)line, 0, index, vtable, (uint32_t)bytes.size(), (uint32_t)children.size()};
             put(&head, sizeof head);
             mask_of(bytes);
+            mask_own_words(vtable, mask);
             put(mask.data(), mask.size());
             put(bytes.data(), bytes.size());
             for (const auto& [rec, child] : children) {
@@ -2207,6 +2333,19 @@ struct OnlineComponent : NetplayComponent {
         std::vector<std::string> differs;
     };
     CodeCheck code_check[lobby::kMaxPlayers];
+    // The loose data files each machine's game loaded (sdk/LoadedFiles, Blob::Files): every machine sends its own and the
+    // others' paths as its disk has them, and checks theirs against its disk. Detection only: shown and logged.
+    struct FileCheck {
+        bool known = false;
+        std::vector<std::string> differs;
+    };
+    FileCheck file_check[lobby::kMaxPlayers];
+    std::string files_sent;
+    int files_refresh = 0;
+    // The host's settings (session_settings): the host's text's hash (the host), the one in force here (a guest)
+    uint32_t settings_hash = 0;
+    std::string settings_sent;   // the host: the text sent last
+    int settings_refresh = 0;    // the host: frames to the next look at its settings
     // a machine other than the host plays by the host's rules while the lobby is open; its own come back at Leave
     struct SavedRules {
         bool push = true, hits = false, players_first = true, dt_from_players = true;
@@ -2610,6 +2749,11 @@ struct OnlineComponent : NetplayComponent {
         // this machine's own controller, whichever player it plays: what player 1 reads at home (a joiner is player 2 or
         // later, whose co-op pad is a second controller on the host's couch, not this machine's)
         fill_live_input_control(input, 0);
+        // the mods' keys and the third-person aim of this machine's player (net_input)
+        net_input::Record mod;
+        net_input::capture(local_control, local_control >= 0 && local_control < coop::kMaxPlayers ?
+            coop::players[local_control].unit : 0, mod);
+        put_mod_input(input, mod);
         // The presses and releases from this controller's own last reading: the game's pad update compares the hardware
         // with what the pad held, and netplay writes the recorded inputs there before every tick (another player's, or
         // this one's from the input delay ago), so its trg / rel lost presses and repeated others.
@@ -2632,9 +2776,13 @@ struct OnlineComponent : NetplayComponent {
                 input.mBtnRep = session_save::to_host_layout(input.mBtnRep, nero);
             }
         }
-        static const bool random_live = test_switch("DMC4_RANDOM_LIVE") != nullptr;
+        static const char* const random_live = test_switch("DMC4_RANDOM_LIVE");
         if (random_live) {
-            random_online_input(input, local_control);
+            if (std::strcmp(random_live, "moves") == 0) {
+                random_move_input(input, local_control);
+            } else {
+                random_online_input(input, local_control);
+            }
         }
         {
             // Esc or this player's Start toggles this machine's netplay pause (the game's own never runs in a session); Esc
@@ -3157,10 +3305,153 @@ struct OnlineComponent : NetplayComponent {
         }
     }
 
+    // Between sessions, every two seconds: this machine's files out, the others' checked against this disk.
+    void check_files() {
+        if (--files_refresh > 0) {
+            return;
+        }
+        files_refresh = 120;
+        std::string texts[lobby::kMaxPlayers];
+        bool have[lobby::kMaxPlayers] = {};
+        std::vector<std::string> also;
+        for (int i = 0; i < num_players && i < lobby::kMaxPlayers; ++i) {
+            have[i] = lobby::host() ? i > 0 && lobby::guest_blob(i, lobby::Blob::Files, texts[i])
+                                    : i == 0 && lobby::host_blob(lobby::Blob::Files, texts[i]);
+            if (have[i]) {
+                const std::vector<std::string> theirs = loaded_files::paths(texts[i]);
+                also.insert(also.end(), theirs.begin(), theirs.end());
+            }
+        }
+        const std::string mine = "files\n" + loaded_files::text(also);   // never empty: an empty blob isn't sent
+        if (mine != files_sent) {
+            files_sent = mine;
+            lobby::set_blob(lobby::Blob::Files, mine);
+        }
+        for (int i = 0; i < num_players && i < lobby::kMaxPlayers; ++i) {
+            if (!have[i]) {
+                continue;
+            }
+            char who[24];
+            snprintf(who, sizeof who, i == 0 ? "the host" : "player %d", i + 1);
+            std::vector<std::string> differs = loaded_files::differences(texts[i], who);
+            FileCheck& f = file_check[i];
+            if (f.known && differs == f.differs) {
+                continue;
+            }
+            const bool news = !differs.empty() && differs != f.differs;
+            f.known = true;
+            f.differs = std::move(differs);
+            const int listed = (int)std::count(texts[i].begin(), texts[i].end(), '\n') - 1;
+            char text[160];
+            snprintf(text, sizeof text, "lobby: files of %s (%d): %s", who, listed,
+                f.differs.empty() ? "the same" : (std::to_string(f.differs.size()) + " differ:").c_str());
+            probe_log(text);
+            for (size_t k = 0; k < f.differs.size() && k < 60; ++k) {
+                probe_log(("  " + f.differs[k]).c_str());
+            }
+            if (news) {
+                spdlog::screen(fmt::format("netplay: {} of the loose files differ from {}'s: the games can go out of sync "
+                                           "where they're used (see the lobby)", f.differs.size(), who), 0xFF4CB4FF);
+            }
+        }
+    }
+
+    // The host: every guest's file list arrived and was checked (the command line's start waits for it, so the lobby has
+    // said what differs before the stage loads).
+    bool files_known() const {
+        for (int i = 1; i < num_players && i < lobby::kMaxPlayers; ++i) {
+            if (!file_check[i].known) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     // The host: every guest's code arrived and matches.
     bool code_ok() const {
         for (int i = 1; i < num_players && i < lobby::kMaxPlayers; ++i) {
             if (!code_check[i].known || !code_check[i].differs.empty()) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // The host: its settings as they are now (Blob::Settings), sent when they changed.
+    void refresh_host_settings() {
+        if (!session_settings::enabled()) {
+            return;
+        }
+        std::string text = session_settings::host_text();
+        if (text == settings_sent) {
+            return;
+        }
+        if (!settings_sent.empty()) {
+            std::string list;
+            int n = 0;
+            for (const std::string& s : session_settings::differences(settings_sent, text)) {
+                if (++n <= 8) {
+                    list += (list.empty() ? "" : ", ") + s;
+                }
+            }
+            char line[400];
+            snprintf(line, sizeof line, "lobby: settings changed (%d): %s%s", n, list.c_str(), n > 8 ? ", ..." : "");
+            probe_log(line);
+        }
+        settings_hash = lobby::text_hash(text);
+        settings_sent = std::move(text);
+        lobby::set_blob(lobby::Blob::Settings, settings_sent);
+    }
+
+    // A guest: the host's settings, when they arrive or change (between runs only).
+    void take_host_settings() {
+        std::string text;
+        if (!session_settings::enabled() || !lobby::host_blob(lobby::Blob::Settings, text)) {
+            return;
+        }
+        const uint32_t h = lobby::text_hash(text);
+        if (h == settings_hash) {
+            return;
+        }
+        settings_hash = h;
+        session_settings::Report r;
+        if (!session_settings::apply(text, r)) {
+            probe_log("lobby: the host's settings didn't read");
+            spdlog::screen(_("netplay: the host's settings couldn't be read here: the stage can't start"), 0xFF4C4CFF);
+            return;
+        }
+        lobby::set_settings_applied(h);
+        std::string list;
+        for (const std::string& s : r.changed) {
+            list += (list.empty() ? "" : ", ") + s;
+        }
+        char line[120];
+        snprintf(line, sizeof line, "lobby: playing by the host's settings: %zu mods changed%s", r.changed.size(),
+            list.empty() ? "" : ":");
+        probe_log(line);
+        if (!list.empty()) {
+            probe_log(("  " + list).c_str());
+        }
+        for (const std::string& s : r.refused) {
+            probe_log(("  not taken: " + s).c_str());
+        }
+        if (!r.changed.empty()) {
+            spdlog::screen(fmt::format("netplay: you play by the host's settings ({} mods changed)", r.changed.size()),
+                0xFF9ACDFF);
+        }
+        if (!r.refused.empty()) {
+            spdlog::screen(fmt::format("netplay: {} of the host's settings didn't take here (the netplay log names them)",
+                r.refused.size()), 0xFF4C4CFF);
+        }
+    }
+
+    // The host: every guest plays by its settings as they are now.
+    bool settings_ok() const {
+        if (!session_settings::enabled()) {
+            return true;
+        }
+        for (int i = 1; i < num_players && i < lobby::kMaxPlayers; ++i) {
+            if (lobby::settings_applied(i) != settings_hash) {
                 return false;
             }
         }
@@ -3203,6 +3494,56 @@ struct OnlineComponent : NetplayComponent {
                                "plugins, compared by their contents: two builds of one version still differ, so share one "
                                "build's files. The 4 GB patch of the exe doesn't count. Nothing is sent: the one who differs "
                                "gets the files themselves"));
+        }
+        for (int i = 0; i < num_players && i < lobby::kMaxPlayers; ++i) {
+            const FileCheck& f = file_check[i];
+            if (i == local_control || (!lobby::host() && i != 0) || f.differs.empty()) {
+                continue;
+            }
+            ImGui::PushTextWrapPos(0.0f);
+            if (i == 0) {
+                ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.3f, 1.0f), _("%d of your loose files differ from the host's"),
+                    (int)f.differs.size());
+            } else {
+                ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.3f, 1.0f), _("%d of player %d's loose files differ from yours"),
+                    (int)f.differs.size(), i + 1);
+            }
+            ImGui::PopTextWrapPos();
+            ImGui::SameLine();
+            std::string help = _("Loose files under nativePC that one game loaded and the other lacks or has with other "
+                                 "contents: stage collision and schedulers, placements, motions, attack and defence "
+                                 "tables, chains, the MoveDef and ModelExtension lists. Every machine simulates everything, "
+                                 "so the games go out of sync where such a file is used. Copy the files across (mod "
+                                 "manager packages included) and restart the game; nothing is sent. The stage still "
+                                 "starts.");
+            help += "\n";
+            for (size_t k = 0; k < f.differs.size() && k < 24; ++k) {
+                help += "\n" + f.differs[k];
+            }
+            if (f.differs.size() > 24) {
+                help += "\n...";
+            }
+            gui::help_marker(help.c_str());
+        }
+        if (!session_settings::enabled() || !lobby::all_connected()) {
+            return;
+        }
+        if (lobby::host()) {
+            for (int i = 1; i < num_players && i < lobby::kMaxPlayers; ++i) {
+                if (lobby::settings_applied(i) != settings_hash) {
+                    ImGui::TextDisabled(_("Player %d: your settings are on their way"), i + 1);
+                    ImGui::SameLine();
+                    gui::help_marker(_("Every machine plays by the host's settings: the stage can start once every "
+                                       "player has them. What only changes what a player sees or hears stays theirs"));
+                }
+            }
+        } else {
+            ImGui::TextDisabled(session_settings::borrowed() || settings_hash ? _("You play by the host's settings")
+                                                                             : _("The host's settings are on their way"));
+            ImGui::SameLine();
+            gui::help_marker(_("Every machine plays by the host's settings: the greyed controls are the host's. Your own "
+                               "come back when you leave, and Save Config keeps writing yours. What only changes what you "
+                               "see or hear (graphics, displays, the HUD, the window, tools, pads) stays yours"));
         }
     }
 
@@ -3283,7 +3624,7 @@ struct OnlineComponent : NetplayComponent {
             }
         }
         const bool here_in_menu = mission_menu::in_mission_menu();
-        const bool can_start = lobby::all_connected() && code_ok() && everyone_ready && here_in_menu;
+        const bool can_start = lobby::all_connected() && code_ok() && settings_ok() && everyone_ready && here_in_menu;
         if (!can_start) {
             ImGui::BeginDisabled();
         }
@@ -3303,6 +3644,9 @@ struct OnlineComponent : NetplayComponent {
         } else if (lobby::all_connected() && !code_ok()) {
             ImGui::SameLine();
             ImGui::TextDisabled(_("(the code check isn't through)"));
+        } else if (lobby::all_connected() && !settings_ok()) {
+            ImGui::SameLine();
+            ImGui::TextDisabled(_("(sending your settings)"));
         } else if (!here_in_menu && lobby::all_connected()) {
             ImGui::SameLine();
             ImGui::TextDisabled(_("(go to your Mission Menu first)"));
@@ -3351,6 +3695,13 @@ struct OnlineComponent : NetplayComponent {
         }
         roster_seen = lobby::roster_serial() - 1;   // taken at the next frame
         lobby::set_blob(lobby::Blob::Code, session_check::code_text());
+        session_settings::apply_test_switch();
+        settings_hash = 0;
+        settings_sent.clear();
+        settings_refresh = 0;
+        if (lobby::host()) {
+            refresh_host_settings();   // every machine plays by the host's settings
+        }
         if (lobby_kind == lobby::Kind::Host) {
             lobby::set_blob(lobby::Blob::Save, session_save::own_text());   // the session plays with the host's save
         }
@@ -3372,8 +3723,16 @@ struct OnlineComponent : NetplayComponent {
         return true;
     }
 
-    // The host: the start picker's stage, for every machine.
-    void start_for_everyone() {
+    // The host: the start picker's stage, for every machine. false: not yet (the settings changed since the others took
+    // them: they go out first).
+    bool start_for_everyone() {
+        const uint32_t sent = settings_hash;
+        refresh_host_settings();
+        if (settings_hash != sent) {
+            spdlog::screen(_("netplay: your settings changed: they go to the others first, then the stage can start"),
+                0xFF9ACDFF);
+            return false;
+        }
         static const int character_values[] = {4, 0, 6, 2};   // the Mission Menu's, for the picker's characters
         lobby::Start s;
         s.id = ++start_id;
@@ -3386,8 +3745,12 @@ struct OnlineComponent : NetplayComponent {
         for (int i = 0; i < 4 && i < coop::kMaxPlayers; ++i) {
             s.characters[i] = (uint8_t)coop::players[i].character;
         }
+        s.rules = lobby::kStartRules | (coop_pvp::push ? lobby::kStartPush : 0) | (coop_pvp::hits ? lobby::kStartHits : 0) |
+            (coop_pvp::players_first ? lobby::kStartPlayersFirst : 0) |
+            (coop_pvp::dt_from_players ? lobby::kStartDtFromPlayers : 0);
         lobby::start(s);
         do_start(s);
+        return true;
     }
 
     // Every machine, the host's start in hand: the Mission Menu launches it and the session starts at that stage's load
@@ -3406,6 +3769,12 @@ struct OnlineComponent : NetplayComponent {
         }
         for (int i = 1; i < 4 && i < coop::kMaxPlayers; ++i) {
             coop::players[i].character = s.characters[i] <= 1 ? s.characters[i] : 0;
+        }
+        coop::forget_carry();
+        if (!lobby::host() && (s.rules & lobby::kStartRules)) {
+            // the rules the host started with (the rules message may be a second behind), fixed for the run
+            set_pvp_rules((s.rules & lobby::kStartPush) != 0, (s.rules & lobby::kStartHits) != 0,
+                (s.rules & lobby::kStartPlayersFirst) != 0, (s.rules & lobby::kStartDtFromPlayers) != 0);
         }
         run_locked = true;
         ArcadeMode::Launch launch;
@@ -3431,8 +3800,21 @@ struct OnlineComponent : NetplayComponent {
     }
 
     // to_menu: in a stage played together (a session or the start for everyone), go back to the Mission Menu after
+    // Test switch DMC4_TEST_RESTART: back to the Mission Menu, the lobby kept, and the command line's start once more.
+    void test_restart() {
+        auto_started = false;
+        g_to_mission_menu = true;
+    }
+
     void leave(bool to_menu = false) {
         session_save::restore();
+        session_settings::restore();   // a guest's own settings back
+        settings_hash = 0;
+        settings_sent.clear();
+        files_sent.clear();
+        for (FileCheck& f : file_check) {
+            f = FileCheck{};
+        }
         run_locked = false;
         locked_pick = -1;
         if (to_menu && (session || connect_requested)) {
@@ -3475,6 +3857,8 @@ struct OnlineComponent : NetplayComponent {
 
     // Every frame, in menus too: this machine's hello, the host's rules out, or in.
     void lobby_frame() {
+        session_settings::set_state(lobby::is_open(), lobby::host(), run_locked || session != nullptr);
+        g_rules_fixed = lobby::is_open() && (run_locked || session != nullptr);
         if (!lobby::is_open()) {
             return;
         }
@@ -3510,8 +3894,24 @@ struct OnlineComponent : NetplayComponent {
             for (CodeCheck& c : code_check) {
                 c = CodeCheck{};
             }
+            for (FileCheck& f : file_check) {
+                f = FileCheck{};
+            }
+            files_refresh = 0;
         }
         check_code();
+        if (!session) {
+            check_files();   // between sessions only (menus, loading): it reads the files
+        }
+        if (!run_locked && !session) {
+            // the host's settings: fixed during a run, sent and taken between runs
+            if (!lobby::host()) {
+                take_host_settings();
+            } else if (--settings_refresh <= 0) {
+                settings_refresh = 30;   // half a second
+                refresh_host_settings();
+            }
+        }
         if (lobby::host()) {
             // the host's edits of the registered settings: a version every guest has is the one its input names
             host_rules::host_frame();
@@ -3526,15 +3926,14 @@ struct OnlineComponent : NetplayComponent {
                 host_rules::set_in_force(v);
             }
             if (auto_start_players > 1 && !auto_started && num_players >= auto_start_players && lobby::all_connected() &&
-                code_ok() && mission_menu::in_mission_menu()) {
+                code_ok() && settings_ok() && files_known() && mission_menu::in_mission_menu()) {
                 bool all_waiting = true;
                 for (int i = 1; i < num_players; ++i) {
                     all_waiting &= lobby::peer(i).where == lobby::Where::MissionMenu;
                 }
-                if (all_waiting) {
+                if (all_waiting && start_for_everyone()) {
                     auto_started = true;
                     probe_log("lobby: the command line's start, for everyone");
-                    start_for_everyone();
                 }
             }
         }
@@ -3587,13 +3986,20 @@ struct OnlineComponent : NetplayComponent {
                 coop::players[i].character = r.character[i];
             }
         }
-        coop_pvp::push = r.push != 0;
-        if (coop_pvp::hits != (r.hits != 0)) {
-            coop_pvp::hits = r.hits != 0;
+        if (!run_locked && !session) {
+            // fixed during a run: every machine would take a change on another frame
+            set_pvp_rules(r.push != 0, r.hits != 0, r.players_first != 0, r.dt_from_players != 0);
+        }
+    }
+
+    static void set_pvp_rules(bool push, bool hits, bool players_first, bool dt_from_players) {
+        coop_pvp::push = push;
+        if (coop_pvp::hits != hits) {
+            coop_pvp::hits = hits;
             coop_pvp::retry();
         }
-        coop_pvp::players_first = r.players_first != 0;
-        coop_pvp::dt_from_players = r.dt_from_players != 0;
+        coop_pvp::players_first = players_first;
+        coop_pvp::dt_from_players = dt_from_players;
     }
 
     GekkoSession* get_session() override { return session; }
@@ -4258,6 +4664,7 @@ static void apply_recorded_input(const unsigned char* inputs)
         return;
     }
     write_input_to_pad(*(const NetplayInputInfo*)inputs, game_pad());
+    net_input::apply(0, mod_input_of(*(const NetplayInputInfo*)inputs));
 }
 
 // Online: every player's recorded input goes to their own control's pad. Control 0's also goes to the game's own pad when
@@ -4267,6 +4674,7 @@ static void apply_recorded_input_control(const NetplayInputInfo& recorded, int c
 {
     sDevil4Pad* pad = netplay_pad_for(control);
     write_input_to_pad(recorded, pad);
+    net_input::apply(control, mod_input_of(recorded));
     if (control == 0 && game_pad() && game_pad() != pad) {
         write_input_to_pad(recorded, game_pad());
     }
@@ -5365,9 +5773,42 @@ static LONG CALLBACK probe_fault_logger(EXCEPTION_POINTERS* info)
         (unsigned)info->ExceptionRecord->ExceptionInformation[1], g_probe_phase, g_probe_tick, g_probe.frame, g_tick_frame,
         g_sctx.g_resimulating ? " (again)" : "");
     probe_log(line);
+    {
+        char stack[160];
+        stack_addresses(c, stack, sizeof stack);
+        snprintf(line, sizeof line, "  stack%s", stack);
+        probe_log(line);
+    }
     // inside MtHeapAllocator (allocate / free walk the blocks): the words around each heap register, to see what wrote
-    // over a block header
-    const bool in_allocator = c.Eip >= 0x008BB000 && c.Eip < 0x008BC000;
+    // over a block header. The tail's model pass (sub_8AFE20 0x8AFE42) meeting a unit without a vtable gets the unit
+    // traces too (DMC4_TRACE_UNIT_ALLOCS: who made and freed that block).
+    const bool in_allocator = (c.Eip >= 0x008BB000 && c.Eip < 0x008BC000) || c.Eip == 0x008AFE42;
+    if (c.Eip == 0x008AFE42) {
+        // which move line holds the dead unit (esi), the unit before it, and what its first word was in the frames kept
+        if (const sUnit* su = (const sUnit*)*(const uintptr_t*)0x00E552CC) {
+            for (int ln = 0; ln < 32; ++ln) {
+                uintptr_t prev = 0;
+                int n = 0;
+                for (uintptr_t u = (uintptr_t)su->mMoveLine[ln].mTop; u && n < 4096; prev = u, u = *(const uintptr_t*)(u + 8), ++n) {
+                    if (u != (uintptr_t)c.Esi) {
+                        continue;
+                    }
+                    snprintf(line, sizeof line, "  dead unit %08X on move line %d, #%d, after %08X (first word %08X)",
+                        (unsigned)c.Esi, ln, n, (unsigned)prev, prev ? *(const uint32_t*)prev : 0u);
+                    probe_log(line);
+                    break;
+                }
+            }
+        }
+        const heap_snapshot::Stats& st = heap_snapshot::stats();
+        for (int f = st.newest_frame; f >= st.oldest_frame && f > st.newest_frame - 12; --f) {
+            uint32_t words[4] = {};
+            if (heap_snapshot::read_at(f, (uintptr_t)c.Esi, words, sizeof words)) {
+                snprintf(line, sizeof line, "  f%d kept: %08X %08X %08X %08X", f, words[0], words[1], words[2], words[3]);
+                probe_log(line);
+            }
+        }
+    }
     // diagnostics: which co-op player a register's unit is, and Nero's models in the resource table (sDevil4Resource
     // +0x1038, 0x2000 slots; cResource +0x04 path, +0x44 count, +0x48 attr, +0x4C state)
     {
@@ -6143,9 +6584,19 @@ static void __stdcall devil4_main_move_loop(sDevil4Main* main) {
     if (local_world::enabled() != fixed_timing_wanted()) {
         static bool routed = false;
         if (!routed) {
-            // the GPU particles' own per-frame allocations (their prelude and tail calls, 0xAA0000..0xAB0000)
+            // the GPU particles' own per-frame allocations (their prelude and tail calls, 0xAA0000..0xAB0000), but not the
+            // units the stages make whose newInstance lies there: shadow lights (Bloody Palace 80 has cuboid ones) and flat
+            // water spawned in the local heap and linked on the synced lines, so every rewind left those lists pointing at
+            // units of the abandoned frames (a dead unit in the tail's model pass 0x8AFE42, heap faults), and the water
+            // never went back with the frames (Bloody Palace 79: desyncs from f0)
             if (!test_switch("DMC4_NO_ROUTE")) {
                 local_world::route_code(0x00AA0000, 0x00AB0000);
+                local_world::keep_code(0x00AA0690, 0x00AA072E);   // uPointShadowLight
+                local_world::keep_code(0x00AA0AA0, 0x00AA0BF1);   // uSpotShadowLight
+                local_world::keep_code(0x00AA14F0, 0x00AA15DC);   // uCapsuleShadowLight
+                local_world::keep_code(0x00AA1B20, 0x00AA1EF6);   // uCuboidShadowLight
+                local_world::keep_code(0x00AA9360, 0x00AA9385);   // uFlatWater
+                local_world::keep_code(0x00AAF3F0, 0x00AAF454);   // uAdhesion
             }
             routed = true;
         }
@@ -6873,13 +7324,15 @@ std::optional<std::string> CoopOnline::on_initialize() {
     return std::nullopt;
 }
 
-// g_to_mission_menu: once a stage runs (player 1 is in it and the area is aGame), aGame::move's state (+0x04) goes to 10:
-// its case 10 (0x402AF8) kills every unit and changes the area to aMission00 (the Mission Menu), the game over screen's
-// Mission Select. Already in the Mission Menu: nothing to do.
+// g_to_mission_menu: once a stage runs (player 1 is in it and the area is aGame), the area changes to aMission00 (the
+// Mission Menu) as the game over screen's Mission Select does (sub_743880 case 6): sArea::changeArea (vtable +0x24,
+// 0x8DB7C0) only files the request (sArea +0x3828), and sArea's move makes the change. Already in the Mission Menu:
+// nothing to do.
 static void back_to_mission_menu()
 {
-    constexpr uintptr_t kAGameVtable = 0x00B8FA7C;
-    constexpr uint8_t kStateMissionSelect = 10;
+    constexpr uintptr_t kAGameVtable = 0x00B8FF60;    // aGame (0xB8FA7C is aDemoDigest's)
+    constexpr uintptr_t kMission00Dti = 0x00E55E48;   // aMission00::DTI
+    constexpr uintptr_t kChangeArea = 0x24;           // sArea vtable: changeArea(MtDTI*)
     if (!g_to_mission_menu) {
         return;
     }
@@ -6892,11 +7345,10 @@ static void back_to_mission_menu()
     if (!game || *(const uintptr_t*)game != kAGameVtable || !player_info::player(0)) {
         return;   // loading, or not in a stage yet: wait
     }
-    uint8_t& state = *(uint8_t*)(game + 0x04);
-    char text[80];
-    snprintf(text, sizeof text, "back to the Mission Menu (aGame state %d)", (int)state);
-    probe_log(text);
-    state = kStateMissionSelect;
+    probe_log("back to the Mission Menu (the game over screen's Mission Select)");
+    using ChangeArea = void(__thiscall*)(sArea*, uintptr_t);
+    const uintptr_t vtable = *(const uintptr_t*)area;
+    (*(const ChangeArea*)(vtable + kChangeArea))(area, kMission00Dti);
     g_to_mission_menu = false;
 }
 
@@ -6905,6 +7357,10 @@ void CoopOnline::on_frame(fmilliseconds& dt) {
     if (g_test_leave_due) {   // DMC4_TEST_LEAVE: the Leave button, outside the session's tick
         g_test_leave_due = false;
         g_online_component.leave(true);
+    }
+    if (g_test_restart_due) {   // DMC4_TEST_RESTART
+        g_test_restart_due = false;
+        g_online_component.test_restart();
     }
     back_to_mission_menu();
     if (g_netplay) {
@@ -6970,7 +7426,8 @@ static void test_spawn_tick(void*)
 
 // Test switches DMC4_TEST_LEAVE=<frame> / DMC4_TEST_QUIT=<frame>: on the forward tick of session frame <frame> (the
 // first session that gets there), this machine leaves as the Leave button does (after the frame: the session can't end
-// inside its own tick) or ends its process at once, as a crash or a closed window does.
+// inside its own tick) or ends its process at once, as a crash or a closed window does. DMC4_TEST_RESTART=<frame> (on
+// every machine): back to the Mission Menu with the lobby kept, where the command line's start starts a second run.
 static void test_leave_tick(void*)
 {
     const int f = frame_hooks::tick_frame();
@@ -6987,6 +7444,12 @@ static void test_leave_tick(void*)
         g_test_leave_at = 0;
         g_test_leave_due = true;
         snprintf(text, sizeof text, "test: leaving at f%d", f);
+        probe_log(text);
+    }
+    if (g_test_restart_at > 0 && f == g_test_restart_at) {
+        g_test_restart_at = 0;
+        g_test_restart_due = true;
+        snprintf(text, sizeof text, "test: back to the Mission Menu at f%d, for a second start", f);
         probe_log(text);
     }
 }
@@ -7027,7 +7490,10 @@ void CoopOnline::on_config_load(const utility::Config& cfg) {
     if (const char* v = test_switch("DMC4_TEST_QUIT")) {
         g_test_quit_at = std::atoi(v);
     }
-    if (g_test_leave_at > 0 || g_test_quit_at > 0) {
+    if (const char* v = test_switch("DMC4_TEST_RESTART")) {
+        g_test_restart_at = std::atoi(v);
+    }
+    if (g_test_leave_at > 0 || g_test_quit_at > 0 || g_test_restart_at > 0) {
         frame_hooks::add(frame_hooks::TICK_START, &test_leave_tick, nullptr, "netplay test leave / quit");
     }
     g_heap_restore = cfg.get<bool>("netplay_heap_restore").value_or(true);
@@ -7219,6 +7685,11 @@ void set_online(bool on)
 bool rules_from_host()
 {
     return online() && lobby::is_open() && !lobby::host();
+}
+
+bool rules_fixed()
+{
+    return online() && g_rules_fixed;
 }
 
 bool session_armed()

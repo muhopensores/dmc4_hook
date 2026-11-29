@@ -1,3 +1,4 @@
+#include "../sdk/ConfigFile.hpp"
 #include "AreaJump.hpp"
 #include <array>
 #include <algorithm>
@@ -117,15 +118,18 @@ bool capture_bp_progress_values_safe() {
 }
 
 void save_bp_progress_config() {
+    if (!config_file::writable()) {
+        return;
+    }
     utility::Config cfg{};
-    cfg.load(CONFIG_FILENAME);
+    cfg.load(config_file::name());
     cfg.set<int>("saved_bp_floor", savedBPFloor);
     cfg.set<float>("saved_bp_timer", savedBPTimer);
     cfg.set<int>("saved_orbs", savedOrbs);
     cfg.set<float>("saved_hp", savedHP);
     cfg.set<float>("saved_dt", savedDT);
     cfg.set<float>("saved_style_points", savedStylePoints);
-    cfg.save(CONFIG_FILENAME);
+    cfg.save(config_file::name());
 }
 
 bool queue_bp_progress_restore_safe() {

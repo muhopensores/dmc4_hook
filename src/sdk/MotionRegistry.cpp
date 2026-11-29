@@ -2,6 +2,7 @@
 #include "LmtMerge.hpp"
 #include "Devil4.hpp"
 #include "MtMemoryStream.hpp"
+#include "LoadedFiles.hpp"
 
 #include <spdlog/spdlog.h>
 #include <algorithm>
@@ -134,6 +135,7 @@ namespace {
         if (size < 0) return false;
         out.resize((size_t)size);
         f.seekg(0);
+        loaded_files::note("nativePC\\" + path + ".lmt");
         return (bool)f.read((char*)out.data(), (std::streamsize)size);   // one read (istreambuf_iterator was ~6x slower)
     }
 
