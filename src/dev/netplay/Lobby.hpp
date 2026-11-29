@@ -82,6 +82,7 @@ enum class Blob : uint8_t {
     Code = 0,       // the code each machine runs (session_check::code_text)
     Settings = 1,   // the host's config map
     Files = 2,      // the files each machine's game loaded
+    Save = 3,       // the host's save data for the session's gameplay (session_save::own_text)
     Count
 };
 void set_blob(Blob kind, const std::string& text);   // this machine's own (an empty text sends nothing)
@@ -104,6 +105,7 @@ struct Start {
     int16_t floor = 1;
     uint8_t character = 6;    // player 1's, the menu's (0-3 Dante, 4-7 Nero)
     uint8_t spare = 0;
+    uint8_t characters[4] = {};   // players 2-4's (co-op: 0 Nero, 1 Dante) as the host had them: the whole run spawns them so
 };
 void start(const Start& s);     // host: sent until every other machine confirms it
 bool start_confirmed();         // host: every machine has it

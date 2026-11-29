@@ -42,6 +42,8 @@ struct HeapStats {
     size_t size = 0;
     bool included = false;
     uint32_t shadow_pages = 0;   // pages the shadow holds (written at least once)
+    double scan_ms = 0.0;        // the saves' write-watch scans of it, summed since begin()
+    uint64_t scan_pages = 0;     // the dirty pages they found
     uint32_t last_dirty = 0;     // pages written between the last two saves
     uint32_t max_dirty = 0;
 };
@@ -56,6 +58,9 @@ struct Stats {
     uint32_t saves = 0, loads = 0;
     uint32_t repeat_saves = 0;   // saves of a frame already held (ignored)
     float last_save_ms = 0.0f, max_save_ms = 0.0f;
+    // the saves' time by part, summed since begin(): the sound locks, write-watch scans of the heaps not kept (their
+    // panel counts) and of the kept ones, page copies, blobs, the resource hold, the rest (mods, sound units, the trim)
+    double save_part_ms[7] = {};
     float last_load_ms = 0.0f, max_load_ms = 0.0f;
     uint32_t last_load_pages = 0;
     size_t pool_bytes = 0;       // shadow + undo buffers
@@ -72,6 +77,7 @@ void install_early();
 bool available();                // the heaps were made under write watch
 bool active();
 bool begin(int max_records);     // keeps at most max_records loadable frames
+void set_max_records(int max_records);   // the same during a session: from the next save on
 void end();
 bool save(int frame);
 bool load(int frame);

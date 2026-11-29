@@ -1,10 +1,14 @@
 #include "NetLink.hpp"
+#include "../../sdk/TestSwitch.hpp"
 
 #include "gekkonet.h"
 
+#include <windows.h>
 #include <algorithm>
+#include <cstdio>
 #include <cstring>
 #include <deque>
+#include <random>
 
 namespace net_link {
 namespace {
@@ -42,6 +46,81 @@ static_assert(sizeof(Head) == 24, "net_link::Head is the wire header");
 GekkoNetAdapter* g_inner = nullptr;
 GekkoNetAdapter g_outer{};
 
+// Test switch DMC4_TEST_LATENCY=<ms>[:<jitter ms>[:<loss %>]]: every datagram this machine sends (GekkoNet's, the lobby's,
+// the resync's) waits <ms> plus a uniform 0..<jitter> before it goes out, and <loss %> of them never do: a long-distance
+// link between machines on one PC. Each machine holds only its own sends, so two at 250 make a 500 ms round trip; with
+// jitter, later datagrams can overtake earlier ones, as on the internet. Dev builds only (test_switch).
+struct Delayed {
+    uint64_t due_ms;
+    std::string to;
+    std::vector<char> data;
+};
+struct Latency {
+    bool on = false;
+    int ms = 0, jitter_ms = 0;
+    double loss = 0.0;   // 0..1
+};
+const Latency& latency()
+{
+    static const Latency l = [] {
+        Latency out;
+        if (const char* v = test_switch("DMC4_TEST_LATENCY")) {
+            int ms = 0, jitter = 0;
+            double loss = 0.0;
+            sscanf_s(v, "%d:%d:%lf", &ms, &jitter, &loss);
+            out.ms = std::max(0, ms);
+            out.jitter_ms = std::max(0, jitter);
+            out.loss = std::clamp(loss / 100.0, 0.0, 1.0);
+            out.on = out.ms > 0 || out.jitter_ms > 0 || out.loss > 0.0;
+        }
+        return out;
+    }();
+    return l;
+}
+std::deque<Delayed> g_delayed;   // by due time
+std::mt19937 g_link_rng{0x1A7E5u};
+
+void send_now(const std::string& to, const char* data, int length)
+{
+    if (!g_inner || !g_inner->send_data) {
+        return;
+    }
+    GekkoNetAddress addr{};
+    addr.data = (void*)to.data();
+    addr.size = (unsigned int)to.size();
+    g_inner->send_data(&addr, data, length);
+}
+
+// the datagrams whose time has come
+void flush_delayed()
+{
+    const uint64_t now = GetTickCount64();
+    while (!g_delayed.empty() && g_delayed.front().due_ms <= now) {
+        const Delayed& d = g_delayed.front();
+        send_now(d.to, d.data.data(), (int)d.data.size());
+        g_delayed.pop_front();
+    }
+}
+
+// every send goes through here: at once, or held (DMC4_TEST_LATENCY)
+void send_out(const std::string& to, const char* data, int length)
+{
+    const Latency& l = latency();
+    if (!l.on) {
+        send_now(to, data, length);
+        return;
+    }
+    if (l.loss > 0.0 && std::uniform_real_distribution<double>(0.0, 1.0)(g_link_rng) < l.loss) {
+        return;
+    }
+    const int jitter = l.jitter_ms > 0 ? std::uniform_int_distribution<int>(0, l.jitter_ms)(g_link_rng) : 0;
+    Delayed d{GetTickCount64() + (uint64_t)(l.ms + jitter), to, std::vector<char>(data, data + length)};
+    auto at = std::upper_bound(g_delayed.begin(), g_delayed.end(), d.due_ms,
+        [](uint64_t due, const Delayed& x) { return due < x.due_ms; });
+    g_delayed.insert(at, std::move(d));
+    flush_delayed();
+}
+
 struct Assembly {
     bool active = false;
     std::string from;
@@ -74,10 +153,7 @@ void send_raw(const std::string& to, const std::vector<uint8_t>& packet)
     if (!g_inner || !g_inner->send_data || to.empty()) {
         return;
     }
-    GekkoNetAddress addr{};
-    addr.data = (void*)to.data();
-    addr.size = (unsigned int)to.size();
-    g_inner->send_data(&addr, (const char*)packet.data(), (int)packet.size());
+    send_out(to, (const char*)packet.data(), (int)packet.size());
 }
 
 void on_offer_chunk(const std::string& from, const Head& h, const uint8_t* body, uint32_t n)
@@ -161,8 +237,8 @@ bool handle(const GekkoNetResult* r)
 
 void outer_send(GekkoNetAddress* addr, const char* data, int length)
 {
-    if (g_inner && g_inner->send_data) {
-        g_inner->send_data(addr, data, length);
+    if (g_inner && g_inner->send_data && addr && addr->data) {
+        send_out(std::string((const char*)addr->data, addr->size), data, length);
     }
 }
 
@@ -182,6 +258,7 @@ GekkoNetResult** outer_receive(int* length)
     if (!g_inner || !g_inner->receive_data) {
         return nullptr;
     }
+    flush_delayed();   // DMC4_TEST_LATENCY: polled every frame
     int n = 0;
     GekkoNetResult** results = g_inner->receive_data(&n);
     int kept = 0;
@@ -221,6 +298,7 @@ GekkoNetAdapter* wrap(GekkoNetAdapter* inner)
 
 void reset()
 {
+    g_delayed.clear();   // they were for the adapter that goes
     g_assembly = Assembly{};
     g_offer_ready = false;
     g_offer = Offer{};

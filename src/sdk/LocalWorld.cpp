@@ -108,6 +108,39 @@ bool trace_unit_allocs()
 }
 uintptr_t unit_heap() { return *(const uintptr_t*)0x00E1434C; }
 
+// DMC4_TRACE_LOCAL_HEAP: one ring of the local heap's allocations and frees (any thread: a slot is claimed by an atomic index)
+constexpr int kLocalEvents = 1 << 16;
+HeapEvent* g_local_events = nullptr;
+volatile LONG g_local_event_next = 0;
+bool trace_local_heap()
+{
+    static const bool on = [] {
+        if (!test_switch("DMC4_TRACE_LOCAL_HEAP")) {
+            return false;
+        }
+        g_local_events = (HeapEvent*)VirtualAlloc(nullptr, sizeof(HeapEvent) * kLocalEvents, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        return g_local_events != nullptr;
+    }();
+    return on;
+}
+void note_local_event(uintptr_t p, uint32_t size)
+{
+    const LONG n = InterlockedIncrement(&g_local_event_next);
+    HeapEvent& e = g_local_events[(n - 1) & (kLocalEvents - 1)];
+    e.p = 0;   // claimed: a reader skips it until it is whole
+    e.size = size;
+    e.seq = (uint32_t)n;
+    e.frame = frame_hooks::tick_frame();
+    e.thread = GetCurrentThreadId();
+    void* stack[9] = {};
+    const USHORT frames = CaptureStackBackTrace(2, 8, stack, nullptr);
+    for (int k = 0; k < 8; ++k) {
+        e.stack[k] = k < frames ? (uintptr_t)stack[k] : 0;
+    }
+    MemoryBarrier();
+    e.p = p;
+}
+
 void __fastcall free_detour(uintptr_t self, void*, void* p)
 {
     if (p && trace_unit_allocs() && (self == unit_heap() || owner_of((uintptr_t)p) == unit_heap())) {
@@ -120,6 +153,9 @@ void __fastcall free_detour(uintptr_t self, void*, void* p)
     if (owner && owner != self) {
         g_rerouted.fetch_add(1, std::memory_order_relaxed);
         self = owner;
+    }
+    if (p && g_local && (owner == g_local || (!owner && self == g_local)) && trace_local_heap()) {
+        note_local_event((uintptr_t)p, 0);
     }
     g_free_original(self, p);
 }
@@ -210,6 +246,9 @@ void* __fastcall alloc_detour(uintptr_t self, void*, size_t size, int align)
     }
     if (p && size && g_zero_fill.load(std::memory_order_relaxed) && zero_filled_heap(self)) {
         std::memset(p, 0, size);
+    }
+    if (p && self == g_local && g_local && trace_local_heap()) {
+        note_local_event((uintptr_t)p, (uint32_t)(size ? size : 1));
     }
     if (p && self == g_local && g_local) {
         Origin& o = g_origins[(InterlockedIncrement(&g_origin_next) - 1) & (kOrigins - 1)];
@@ -518,6 +557,32 @@ bool contains(uintptr_t p)
 uintptr_t allocator()
 {
     return g_local;
+}
+
+int local_heap_history(uintptr_t block, HeapEvent* out, int max)
+{
+    if (!g_local_events || max <= 0) {
+        return 0;
+    }
+    // the latest `max` by seq: a pass for each, newest first, then reversed
+    int n = 0;
+    uint32_t below = 0xFFFFFFFFu;
+    while (n < max) {
+        const HeapEvent* best = nullptr;
+        for (int i = 0; i < kLocalEvents; ++i) {
+            const HeapEvent& e = g_local_events[i];
+            if (e.p == block && e.seq < below && (!best || e.seq > best->seq)) {
+                best = &e;
+            }
+        }
+        if (!best) {
+            break;
+        }
+        out[n++] = *best;
+        below = best->seq;
+    }
+    std::reverse(out, out + n);
+    return n;
 }
 
 int origin(uintptr_t p, void** stack, int max)

@@ -416,6 +416,8 @@ set(DEV_SRC
   dev/netplay/Lobby.cpp
   dev/netplay/SessionCheck.hpp
   dev/netplay/SessionCheck.cpp
+  dev/netplay/SessionSave.hpp
+  dev/netplay/SessionSave.cpp
   dev/netplay/FramePacer.hpp
   dev/movedef/XmlMove.hpp
   dev/movedef/XmlMove.cpp
@@ -543,6 +545,8 @@ set(SDK_SRC
     sdk/InputCommand.cpp
     sdk/EnemyStep.hpp
     sdk/EnemyStep.cpp
+    sdk/PlayerTypes.hpp
+    sdk/PlayerTypes.cpp
     sdk/BossMoves.hpp
     sdk/BossMoves.cpp
     sdk/PlayerExt.hpp

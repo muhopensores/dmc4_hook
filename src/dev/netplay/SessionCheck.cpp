@@ -5,6 +5,7 @@
 
 #include <windows.h>
 #include <algorithm>
+#include <cstddef>
 #include <cstdio>
 #include <fstream>
 #include <iterator>
@@ -26,17 +27,61 @@ std::string module_path(HMODULE module)
     return out;
 }
 
-// the file's content hash as 8 hex digits ("missing" when it can't be read)
-std::string file_hash(const std::string& path)
+std::string hex8(uint32_t h)
+{
+    char hex[16];
+    snprintf(hex, sizeof hex, "%08X", h);
+    return hex;
+}
+
+bool read_file(const std::string& path, std::string& bytes)
 {
     std::ifstream f(path, std::ios::binary);
     if (!f) {
+        return false;
+    }
+    bytes.assign((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    return true;
+}
+
+// the file's content hash as 8 hex digits ("missing" when it can't be read)
+std::string file_hash(const std::string& path)
+{
+    std::string bytes;
+    return read_file(path, bytes) ? hex8(lobby::text_hash(bytes)) : "missing";
+}
+
+// The exe's sections (the code and data the game runs), without its headers: the 4 GB patch
+// (DevilMayCry4_DX9_laa.exe) sets the large-address-aware flag and the checksum there and nothing else, so a patched
+// and a plain copy of one exe hash the same. A file that isn't a readable PE hashes whole.
+std::string exe_hash(const std::string& path)
+{
+    std::string bytes;
+    if (!read_file(path, bytes)) {
         return "missing";
     }
-    const std::string bytes((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
-    char hex[16];
-    snprintf(hex, sizeof hex, "%08X", lobby::text_hash(bytes));
-    return hex;
+    const auto* p = reinterpret_cast<const uint8_t*>(bytes.data());
+    const size_t n = bytes.size();
+    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(p);
+    if (n < sizeof(IMAGE_DOS_HEADER) || dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew <= 0 ||
+        (size_t)dos->e_lfanew + sizeof(IMAGE_NT_HEADERS32) > n) {
+        return hex8(lobby::text_hash(bytes));
+    }
+    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS32*>(p + dos->e_lfanew);
+    const size_t first = (size_t)dos->e_lfanew + offsetof(IMAGE_NT_HEADERS32, OptionalHeader) + nt->FileHeader.SizeOfOptionalHeader;
+    const size_t count = nt->FileHeader.NumberOfSections;
+    if (nt->Signature != IMAGE_NT_SIGNATURE || first + count * sizeof(IMAGE_SECTION_HEADER) > n) {
+        return hex8(lobby::text_hash(bytes));
+    }
+    std::string sections;
+    for (size_t i = 0; i < count; ++i) {
+        const auto* s = reinterpret_cast<const IMAGE_SECTION_HEADER*>(p + first + i * sizeof(IMAGE_SECTION_HEADER));
+        if (s->PointerToRawData < n) {
+            const size_t size = std::min<size_t>(s->SizeOfRawData, n - s->PointerToRawData);
+            sections.append(bytes, s->PointerToRawData, size);
+        }
+    }
+    return hex8(lobby::text_hash(sections));
 }
 
 std::map<std::string, std::string> parse(const std::string& text)
@@ -70,7 +115,7 @@ const std::string& code_text()
 {
     static const std::string text = [] {
         std::vector<std::string> lines;
-        lines.push_back("exe " + file_hash(module_path(nullptr)));
+        lines.push_back("exe " + exe_hash(module_path(nullptr)));
         HMODULE self = nullptr;
         GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
             (LPCSTR)&code_text, &self);

@@ -74,6 +74,18 @@ Stats stats();
 // Diagnostics: the call stack that allocated `p` in the local heap, if it is among the latest allocations (frames written).
 int origin(uintptr_t p, void** stack, int max);
 
+// Diagnostics (test switch DMC4_TRACE_LOCAL_HEAP): the local heap's latest allocations and frees, each with its caller's
+// stack, the session frame of the tick and the thread, so a fault can say what happened to a block before.
+struct HeapEvent {
+    uintptr_t p = 0;
+    uint32_t size = 0;         // 0 for a free
+    uint32_t seq = 0;          // the order of the events
+    int frame = -1;            // frame_hooks::tick_frame() then
+    uint32_t thread = 0;
+    uintptr_t stack[8] = {};
+};
+int local_heap_history(uintptr_t block, HeapEvent* out, int max);   // the latest `max` events of the block at `block`, oldest first
+
 // Diagnostics: the code sites that allocate from a heap (by its global) while counting is on, with their counts.
 struct Site {
     uintptr_t from;

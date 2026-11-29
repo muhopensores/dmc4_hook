@@ -1,7 +1,7 @@
 #pragma once
 // session_check - what every machine of an online session has to have the same (Vibed\Coop\online.md "Mods and
-// settings"). The code: the game exe, dmc4_hook.dll and each running plugin DLL, by content hash, never by version
-// (players build their own DLLs). The lobby sends each machine's list to the host and the host's to every guest
+// settings"). The code: the game exe (its sections: the 4 GB patch doesn't count), dmc4_hook.dll and each running plugin
+// DLL, by content hash, never by version (players build their own DLLs, so everyone needs the same files). The lobby sends each machine's list to the host and the host's to every guest
 // (lobby::Blob::Code); a difference blocks the host's Start for everyone.
 #include <string>
 #include <vector>

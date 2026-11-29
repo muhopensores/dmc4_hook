@@ -188,6 +188,14 @@ struct Region {
     uintptr_t allocator = 0;              // its MtHeapAllocator object
     std::vector<uint8_t*> shadow;         // per page, the content at the newest save; null = all zero
     std::vector<uint8_t> excluded;        // per page: 0 none, 1 partly, 2 whole page
+    // per page, written since the heap was made (every write-watch scan of it adds its pages; kept across sessions): a
+    // session's saves reset the watch, so the next session's begin() sees only what changed since, and a page written
+    // before without a copy would be put back as zeros by a rewind
+    std::vector<uint8_t> written;
+    // the session's saves and loads scan [base, scan_end) only: the allocator's blocks reach no further (scan_to_top)
+    uintptr_t scan_end = 0;
+    double scan_ms = 0.0;
+    uint64_t scan_pages = 0;
     uint32_t last_dirty = 0, max_dirty = 0, shadow_pages = 0;
 };
 
@@ -254,6 +262,31 @@ std::unordered_set<uintptr_t> g_held;
 std::unordered_map<uintptr_t, int> g_unheld_since;   // resources nothing but the hold keeps: the first frame they were so
 uint32_t g_freed_resources = 0;
 uintptr_t g_traced = 0;
+
+// Diagnostics (DMC4_TRACE_NEW_RES): the save that first saw each resource, the ones a load left behind (made by ticks the
+// load undid: they stay loaded), and when the game asks for one of those again (a file already there on this machine
+// may be read on the other).
+std::unordered_map<uintptr_t, int> g_first_seen;
+struct LeftByRewind {
+    int first_seen;   // the save that first saw it
+    int32_t own;      // its own count after the load
+};
+std::unordered_map<uintptr_t, LeftByRewind> g_left_by_rewind;
+bool trace_new_resources()
+{
+    static const bool on = test_switch("DMC4_TRACE_NEW_RES") != nullptr;
+    return on;
+}
+void trace_resource_line(const char* what, uintptr_t r, int frame, int other)
+{
+    if (FILE* f = std::fopen("netplay_probe.log", "a")) {
+        char path[72] = {};
+        std::memcpy(path, (const char*)r + 4, 64);
+        std::fprintf(f, "res %s f%d (%d) %08X %s, state %02X, own %d\n", what, frame, other, (unsigned)r, path,
+            (unsigned)*(const uint8_t*)(r + 0x4C), *(const int32_t*)(r + kResourceCount) - kHold);
+        std::fclose(f);
+    }
+}
 
 // cResource::release 0x8DDA00: eax = the resource manager, edi = the resource.
 void release_resource(uintptr_t manager, uintptr_t resource)
@@ -346,11 +379,33 @@ int32_t sound_count(const std::unordered_map<uintptr_t, int32_t>& refs, uintptr_
     return it == refs.end() ? 0 : it->second;
 }
 
+// The Resource heap's free bytes (MtHeapAllocator +0x04 = the bytes in use), and whether it runs short (under an eighth
+// of it left).
+bool resource_heap_short(size_t& free_bytes)
+{
+    for (int i = 0; i < g_region_count; ++i) {
+        const Region& r = g_regions[i];
+        if (r.allocator && r.size && r.name && std::strcmp(r.name, "Resource") == 0) {
+            const uint32_t used = *(const uint32_t*)(r.allocator + 4);
+            free_bytes = used < r.size ? r.size - used : 0;
+            return free_bytes < r.size / 8;
+        }
+    }
+    free_bytes = 0;
+    return false;
+}
+
 // New resources get the hold; the counts without it go into `out`. A resource nothing but the hold has kept since before
-// the oldest frame still kept is released for real: no rewind can bring back a holder of it any more (the hold kept every
-// short-lived resource otherwise, and a heap ran out).
+// the oldest frame still kept is released for real only while the Resource heap runs short (the hold keeps every
+// short-lived resource of a long session, and a heap ran out); otherwise it stays held until the session ends. A count
+// of 0 doesn't prove a resource unused: a rewind puts the counts back but not every reference the rewound frames took
+// or dropped outside the rewound heaps, and releasing at the count freed Dante's effect textures (effect\add\com\ec800_*)
+// while the renderer still drew them (0xA37B71) at a 500 ms round trip: 3 of 3 runs crashed, none with the release left
+// to the session's end.
 void hold_and_record(std::vector<std::pair<uintptr_t, int32_t>>& out, int frame, int oldest)
 {
+    size_t free_bytes = 0;
+    const bool short_of_room = resource_heap_short(free_bytes);
     std::unordered_map<uintptr_t, int32_t> sound_refs;
     count_sound_references(sound_refs);
     ResourceLock lock;
@@ -360,13 +415,25 @@ void hold_and_record(std::vector<std::pair<uintptr_t, int32_t>>& out, int frame,
         int32_t& count = *(int32_t*)(r + kResourceCount);
         if (g_held.insert(r).second) {
             count += kHold;
+            if (trace_new_resources()) {
+                g_first_seen[r] = frame;
+                trace_resource_line("new", r, frame, oldest);
+            }
         }
         const int32_t own = count - kHold;
+        if (trace_new_resources()) {
+            const auto left = g_left_by_rewind.find(r);
+            if (left != g_left_by_rewind.end() && own > left->second.own) {
+                trace_resource_line("asked for again", r, frame, left->second.first_seen);
+                g_left_by_rewind.erase(left);
+            }
+        }
         if (own > 0) {
             g_unheld_since.erase(r);
         } else {
             auto it = g_unheld_since.emplace(r, frame).first;
-            if (it->second < oldest) {
+            static const bool early = test_switch("DMC4_TEST_HOLD_RELEASE") != nullptr;   // test: the release by count alone
+            if (it->second < oldest && (short_of_room || early)) {
                 done.push_back(r);
             }
         }
@@ -385,8 +452,9 @@ void hold_and_record(std::vector<std::pair<uintptr_t, int32_t>>& out, int frame,
         if (FILE* f = std::fopen("netplay_probe.log", "a")) {   // diagnostics
             char path[72] = {};
             std::memcpy(path, (const char*)r + 4, 64);
-            std::fprintf(f, "hold: released %08X (%08X) %s at save f%d, count %d\n", (unsigned)r, *(const uint32_t*)r, path,
-                frame, *(const int32_t*)(r + kResourceCount));
+            std::fprintf(f, "hold: released %08X (%08X) %s at save f%d, count %d (the Resource heap has %u KB free)\n",
+                (unsigned)r, *(const uint32_t*)r, path, frame, *(const int32_t*)(r + kResourceCount),
+                (unsigned)(free_bytes / 1024));
             std::fclose(f);
         }
         g_unheld_since.erase(r);
@@ -485,14 +553,28 @@ bool g_scope_open = false;
 void release_hold()
 {
     g_unheld_since.clear();
-    ResourceLock lock;
-    for_resources([&](uintptr_t r) {
-        if (g_held.count(r)) {
-            int32_t& count = *(int32_t*)(r + kResourceCount);
-            count = std::max<int32_t>(count - kHold, 1);   // never 0 here: nothing would free it; it stays loaded
-        }
-    });
+    int held = 0, unheld = 0;
+    {
+        ResourceLock lock;
+        for_resources([&](uintptr_t r) {
+            if (g_held.count(r)) {
+                int32_t& count = *(int32_t*)(r + kResourceCount);
+                ++held;
+                unheld += count - kHold <= 0;
+                count = std::max<int32_t>(count - kHold, 1);   // never 0 here: nothing would free it; it stays loaded
+            }
+        });
+    }
     g_held.clear();
+    size_t free_bytes = 0;
+    resource_heap_short(free_bytes);
+    if (held) {
+        if (FILE* f = std::fopen("netplay_probe.log", "a")) {   // diagnostics: what the session's hold leaves loaded
+            std::fprintf(f, "hold: off, %d resources, %d kept by nothing but the hold (left at count 1), the Resource heap "
+                            "has %u KB free\n", held, unheld, (unsigned)(free_bytes / 1024));
+            std::fclose(f);
+        }
+    }
 }
 
 uint8_t* pool_get()
@@ -761,6 +843,52 @@ size_t collect_dirty(const Region& r)
     return (size_t)count;
 }
 
+// How far the heap's blocks reach, from the allocator (MtHeapAllocator, sub_8BB910 / sub_8BB6A0): a block header has +4
+// next, +16 used units, +20 free units after them (16 bytes each); new blocks are cut from the start of a free tail, so
+// the heap fills from its base, and the block whose free tail runs to the region's end is the top. A tail of 0x10000
+// units or more sits in the last size bin (head +0x238, first block +0x244, next +0x0C). 0: not found (the tail is
+// smaller, or another thread is moving it), scan the whole region.
+uintptr_t allocator_top(const Region& r)
+{
+    if (!r.allocator) {
+        return 0;
+    }
+    const uintptr_t base = (uintptr_t)r.base, end = base + r.size;
+    uintptr_t b = *(const volatile uintptr_t*)(r.allocator + 0x244);
+    for (int guard = 0; b && guard < 64; ++guard) {
+        if (b < base || b + 32 > end) {
+            return 0;
+        }
+        const uint32_t used = *(const volatile uint32_t*)(b + 16), free = *(const volatile uint32_t*)(b + 20);
+        if (b + ((uintptr_t)used + free) * 16 == end) {
+            return b + (uintptr_t)used * 16;
+        }
+        b = *(const volatile uintptr_t*)(b + 12);
+    }
+    return 0;
+}
+
+// The pages written since the last scan, among [base, scan_end). scan_end only grows in a session: a block freed below a
+// lower top would keep its pages written after the save, and a rewind wouldn't put them back. 2 MB above the top cover
+// a block another thread cuts while the top is read.
+constexpr uintptr_t kScanMargin = 2 * 1024 * 1024;
+size_t collect_dirty_to_top(Region& r)
+{
+    const uintptr_t base = (uintptr_t)r.base, end = base + r.size;
+    // test switch DMC4_TEST_SCAN_TOP: not yet checked over room changes, so the whole region otherwise (the scan's cost is
+    // mostly a fixed 0.12-0.2 ms a call, so it saves little: ~0.25 ms a save)
+    static const bool to_top = test_switch("DMC4_TEST_SCAN_TOP") != nullptr;
+    const uintptr_t top = to_top ? allocator_top(r) : 0;
+    const uintptr_t want = top ? std::min(end, (top + kScanMargin + kPage - 1) & ~(uintptr_t)(kPage - 1)) : end;
+    r.scan_end = std::max(r.scan_end, want);
+    ULONG_PTR count = g_watch.size();
+    ULONG granularity = 0;
+    if (GetWriteWatch(WRITE_WATCH_FLAG_RESET, r.base, r.scan_end - base, g_watch.data(), &count, &granularity) != 0) {
+        return 0;
+    }
+    return (size_t)count;
+}
+
 // Writes `src` (null = zeros) over page `page` of `r`, keeping excluded bytes as they are.
 // [from, to) of a page back from `src` (null = zeros), around the excluded ranges.
 void restore_span(uint8_t* dst, const uint8_t* src, uintptr_t from, uintptr_t to, bool partly_excluded)
@@ -935,6 +1063,8 @@ void refresh_stats()
         h.shadow_pages = r.shadow_pages;
         h.last_dirty = r.last_dirty;
         h.max_dirty = r.max_dirty;
+        h.scan_ms = r.scan_ms;
+        h.scan_pages = r.scan_pages;
     }
     g_stats.records = (uint32_t)g_records.size();
     g_stats.oldest_frame = g_records.empty() ? 0 : g_records.front().frame;
@@ -1387,6 +1517,8 @@ bool begin(int max_records)
         largest = std::max(largest, g_regions[i].pages);
     }
     g_watch.assign(largest + 1, nullptr);
+    const double begin_t0 = now_ms();
+    uint32_t earlier_pages = 0;
     for (int i = 0; i < g_region_count; ++i) {
         Region& r = g_regions[i];
         r.shadow.clear();
@@ -1396,10 +1528,18 @@ bool begin(int max_records)
             continue;
         }
         r.shadow.assign(r.pages, nullptr);
-        // never reset before: every page the game ever wrote; the others are still zero
+        if (r.written.size() != r.pages) {
+            r.written.assign(r.pages, 0);
+        }
+        r.scan_end = 0;
+        r.scan_ms = 0.0;
+        r.scan_pages = 0;
+        // the pages written since the watch was last reset: on the first begin every page the game ever wrote, later
+        // only what changed since the last session's last save (copied below with the rest of the written pages)
         const size_t n = collect_dirty(r);
         for (size_t k = 0; k < n; ++k) {
             const uint32_t page = (uint32_t)(((uint8_t*)g_watch[k] - r.base) / kPage);
+            r.written[page] = 1;
             if (r.excluded[page] == 2) {
                 continue;
             }
@@ -1412,6 +1552,66 @@ bool begin(int max_records)
             std::memcpy(copy, g_watch[k], kPage);
             r.shadow[page] = copy;
             ++r.shadow_pages;
+        }
+        // pages written before that (an earlier session's): a page without a copy is put back as zeros by a rewind
+        for (uint32_t page = 0; page < (uint32_t)r.pages; ++page) {
+            if (r.shadow[page] || !r.written[page] || r.excluded[page] == 2) {
+                continue;
+            }
+            uint8_t* copy = pool_get();
+            if (!copy) {
+                fail("out of memory for the shadow");
+                end();
+                return false;
+            }
+            std::memcpy(copy, r.base + (size_t)page * kPage, kPage);
+            r.shadow[page] = copy;
+            ++r.shadow_pages;
+            ++earlier_pages;
+        }
+    }
+    // diagnostics: how far each kept heap's blocks reach (MtHeapAllocator blocks: +4 next, +16 used units, +20 free units
+    // after them; new blocks are cut from the start of a free tail, so the heap fills from its base)
+    static bool extents_logged = false;   // the process's first session only
+    if (FILE* f = extents_logged ? nullptr : std::fopen("netplay_probe.log", "a")) {
+        extents_logged = true;
+        for (int i = 0; i < g_region_count; ++i) {
+            const Region& r = g_regions[i];
+            if (!r.include) {
+                continue;
+            }
+            const uintptr_t base = (uintptr_t)r.base, end = base + r.size;
+            uintptr_t top = base;
+            uint32_t blocks = 0, written_pages = 0;
+            for (uintptr_t h = base; h >= base && h < end && blocks < 4000000; ++blocks) {
+                top = std::max<uintptr_t>(top, h + (uintptr_t)*(const uint32_t*)(h + 16) * 16);
+                const uintptr_t next = *(const uintptr_t*)(h + 4);
+                if (next <= h) {
+                    break;
+                }
+                h = next;
+            }
+            uint32_t highest_written = 0;
+            for (uint32_t page = 0; page < (uint32_t)r.pages; ++page) {
+                if (r.written[page]) {
+                    ++written_pages;
+                    highest_written = page;
+                }
+            }
+            const uintptr_t by_bins = allocator_top(r);
+            std::fprintf(f, "heap %s: %.1f MB, %.1f MB in use, blocks reach %.1f MB (%u blocks; the allocator's top %s%.1f MB), "
+                "%u pages written up to %.1f MB\n",
+                r.name ? r.name : "?", r.size / 1048576.0, r.allocator ? *(const uint32_t*)(r.allocator + 4) / 1048576.0 : 0.0,
+                (top - base) / 1048576.0, blocks, by_bins ? "" : "not found, ", by_bins ? (by_bins - base) / 1048576.0 : 0.0,
+                written_pages, (highest_written + 1) * (double)kPage / 1048576.0);
+        }
+        std::fclose(f);
+    }
+    if (earlier_pages) {
+        if (FILE* f = std::fopen("netplay_probe.log", "a")) {   // diagnostics
+            std::fprintf(f, "heap snapshot: %u pages written in an earlier session copied too (%.1f ms for the shadow)\n",
+                earlier_pages, now_ms() - begin_t0);
+            std::fclose(f);
         }
     }
     g_held.clear();
@@ -1470,6 +1670,8 @@ void end()
     if (g_active) {
         release_hold();
     }
+    g_first_seen.clear();
+    g_left_by_rewind.clear();
     verify_clear();
     g_records.clear();
     for (int i = 0; i < g_region_count; ++i) {
@@ -1482,6 +1684,11 @@ void end()
     g_data_copy.shrink_to_fit();
     g_active = false;
     refresh_stats();
+}
+
+void set_max_records(int max_records)
+{
+    g_max_records = (size_t)std::max(2, max_records);
 }
 
 bool has_frame(int frame)
@@ -1586,22 +1793,31 @@ bool save(int frame)
         fail("the sound system kept its locks");
         return false;
     }
+    double* part = g_stats.save_part_ms;
+    double t = now_ms();
+    part[0] += t - t0;
+    const auto lap = [&](int k) {
+        const double now = now_ms();
+        part[k] += now - t;
+        t = now;
+    };
     Record rec;
     rec.frame = frame;
     for (int i = 0; i < g_region_count; ++i) {
         Region& r = g_regions[i];
         if (!r.include) {
-            if (r.allocator) {
-                r.last_dirty = (uint32_t)collect_dirty(r);
-                r.max_dirty = std::max(r.max_dirty, r.last_dirty);
-            }
-            continue;
+            continue;   // not scanned: a scan walks the whole region (0.65 ms a save for these), and nothing needs it
         }
-        const size_t n = collect_dirty(r);
+        const double scan_t0 = now_ms();
+        const size_t n = collect_dirty_to_top(r);
+        r.scan_ms += now_ms() - scan_t0;
+        r.scan_pages += n;
         r.last_dirty = (uint32_t)n;
         r.max_dirty = std::max(r.max_dirty, r.last_dirty);
+        lap(2);
         for (size_t k = 0; k < n; ++k) {
             const uint32_t page = (uint32_t)(((uint8_t*)g_watch[k] - r.base) / kPage);
+            r.written[page] = 1;
             if (r.excluded[page] == 2) {
                 continue;
             }
@@ -1617,9 +1833,12 @@ bool save(int frame)
             rec.undo.push_back({(uint16_t)i, page, r.shadow[page]});
             r.shadow[page] = copy;
         }
+        lap(3);
     }
     capture_blobs(rec.blobs);
+    lap(4);
     hold_and_record(rec.resources, frame, g_records.empty() ? frame : g_records.front().frame);
+    lap(5);
     rollback::capture(rec.mods);
     if (!g_with_sound) {
         record_sound_units(rec.sound_units);
@@ -1632,6 +1851,7 @@ bool save(int frame)
     while (g_records.size() > g_max_records && !g_verifying) {
         drop_oldest();
     }
+    lap(6);
     const float ms = (float)(now_ms() - t0);
     ++g_stats.saves;
     g_stats.last_save_ms = ms;
@@ -1662,9 +1882,10 @@ bool load(int frame)
         if (!r.include) {
             continue;
         }
-        const size_t n = collect_dirty(r);
+        const size_t n = collect_dirty_to_top(r);
         for (size_t k = 0; k < n; ++k) {
             const uint32_t page = (uint32_t)(((uint8_t*)g_watch[k] - r.base) / kPage);
+            r.written[page] = 1;
             restore_page(r, page, r.shadow[page]);
             ++pages;
         }
@@ -1686,6 +1907,23 @@ bool load(int frame)
     }
     apply_blobs(g_records.back().blobs);
     restore_counts(g_records.back().resources);
+    if (trace_new_resources()) {
+        ResourceLock lock;
+        std::unordered_set<uintptr_t> live;
+        for_resources([&](uintptr_t r) { live.insert(r); });
+        for (auto it = g_first_seen.begin(); it != g_first_seen.end();) {
+            if (!live.count(it->first)) {
+                it = g_first_seen.erase(it);
+                continue;
+            }
+            if (it->second > frame && !g_left_by_rewind.count(it->first)) {
+                // its count is what the undone ticks left it (no save of the loaded frame has it)
+                g_left_by_rewind[it->first] = {it->second, *(const int32_t*)(it->first + kResourceCount) - kHold};
+                trace_resource_line("left by a load", it->first, frame, it->second);
+            }
+            ++it;
+        }
+    }
     if (!g_with_sound) {
         drop_new_sound_units(g_records.back().sound_units);
     }

@@ -7,6 +7,7 @@
 #include "../sdk/Players.hpp"
 #include "../sdk/RimGlow.hpp"
 #include "../sdk/sUnit.hpp"
+#include "../sdk/TestSwitch.hpp"
 #include "../dev/model_ext/ModelExtension.hpp"
 #include <algorithm>
 #include <atomic>
@@ -437,7 +438,8 @@ void trail_request(uintptr_t pl) {
 }
 
 bool spawn(uintptr_t pl) {
-    if (!pl) return false;
+    static const bool off = test_switch("DMC4_TEST_NO_AFTERIMAGE") != nullptr;   // test: no copies, whatever the settings
+    if (!pl || off) return false;
     // the copies are only drawn: with the local world on they live in it, out of the rollback's heaps (a rewind would
     // free them under the pool), made and set up (their models' joints and materials) in its heap, moved on its line
     local_world::Scope local;

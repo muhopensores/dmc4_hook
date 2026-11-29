@@ -1,3 +1,4 @@
+#include "../../sdk/PlayerTypes.hpp"
 #include "Coop.hpp"
 #include "CoopPads.hpp"
 #include "CoopDiag.hpp"
@@ -18,7 +19,9 @@
 #include "../../Console.hpp"
 #include "../netplay/CoopOnline.hpp"
 #include "../../sdk/TestSwitch.hpp"
+#include "../../sdk/Collision.hpp"
 #include <atomic>
+#include <cmath>
 #include <cstring>
 
 #pragma push_macro("naked")
@@ -62,8 +65,6 @@ uintptr_t sMediator_ptr = 0x00E558B8;         // sMediator::mpInstance
 uintptr_t uCameraCtrl_setup_end = 0x004F76DA; // uCameraCtrl::setup, after the viewport assignment
 uintptr_t setup_develop_fn = 0x004F76F0;      // uCameraCtrl::setupDevelop (eax = camera)
 
-constexpr uintptr_t kNeroCtor     = 0x7E1A70; // uPlayerNero::uPlayerNero
-constexpr uintptr_t kDanteCtor    = 0x7B2130; // uPlayerDante::uPlayerDante
 constexpr uintptr_t kNeroHudCtor  = 0x507A60;
 constexpr uintptr_t kDanteHudCtor = 0x503210;
 constexpr uintptr_t kCameraCtor   = 0x4F71B0; // uCameraCtrl::uCameraCtrl
@@ -112,7 +113,10 @@ void* make_reticle(int character) {
 }
 
 void spawn_player(int character, int slot) {
-    void* player = construct(character == 0 ? kNeroCtor : kDanteCtor);
+    void* player = player_types::make(character);
+    if (!player) {
+        return;
+    }
     *reinterpret_cast<uint8_t*>((uintptr_t)player + coop::kControlNumber) = (uint8_t)slot;
     players[slot].unit = (uintptr_t)player;
     devil4_sdk::sUnit_spawn(player, kLinePlayer);
@@ -624,6 +628,118 @@ void apply_teleport() {
         ++moved;
     }
     spdlog::info("Coop: moved {} player(s) to player 1", moved);
+}
+
+// Players 2-4 arrive on player 1's spot, and the game's body push parts them before the session's first tick, in a
+// direction each machine picks for itself (its own frames before the session: 5 degrees on one machine, 29 on the
+// other), so frame 0 differed; a resync puts the positions right but not what the push left in the players (the old
+// position, the speeds). Before the first save every machine puts them in the same places instead, at rest, around their
+// midpoint (the push keeps it): kSessionSpacing apart along player 1's right (uPlayer::facingDirection +0x1210: forward is
+// (sin, cos) in x / z), else along his forward, each spot checked against the stage (stage_spot). With no room either
+// way they stay 1 cm apart along his right: the same on every machine, so the game's own push (and the walls it meets)
+// parts them the same everywhere.
+constexpr uintptr_t kFacing = 0x1210;
+constexpr float kSessionSpacing = 120.0f;   // the push stops at 100
+
+// `along` cm from `mid` on (ax, az), or false: a wall or an invisible wall in the way at waist height (with 30 cm to
+// spare), or no floor under the spot within 100 cm above / 150 below the midpoint. The floor's height comes back in y.
+bool stage_spot(const MtVector3& mid, float ax, float az, float along, MtVector3& out) {
+    out = mid;
+    if (along == 0.0f) {
+        return true;
+    }
+    const float sign = along < 0.0f ? -1.0f : 1.0f, reach = std::fabs(along) + 30.0f;
+    MtLineSegment wall_ray{};
+    wall_ray.p0 = {mid.x, mid.y + 50.0f, mid.z};
+    wall_ray.p1 = {mid.x + ax * sign * reach, mid.y + 50.0f, mid.z + az * sign * reach};
+    collision::CollParam walls = collision::line_param(collision::COLL_WALL | collision::COLL_FALLSTOP);
+    collision::LineResult hit{};
+    if (collision::find_intersection(&walls, &wall_ray, true, &hit)) {
+        return false;
+    }
+    out.x = mid.x + ax * along;
+    out.z = mid.z + az * along;
+    MtLineSegment down{};
+    down.p0 = {out.x, mid.y + 100.0f, out.z};
+    down.p1 = {out.x, mid.y - 150.0f, out.z};
+    collision::CollParam ground = collision::line_param(collision::COLL_GROUND);
+    collision::LineResult floor{};
+    if (!collision::find_intersection(&ground, &down, false, &floor)) {
+        return false;
+    }
+    out.y = floor.hitPos.y;
+    return true;
+}
+
+// What a player read from his pad before the session's first tick: each machine's own pad then, so frame 0 differed
+// (stickPastThreshold 1 on one machine, another non-zero value on the other) until the first tick rewrote it from the
+// shared input. uPlayer: buttonInputRaw / stickInputRaw +0x1374, stickDirection +0x13C4, inputHold / Press / Release
+// +0x140C, stickPastThreshold +0x1424, triggerBigJump / StingerJump +0x1510, tiltForward +0x21CC, tiltBack +0x21E0,
+// tiltBackForward +0x27F8, bufferedJump +0x3178.
+void clear_input_state(uintptr_t pl) {
+    *reinterpret_cast<uint32_t*>(pl + 0x1374) = 0;
+    field(pl, 0x13C4) = 0.0f;
+    std::memset(reinterpret_cast<void*>(pl + 0x140C), 0, 12);
+    *reinterpret_cast<uint8_t*>(pl + 0x1424) = 0;
+    *reinterpret_cast<uint16_t*>(pl + 0x1510) = 0;
+    *reinterpret_cast<uint8_t*>(pl + 0x21CC) = 0;
+    *reinterpret_cast<uint8_t*>(pl + 0x21E0) = 0;
+    *reinterpret_cast<uint8_t*>(pl + 0x27F8) = 0;
+    *reinterpret_cast<uint8_t*>(pl + 0x3178) = 0;
+}
+
+void place_side_by_side() {
+    uintptr_t units[kMaxPlayers];
+    int n = 0;
+    for (int i = 0; i < (int)Coop::player_num && i < kMaxPlayers; i++) {
+        if (set_up(players[i].unit)) {
+            units[n++] = players[i].unit;
+        }
+    }
+    if (n < 2 || units[0] != players[0].unit) {
+        return;
+    }
+    MtVector3 mid{};
+    for (int i = 0; i < n; i++) {
+        mid.x += field(units[i], kTpPos) / (float)n;
+        mid.y += field(units[i], kTpPos + 4) / (float)n;
+        mid.z += field(units[i], kTpPos + 8) / (float)n;
+    }
+    const float facing = field(units[0], kFacing);
+    const float axes[2][2] = {{std::cos(facing), -std::sin(facing)}, {std::sin(facing), std::cos(facing)}};
+    MtVector3 spots[kMaxPlayers]{};
+    bool placed = false;
+    for (const auto& axis : axes) {
+        placed = true;
+        for (int i = 0; i < n && placed; i++) {
+            placed = stage_spot(mid, axis[0], axis[1], ((float)i - (float)(n - 1) * 0.5f) * kSessionSpacing, spots[i]);
+        }
+        if (placed) {
+            break;
+        }
+    }
+    if (!placed) {
+        for (int i = 0; i < n; i++) {
+            const float along = (float)i - (float)(n - 1) * 0.5f;   // 1 cm apart
+            spots[i] = {mid.x + axes[0][0] * along, mid.y, mid.z + axes[0][1] * along};
+        }
+    }
+    for (int i = 0; i < n; i++) {
+        const uintptr_t pl = units[i];
+        field(pl, kTpPos) = spots[i].x;
+        field(pl, kTpPos + 4) = spots[i].y;
+        field(pl, kTpPos + 8) = spots[i].z;
+        for (int k = 0; k < 3; k++) {
+            field(pl, kTpPosOld + 4 * k) = field(pl, kTpPos + 4 * k);
+            field(pl, kTpVel + 4 * k) = 0.0f;
+            field(pl, kTpAcc + 4 * k) = 0.0f;
+            field(pl, kTpAddSpd + 4 * k) = 0.0f;
+        }
+        field(pl, kTpMoveVel) = 0.0f;
+        *reinterpret_cast<bool*>(pl + kTpIsAddSpeed) = false;
+        clear_input_state(pl);
+    }
+    spdlog::info("Coop: {} players placed for the session ({})", n, placed ? "side by side" : "1 cm apart, no room");
 }
 
 // The game state's share of the game tick. It runs at the pad tick site, or at frame_hooks' TICK_START while netplay
@@ -1174,6 +1290,10 @@ const char* kPadNames[] = {"XInput 1", "XInput 2", "XInput 3", "XInput 4"};
 const char* kP1PadNames[] = {"Game's pad", "XInput 1", "XInput 2", "XInput 3", "XInput 4"};
 
 } // namespace
+
+void coop::place_for_session() {
+    place_side_by_side();
+}
 
 void Coop::toggle(bool enable) {
     if (enable) {

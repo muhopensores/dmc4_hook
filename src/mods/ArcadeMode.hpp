@@ -19,6 +19,9 @@ public:
         int character = 6;    // the menu's character (0-3 Dante, 4-7 Nero)
     };
     static bool arm_launch(const Launch& launch);   // false: the start checks couldn't be hooked
+    // How many armed starts a Mission Menu has taken: the stage loaded after one is that start's (netplay starts its
+    // session only on such a stage)
+    static uint32_t launches_taken();
     // Netplay's lobby holds this machine's own start (-arcade's, or the mod's) while it is open: every machine starts
     // when the host's start arms it (arm_launch).
     static void hold_own_start(bool hold);

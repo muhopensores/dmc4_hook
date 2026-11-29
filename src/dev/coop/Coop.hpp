@@ -45,6 +45,9 @@ namespace coop {
 // uPlayer +0x1405: the control number (cPeripheral padding), 0 = player 1.
 constexpr uintptr_t kControlNumber = 0x1405;
 
+// Netplay, before a session's first save: the players side by side, the same on every machine (Coop.cpp).
+void place_for_session();
+
 } // namespace coop
 
 class Coop : public Mod {

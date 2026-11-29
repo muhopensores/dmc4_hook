@@ -24,6 +24,8 @@ static int g_bp_floor = 1;
 static ArcadeMode* g_arcade = nullptr;
 static bool g_hooks_in = false;
 static bool g_launch_armed = false;
+static bool g_launch_taken = false;     // this arm's start was taken by a Mission Menu
+static uint32_t g_launches_taken = 0;
 static bool g_hold_own = false;
 static ArcadeMode::Launch g_launch;
 
@@ -56,6 +58,17 @@ bool __fastcall uMissionStart_check_start_flag_sub_89F4C0(uMissionMenu* mission_
             mission_struct->hoh = m;
             mission_struct->hah = m;
             mission_struct->character = g_launch.character;
+            if (!g_launch_taken) {
+                g_launch_taken = true;
+                ++g_launches_taken;
+                // What the menu's own decide writes for the character, which a start skips (uMissionMenu::result
+                // 0x778D51 / 0x778F77): sSave +0xB7 the automatic mode (odd characters), +0xB8 the Super costume (2-3,
+                // 6-7). Left alone, each machine kept its own last pick (Super Nero has a full Devil Trigger for good).
+                if (const uintptr_t save = *(const uintptr_t*)0x00E558C8) {
+                    *(uint8_t*)(save + 0xB7) = (uint8_t)(g_launch.character & 1);
+                    *(uint8_t*)(save + 0xB8) = (uint8_t)((g_launch.character & 3) >= 2);
+                }
+            }
             return true;
         }
         if (mission_struct->vtable == 0xBE0AC8) {
@@ -258,8 +271,14 @@ bool ArcadeMode::arm_launch(const Launch& launch) {
     }
     g_launch = launch;
     g_launch_armed = true;
+    g_launch_taken = false;
     return true;
 }
+
+uint32_t ArcadeMode::launches_taken() {
+    return g_launches_taken;
+}
+
 
 void ArcadeMode::on_config_load(const utility::Config& cfg) {
     mod_enabled                  = cfg.get<bool>("ArcadeMode").value_or(false);

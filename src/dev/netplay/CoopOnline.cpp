@@ -27,6 +27,8 @@
 #include "sdk/FrameHooks.hpp"
 #include "sdk/LocalWorld.hpp"
 #include "dev/water/WaterWakes.hpp"
+#include "sdk/PlayerTypes.hpp"
+#include "dev/netplay/SessionSave.hpp"
 #include "sdk/Rollback.hpp"
 #include "sdk/Players.hpp"
 #include "sdk/sArea.hpp"
@@ -132,6 +134,34 @@ static bool g_tick_rng_pinned = false;
 // no run_simulation_tick has consumed the stream since the pin was taken: the session's first
 // save then records the pinned stream (the stage seed), not presentation's draws
 static bool g_tick_rng_fresh = false;
+// Set when an online session starts: its first save (frame 0, before any tick) puts the players in the same places on
+// every machine first (coop::place_for_session).
+static bool g_place_players = false;
+// The game's frame-rate lock (sDevil4Main::mFPSlock +0x3C, the config's FrameRate: 60 or 120) is 60 on every machine while
+// a session runs, this machine's own put back after: the simulation ticks 60 times a second, and a machine presenting at
+// 120 ran its per-frame work (the tail) twice a tick and read its pad twice a tick (a press on the frame without a tick
+// was lost), which another machine at 60 doesn't; its frame 0 also carried 120 in the timing the checksum covers.
+static bool large_address_aware();   // the exe can have 4 GB (below)
+static float g_own_fps_lock = 0.0f;
+static bool g_fps_lock_held = false;
+static void hold_fps_lock(bool on)
+{
+    sDevil4Main* main = *(sDevil4Main**)0x00E5574C;
+    if (!main) {
+        return;
+    }
+    if (on) {
+        if (!g_fps_lock_held) {
+            g_own_fps_lock = main->mFPSlock;
+            g_fps_lock_held = true;
+        }
+        main->mFPSlock = 60.0f;
+        main->mFps = 60.0f;
+    } else if (g_fps_lock_held) {
+        g_fps_lock_held = false;
+        main->mFPSlock = g_own_fps_lock;
+    }
+}
 
 static void pin_tick_rng_from_live()
 {
@@ -193,6 +223,7 @@ static bool g_rng_watch = false;
 static bool g_speed_watch = false;   // DMC4_WATCH_SPEED: the watch is on sDevil4Main::mGlobalSpeed
 static bool g_watch_values = false;  // DMC4_WATCH_PERM: the watched word's value goes with each writer
 static int g_tick_frame = -1;   // the frame run_simulation_tick is simulating (an advance event's), -1 = none
+static bool g_in_sim_tick = false;   // inside run_simulation_tick
 static uintptr_t g_watched_water = 0;   // DMC4_TRACE_UNIT_ALLOCS: the last water watch_water saw, and its state
 static char g_water_state[200] = {};
 static int g_test_leave_at = 0, g_test_quit_at = 0;   // DMC4_TEST_LEAVE / DMC4_TEST_QUIT (test_leave_tick)
@@ -205,6 +236,72 @@ static bool g_host_gone = false;
 static bool g_to_mission_menu = false;
 static uint32_t g_effect_gen_calls = 0;   // effect generator inits so far in this tick (pres_enter_effect_gen)
 static int g_local_control = -1; // the control this machine plays in an online session
+// The game's one random stream within an online session's tick (DMC4_NO_RESEED turns this off). Everything a tick runs
+// draws from it: players, enemies, shells, camera shakes, effects. A draw made on one machine only (code whose path reads
+// something the machines don't share) shifted every later draw of that tick and of the ticks after, and the enemies went
+// apart a few frames later; a resync copied the stream back and the next stray draw split it again. So the stream is
+// reseeded from the run's salt, the frame, the step and the line before each step of the tick and before each move line's
+// pass (sUnit::move 0x8DC290, the second pass 0x8DC3D0, the after pass 0x8DC480: each runs its whole line, its jobs
+// included, before it returns): a stray draw shifts at most the rest of its own line's pass. What the stream holds after a
+// tick carries nothing into the next one, which reseeds first, so the checksum leaves it out (save_game).
+static bool g_reseed = false;           // run_simulation_tick of an online session, on g_reseed_thread
+static DWORD g_reseed_thread = 0;       // the thread running the ticks
+static uint32_t g_rng_salt = 0;         // the run's, the same on every machine: from the host's start (do_start), 0 without
+static uint32_t g_reseeds = 0;          // diagnostics: reseeds so far
+static bool reseeding();                // a session whose ticks reseed (below, with g_mode)
+
+static uint32_t mix32(uint32_t h)
+{
+    h ^= h >> 16;
+    h *= 0x7FEB352Du;
+    h ^= h >> 15;
+    h *= 0x846CA68Bu;
+    h ^= h >> 16;
+    return h;
+}
+
+// step: 1-3 the line passes (with the line), 10 and up the tick's other steps
+static void reseed_stream(uint32_t step, uint32_t line)
+{
+    uint32_t h = mix32(g_rng_salt ^ 0x9E3779B9u);
+    h = mix32(h ^ (uint32_t)g_tick_frame);
+    h = mix32(h ^ (step << 8 | line));
+    mt_random_init(h, mt_random_global());
+    ++g_reseeds;
+}
+
+static void reseed_step(uint32_t step)
+{
+    if (g_reseed) {
+        reseed_stream(step, 0);
+    }
+}
+
+// Test switch DMC4_TEST_STRAY_DRAW=<control>:<line>[:<every>]: the machine playing <control> draws twice from the stream
+// after line <line>'s first pass every <every> frames (default 30), re-simulated ticks too: a draw of this machine's own.
+static int g_stray_control = -1, g_stray_line = -1, g_stray_every = 30;
+
+using LinePassFn = void(__fastcall*)(void* unit_system, void* edx, int line);
+static LinePassFn g_line_pass_original[3] = {};
+static std::unique_ptr<FunctionHook> g_line_pass_hooks[3];
+
+template <int Pass>
+static void __fastcall line_pass_detour(void* unit_system, void* edx, int line)
+{
+    const bool tick_thread = g_in_sim_tick && GetCurrentThreadId() == g_reseed_thread;
+    if (g_reseed && tick_thread && line >= 0 && line < 32) {
+        const MoveLine& ml = ((const sUnit*)unit_system)->mMoveLine[line];
+        if (ml.mTop && !ml.mPause) {   // an empty or paused line draws nothing: the next step reseeds anyway
+            reseed_stream(Pass + 1, (uint32_t)line);
+        }
+    }
+    g_line_pass_original[Pass](unit_system, edx, line);
+    if (Pass == 0 && tick_thread && line == g_stray_line && g_local_control == g_stray_control && g_tick_frame >= 0 &&
+        g_tick_frame % g_stray_every == 0) {
+        mt_random_next_table(mt_random_global());
+        mt_random_next_table(mt_random_global());
+    }
+}
 static uint32_t unit_tag(uintptr_t unit);
 static bool local_pause_wanted();
 static bool fixed_timing_wanted();
@@ -262,7 +359,6 @@ static uint8_t g_user_pad_words[8];   // sDevil4Pad +0x9D0..+0x9D7 before the se
 // outside the ticks (a mod, the trainer) never reaches the simulation, and a paused tick runs at 0 without losing it.
 static float g_sim_speed = 1.0f;
 static bool g_sim_speed_known = false;
-static bool g_in_sim_tick = false;   // inside run_simulation_tick (diagnostics)
 static uint32_t g_tick_serial = 0;   // run_simulation_tick calls so far (diagnostics: which pass a log line is from)
 static uint32_t g_tick_input_hash = 0, g_tick_pad_hash[2] = {}, g_tick_raw_hash[2] = {};   // what the tick ran on
 static std::vector<uint32_t> g_rng_eips;
@@ -407,7 +503,22 @@ static void probe_log(const char* text);   // the probe's log, or netplay_online
 struct Devil4State {
     netplay_snapshot::BattleSnapshot snapshot{};
 
+    // diagnostics: every save event's whole time (the state packs, the copies, the heap save), for the cost line
+    static inline double s_save_event_ms = 0.0;
+    static inline uint32_t s_save_events = 0;
+
     bool save_game(sDevil4Main* main, GekkoGameEvent* event, SimCtx& ctx) {
+        struct Timed {
+            LARGE_INTEGER t0;
+            Timed() { QueryPerformanceCounter(&t0); }
+            ~Timed()
+            {
+                LARGE_INTEGER t1;
+                QueryPerformanceCounter(&t1);
+                s_save_event_ms += qpc_ms(t0.QuadPart, t1.QuadPart);
+                ++s_save_events;
+            }
+        } timed;
         
         const char* reason = nullptr;
         if (!main || !event || event->type != GekkoSaveEvent) {
@@ -419,6 +530,17 @@ struct Devil4State {
         // handshake, or each side would pin a different stream and diverge from frame 0.
         if (g_tick_rng_fresh) {
             restore_tick_rng();
+        }
+        if (g_place_players && event->data.save.frame == 0) {
+            if (reseeding()) {
+                char text[120];
+                snprintf(text, sizeof text, "rng: reseeded at each step and line of a tick (salt %08X)", g_rng_salt);
+                probe_log(text);
+            }
+            g_place_players = false;
+            hold_fps_lock(true);
+            session_save::sync_mediator();
+            coop::place_for_session();
         }
         arm_rng_watch();
         static const bool shake_log = test_switch("DMC4_SHAKE_LOG") != nullptr;
@@ -680,6 +802,9 @@ struct Devil4State {
         }
         netplay_snapshot::scrub_scratch_camera(snapshot.camera);
         netplay_snapshot::scrub_desync_noise(snapshot);
+        if (reseeding()) {
+            snapshot.rng = netplay_snapshot::RngState{};   // every tick reseeds it first: what it holds now carries nothing on
+        }
         if (shake_log && snapshot.enemy_count && event->data.save.frame < 3) {
             char t[200];
             uint32_t b[3];
@@ -711,8 +836,17 @@ struct Devil4State {
         if (!heap_restoring() || heap_snapshot::save((int)event->data.save.frame)) {
             return true;
         }
-        spdlog::screen(fmt::format("netplay heap save failed at f{}: {}", event->data.save.frame,
-            heap_snapshot::stats().last_error), 0xFF4C4CFF);
+        const char* why = heap_snapshot::stats().last_error;
+        static int told = 0;
+        if (told++ < 5) {
+            char text[200];
+            snprintf(text, sizeof text, "heap save failed at f%d: %s%s", (int)event->data.save.frame, why,
+                large_address_aware() ? "" : " (this exe has 2 GB of memory: play with DevilMayCry4_DX9_laa.exe)");
+            probe_log(text);
+        }
+        spdlog::screen(fmt::format("netplay heap save failed at f{}: {}{}", event->data.save.frame, why,
+            large_address_aware() ? "" : _(" - this game exe has only 2 GB of memory: play with DevilMayCry4_DX9_laa.exe")),
+            0xFF4C4CFF);
         return false;
     }
 
@@ -844,7 +978,7 @@ static void random_online_input(NetplayInputInfo& input, int control)
     // new pick every frame would make nearly every remote input one)
     static int hold = 0;
     static uint32_t on = 0;
-    static float ax = 0.0f, ay = 0.0f;
+    static float ax = 0.0f, ay = 0.0f, rx = 0.0f, ry = 0.0f;
     static uint8_t tl = 0, tr = 0;
     if (hold-- <= 0) {
         hold = 4 + (int)(next() % 27);
@@ -853,6 +987,10 @@ static void random_online_input(NetplayInputInfo& input, int control)
         ay = (float)((int)(next() % 2001) - 1000) / 1000.0f;
         tl = (uint8_t)next();
         tr = (uint8_t)next();
+        // the right stick (the camera) half the time, as a player turns it now and then
+        const bool turning = (next() & 1) != 0;
+        rx = turning ? (float)((int)(next() % 2001) - 1000) / 1000.0f : 0.0f;
+        ry = turning ? (float)((int)(next() % 2001) - 1000) / 1000.0f : 0.0f;
     }
     input.mBtnOn = on;
     input.mBtnTrg = input.mBtnOn & ~previous_on;
@@ -861,6 +999,8 @@ static void random_online_input(NetplayInputInfo& input, int control)
     previous_on = input.mBtnOn;
     input.mAnlgX = ax;
     input.mAnlgY = ay;
+    input.mAnlgRX = rx;
+    input.mAnlgRY = ry;
     input.mTrgL = tl;
     input.mTrgR = tr;
 }
@@ -872,6 +1012,24 @@ static void fill_live_input(NetplayInputInfo& input, sDevil4Pad* pad);
 static SimCtx g_sctx = {}; // Simulation Context
 
 static void fill_live_input_control(NetplayInputInfo& input, int control);
+
+// A stick as the game reads it: both axes 0 when neither reaches 0.24 (cPeripheral::update 0x7AFD10 and the camera's
+// moveRightStickAxis do the same), else each axis in the middle of its 1/127 step (the game reads x * 127 as an int).
+// Sent this way, a stick that rests or wobbles within a step no longer changes the input every frame: the other machines
+// predict the last input, and each change was a misprediction, a rollback and a jolt of the remote player.
+static void quantize_stick(float& x, float& y)
+{
+    if (std::fabs(x) < 0.24f && std::fabs(y) < 0.24f) {
+        x = y = 0.0f;
+        return;
+    }
+    const auto step = [](float v) {
+        const float s = std::trunc(std::clamp(v, -1.0f, 1.0f) * 127.0f);
+        return s == 0.0f ? 0.0f : (s + (s > 0.0f ? 0.5f : -0.5f)) / 127.0f;
+    };
+    x = step(x);
+    y = step(y);
+}
 static void apply_recorded_input_control(const NetplayInputInfo& recorded, int control);
 static sDevil4Pad* game_pad();
 static void dump_desync_states(int frame, uint32_t local, uint32_t remote);
@@ -1034,6 +1192,10 @@ static std::vector<std::string> g_rs_peers;   // the host's remote players, "ip:
 // the host's offer
 static uint16_t g_rs_next_id = 1;
 static bool g_rs_wanted = false;
+// The host's first resync of a session, sent at kStartResyncFrame whether or not a mismatch came first: the cameras
+// followed each machine's own pre-session positions, and the checksum doesn't see them.
+constexpr int kStartResyncFrame = 60;
+static bool g_rs_start_sent = false;
 static bool g_rs_in_flight = false;
 static uint16_t g_rs_flight_id = 0;
 static int g_rs_flight_sent = 0;
@@ -1064,6 +1226,7 @@ static void resync_reset()
     g_rs_enabled = test_switch("DMC4_NO_RESYNC") == nullptr;
     g_rs_episode = false;
     g_rs_wanted = false;
+    g_rs_start_sent = false;
     g_rs_in_flight = false;
     g_rs_wait_until = -1;
     g_rs_last_applied = -1000000;
@@ -1864,6 +2027,10 @@ static void resync_step(sDevil4Main* main, SimCtx& ctx, bool host, int window, i
             g_rs_in_flight = false;
             g_rs_wanted = true;
         }
+        if (!g_rs_start_sent && g_rs_last_forward >= kStartResyncFrame) {
+            g_rs_start_sent = true;
+            g_rs_wanted = true;
+        }
         if (g_rs_wanted && !g_rs_in_flight && g_rs_last_forward >= g_rs_wait_until) {
             resync_offer(window);
         }
@@ -1904,12 +2071,53 @@ static bool resync_on_mismatch(int frame, bool host)
 }
 #pragma endregion
 
+// The game exe's IMAGE_FILE_LARGE_ADDRESS_AWARE: without it the process has 2 GB, and the snapshot's kept frames have to
+// stay few (DevilMayCry4_DX9_laa.exe has the flag).
+static bool large_address_aware()
+{
+    static const bool aware = [] {
+        const uint8_t* base = (const uint8_t*)GetModuleHandleA(nullptr);
+        const IMAGE_NT_HEADERS* nt = (const IMAGE_NT_HEADERS*)(base + ((const IMAGE_DOS_HEADER*)base)->e_lfanew);
+        return (nt->FileHeader.Characteristics & IMAGE_FILE_LARGE_ADDRESS_AWARE) != 0;
+    }();
+    return aware;
+}
+
+static int g_heap_rollback_frames = 0;   // what begin_heap_snapshot was given
+static int g_heap_resync_frames = 0;     // the heap records kept beyond it
+
 static void begin_heap_snapshot(int rollback_frames)
 {
+    g_heap_rollback_frames = rollback_frames;
+    g_heap_resync_frames = kResyncHeapFrames;
     if (g_heap_restore && !heap_snapshot::begin(rollback_frames + 4 + kResyncHeapFrames)) {
         spdlog::screen(fmt::format("netplay: heap snapshot unavailable ({}), restoring fields instead",
             heap_snapshot::stats().last_error), 0xFF4C4CFF);
     }
+}
+
+// A resync offer is the host's newest confirmed frame, so it reaches a guest about the one-way trip plus the rollback
+// window after the guest's own newest frame: the guest must still keep it. 16 frames past the window cover a LAN and the
+// usual internet; a long link (500 ms round trip: the offer arrives ~24 frames old) needs the one-way trip plus a margin,
+// up to the raw saves and inputs the resync keeps (kResyncKeep). It only grows: shrinking would drop frames an offer on
+// its way may name.
+static void fit_heap_frames(int avg_ping_ms)
+{
+    if (!heap_snapshot::active() || avg_ping_ms <= 0 || !large_address_aware()) {
+        return;   // a 2 GB process keeps the 16 (a 500 ms link then misses some resyncs instead of running out of memory)
+    }
+    const int one_way = (int)std::ceil(avg_ping_ms * 0.5f / (1000.0f / 60.0f));
+    const int most = kResyncKeep - 4 - g_heap_rollback_frames;
+    const int wanted = std::min(most, std::max(kResyncHeapFrames, one_way + 12));
+    if (wanted <= g_heap_resync_frames) {
+        return;
+    }
+    char text[96];
+    snprintf(text, sizeof text, "heap frames kept %d -> %d (ping %d ms)", g_heap_rollback_frames + 4 + g_heap_resync_frames,
+        g_heap_rollback_frames + 4 + wanted, avg_ping_ms);
+    probe_log(text);
+    g_heap_resync_frames = wanted;
+    heap_snapshot::set_max_records(g_heap_rollback_frames + 4 + wanted);
 }
 
 // Shared event pump for both session types.
@@ -1958,6 +2166,14 @@ struct OnlineComponent : NetplayComponent {
     float ahead_average = 0.0f;   // frames_ahead, averaged (the time sync)
     int wait_cooldown = 0;
     int avg_ping_ms = 0;
+    // The input delay from the ping (update_auto_delay); off (dev builds' Advanced): the Local delay typed there
+    bool auto_delay = true;
+    int auto_delay_lower_frames = 0;
+    int auto_delay_frames = 0;    // presented frames of this session (its first second's ping is the sync's, skipped)
+    int auto_delay_cooldown = 0;  // frames before the next raise
+    int auto_delay_raise_frames = 0;
+    int auto_delay_next_session = -1;   // a lower delay the ping allows, for the next session to start with (-1: none)
+    uint32_t local_prev_on = 0;   // this controller's buttons at the last input taken (the presses and releases)
 
     // Set by the Connect button; the GekkoNet session itself only starts at the next stage
     // load (on_stage_start). A session running in the main menu saves menu states and
@@ -2006,6 +2222,17 @@ struct OnlineComponent : NetplayComponent {
     int start_character = 0;   // into draw_start_picker's characters / character_values
     uint16_t start_id = 0;
     bool peer_was_connected[lobby::kMaxPlayers] = {};   // the lobby log's connect / left lines
+    // The start in force (Host / Join): a session starts only on the stage that start launched (the Mission Menu took
+    // it: ArcadeMode::launches_taken past launch_mark), and the run is over once the players are back in the Mission
+    // Menu after it (run_started): a stage someone starts alone afterwards is single player.
+    lobby::Start last_start{};
+    // From a start until its run is over (back in the Mission Menu, or leaving): every player's character as the start
+    // carried them, on every machine; the panels' and the hellos' changes wait for the next start. A switch made during a
+    // stage transition reached each machine at another time, and one spawned the other character.
+    bool run_locked = false;
+    int locked_pick = -1;   // this machine's character picked in the panel during a locked run (-1: none)
+    uint32_t launch_mark = 0;
+    bool run_started = false;
     // a guest: when the lobby lost the host (its own 2 s timeout); gone for good kHostGoneMs later
     uint64_t host_lost_at = 0;
     static constexpr uint64_t kHostGoneMs = 3000;
@@ -2046,6 +2273,20 @@ struct OnlineComponent : NetplayComponent {
     }
 
     void start_session(uint8_t session_players, uint8_t session_prediction_window) override {
+        g_place_players = true;
+        if (auto_delay && auto_delay_next_session >= 2 && local_control >= 0 && local_control < MAX_PLAYERS) {
+            peers[local_control].local_delay = (uint8_t)auto_delay_next_session;
+        }
+        auto_delay_next_session = -1;
+        if (!large_address_aware()) {
+            probe_log("this game exe has only 2 GB of memory: rollback can run out of it (play with DevilMayCry4_DX9_laa.exe)");
+        }
+        hold_fps_lock(true);
+        local_prev_on = 0;
+        auto_delay_frames = 0;
+        auto_delay_cooldown = 0;
+        auto_delay_lower_frames = 0;
+        auto_delay_raise_frames = 0;
         assert(ctx && "Sim context not set!");
         if (session) {
             end_session();
@@ -2171,6 +2412,7 @@ struct OnlineComponent : NetplayComponent {
     }
 
     void end_session() override {
+        hold_fps_lock(false);
         // the pin belongs to the session that took it: a plain tick after a Disconnect must run
         // on the live stream, not rewind to the last saved one every frame
         clear_tick_rng_pin();
@@ -2285,11 +2527,13 @@ struct OnlineComponent : NetplayComponent {
                 continue;
             }
             gekko_network_stats(session, peers[i].handle, &netstats);
-            if (netstats.avg_ping > 0.0f) {
-                avg_ping_ms = (int)netstats.avg_ping;
+            if (netstats.avg_ping > 0.0f && (int)netstats.avg_ping >= avg_ping_ms) {
+                avg_ping_ms = (int)netstats.avg_ping;   // the worst of the others: the delay has to cover it
                 last_ping = netstats.last_ping;
             }
         }
+        update_auto_delay();
+        fit_heap_frames(avg_ping_ms);
         GekkoRollbackStats rollback {};
         gekko_rollback_stats(session, &rollback);
 #if defined(_DEBUG) || !defined(PUBLIC_BUILD)
@@ -2302,8 +2546,8 @@ struct OnlineComponent : NetplayComponent {
                     netstats.avg_ping, frames_ahead, (unsigned)rollback.total_count, rollback.avg_frames,
                     (unsigned)rollback.max_frames, (unsigned)rollback.total_stalls);
                 probe_log(text);
-                snprintf(text, sizeof text, "resyncs %u, already the same %u, refused %u (%s), mismatches after one %u",
-                    g_rs_count, g_rs_same, g_rs_refused, g_rs_last_refusal, g_rs_expected);
+                snprintf(text, sizeof text, "resyncs %u, already the same %u, refused %u (%s), mismatches after one %u, reseeds %u",
+                    g_rs_count, g_rs_same, g_rs_refused, g_rs_last_refusal, g_rs_expected, g_reseeds);
                 probe_log(text);
                 FrameCost& c = frame_cost();
                 if (c.frames) {
@@ -2313,6 +2557,37 @@ struct OnlineComponent : NetplayComponent {
                         (double)c.ticks / c.frames, c.save_ms / c.frames, (double)c.loads / c.frames, c.loads ? c.load_ms / c.loads : 0.0);
                     g_cost_wait_ms = g_cost_loop_ms = 0.0;
                     probe_log(text);
+                    // the saves since the last line: whole events, and the heap save's parts
+                    static double event_ms0 = 0.0, parts0[7] = {};
+                    static uint32_t events0 = 0, saves_before = 0;
+                    const heap_snapshot::Stats& hs = heap_snapshot::stats();
+                    const uint32_t events = Devil4State::s_save_events - events0;
+                    const uint32_t heap_saves = hs.saves - saves_before;
+                    if (events && heap_saves) {
+                        double p[7];
+                        for (int k = 0; k < 7; ++k) {
+                            p[k] = (hs.save_part_ms[k] - parts0[k]) / heap_saves;
+                            parts0[k] = hs.save_part_ms[k];
+                        }
+                        snprintf(text, sizeof text, "saves: %u, an event %.2f ms; the heap's %.2f ms: locks %.2f, other heaps' scan %.2f, "
+                            "scan %.2f, copies %.2f, blobs %.2f, hold %.2f, rest %.2f",
+                            events, (Devil4State::s_save_event_ms - event_ms0) / events, p[0] + p[1] + p[2] + p[3] + p[4] + p[5] + p[6],
+                            p[0], p[1], p[2], p[3], p[4], p[5], p[6]);
+                        probe_log(text);
+                        // each kept heap's scans: ms and dirty pages a save, since the session began
+                        int at = snprintf(text, sizeof text, "scans:");
+                        for (int i = 0; i < hs.heap_count && at < (int)sizeof text - 48; ++i) {
+                            const heap_snapshot::HeapStats& one = hs.heaps[i];
+                            if (one.included && hs.saves) {
+                                at += snprintf(text + at, sizeof text - at, " %s %.3f ms %.1f pages,", one.name,
+                                    one.scan_ms / hs.saves, (double)one.scan_pages / hs.saves);
+                            }
+                        }
+                        probe_log(text);
+                    }
+                    event_ms0 = Devil4State::s_save_event_ms;
+                    events0 = Devil4State::s_save_events;
+                    saves_before = hs.saves;
                 }
                 const int64_t keep = c.last_start;
                 c = FrameCost{};
@@ -2332,7 +2607,31 @@ struct OnlineComponent : NetplayComponent {
         // The local human's pad; the peers' inputs arrive through the advance events and are
         // applied to their control's pad before every tick (pump_gekko_events).
         NetplayInputInfo input {};
-        fill_live_input_control(input, local_control);
+        // this machine's own controller, whichever player it plays: what player 1 reads at home (a joiner is player 2 or
+        // later, whose co-op pad is a second controller on the host's couch, not this machine's)
+        fill_live_input_control(input, 0);
+        // The presses and releases from this controller's own last reading: the game's pad update compares the hardware
+        // with what the pad held, and netplay writes the recorded inputs there before every tick (another player's, or
+        // this one's from the input delay ago), so its trg / rel lost presses and repeated others.
+        // A press and release within one frame reaches the pad as a trg without on: the pad's trg is kept for buttons
+        // up now (a held button is where its trg can be a false repeat).
+        const uint32_t pad_trg = input.mBtnTrg;
+        input.mBtnTrg = (input.mBtnOn & ~local_prev_on) | (pad_trg & ~input.mBtnOn);
+        input.mBtnRel = (local_prev_on & ~input.mBtnOn) | (pad_trg & ~input.mBtnOn & ~local_prev_on);
+        input.mBtnRep = input.mBtnTrg;   // the pad's held-button repeat is for menus
+        local_prev_on = input.mBtnOn;
+        quantize_stick(input.mAnlgX, input.mAnlgY);
+        quantize_stick(input.mAnlgRX, input.mAnlgRY);
+        // playing with the host's save (its bindings): this player's buttons, in their own layout, as the host's
+        if (session_save::borrowed() && local_control >= 0 && local_control < coop::kMaxPlayers) {
+            if (const uintptr_t me = coop::players[local_control].unit) {
+                const bool nero = *(const uint32_t*)(me + 0x1494) == 1;   // uPlayer::mPlayerID
+                input.mBtnOn = session_save::to_host_layout(input.mBtnOn, nero);
+                input.mBtnTrg = session_save::to_host_layout(input.mBtnTrg, nero);
+                input.mBtnRel = session_save::to_host_layout(input.mBtnRel, nero);
+                input.mBtnRep = session_save::to_host_layout(input.mBtnRep, nero);
+            }
+        }
         static const bool random_live = test_switch("DMC4_RANDOM_LIVE") != nullptr;
         if (random_live) {
             random_online_input(input, local_control);
@@ -2500,14 +2799,103 @@ struct OnlineComponent : NetplayComponent {
     // runs until Connect armed it: no session in the main menu.
     // A session starts at a stage the host started for everyone (do_start armed it on every machine), or with the -plN
     // command line; any other stage is single player.
+    // The input delay from the ping (auto_delay). A machine waits (a stall) when the others' input for a frame arrives
+    // later than its input delay plus the prediction window, so the delay covers the one-way trip (half the round
+    // trip), about two frames of sending and pacing and one of jitter, past the window: 2 (the least) up to ~200 ms,
+    // ~3 at 250 ms, ~10 at 500 ms. The window stays put: a rollback re-simulates every frame back to the guess, ~6 ms a
+    // frame here, so deeper ones cost hitches instead. It grows at once and shrinks once it could be 2 frames lower for
+    // 5 s on end, and a raise of 1-2 frames waits until the need has lasted 1 s (the measured ping wobbles by 50 ms at a
+    // steady 500: no flapping); the next room's session starts from it. A raise is 3 frames at most and 0.5 s apart, and
+    // the session's first second isn't read (the ping of the sync handshake spikes: 864 ms at a steady 500 ms, which put
+    // the delay at 21 for a moment). The change shows in this machine's inputs (the last one repeated, or some dropped:
+    // GekkoNet's InputBuffer::SetDelay), so every machine plays the same.
+    void update_auto_delay() {
+        if (!auto_delay || !session || local_control < 0 || local_control >= MAX_PLAYERS || avg_ping_ms <= 0) {
+            return;
+        }
+        if (auto_delay_cooldown > 0) {
+            --auto_delay_cooldown;
+        }
+        if (++auto_delay_frames < 60) {
+            return;
+        }
+        constexpr float kFrameMs = 1000.0f / 60.0f;
+        const int need = (int)std::ceil(avg_ping_ms * 0.5f / kFrameMs + 3.0f) - (int)prediction_window;
+        const int target = std::clamp(need, 2, (int)kMaxLocalDelay);
+        GekkoPlayer& me = peers[local_control];
+        bool change = false;
+        int next = target;
+        if (target > me.local_delay) {
+            // 3 frames short or more: at once; 1-2 frames (the ping's wobble at a steady link): once it lasts 1 s
+            ++auto_delay_raise_frames;
+            change = auto_delay_cooldown == 0 && (target >= me.local_delay + 3 || auto_delay_raise_frames >= 60);
+            next = std::min(target, (int)me.local_delay + 3);
+            auto_delay_lower_frames = 0;
+        } else if (target <= me.local_delay - 2) {
+            // never lowered in a session: GekkoNet drops queued inputs to lower it, which the other machines may already
+            // hold for those frames (a session played with the delay going 8 -> 5 split at the next frame); the next
+            // session (every stage start) begins with it
+            if (++auto_delay_lower_frames >= 300 && auto_delay_next_session != target) {
+                auto_delay_next_session = target;
+                char text[96];
+                snprintf(text, sizeof text, "input delay %d -> %d frames from the next stage (ping %d ms)", (int)me.local_delay,
+                    target, avg_ping_ms);
+                probe_log(text);
+            }
+        } else {
+            auto_delay_lower_frames = 0;
+        }
+        if (target <= me.local_delay) {
+            auto_delay_raise_frames = 0;
+        }
+        if (!change) {
+            return;
+        }
+        char text[96];
+        snprintf(text, sizeof text, "input delay %d -> %d frames (ping %d ms)", (int)me.local_delay, next, avg_ping_ms);
+        probe_log(text);
+        me.local_delay = (uint8_t)next;
+        auto_delay_lower_frames = 0;
+        auto_delay_raise_frames = 0;
+        auto_delay_cooldown = 30;
+        gekko_set_local_delay(session, me.handle, me.local_delay);
+    }
+
     bool session_wanted() const {
-        return connect_requested && (lobby_kind == lobby::Kind::Fixed || (lobby::local() >= 0 && num_players >= 2));
+        if (!connect_requested) {
+            return false;
+        }
+        if (lobby_kind == lobby::Kind::Fixed) {
+            return true;   // the command line's own start (-arcade), every machine at once
+        }
+        return lobby::local() >= 0 && num_players >= 2 && ArcadeMode::launches_taken() != launch_mark;
+    }
+
+    // Player 1 is the start's character in Bloody Palace (player_types::set_player1 at the start); a stage where it
+    // isn't can't play together: said on screen (uPlayer mPlayerID +0x1494: 0 Dante, 1 Nero).
+    void check_start_character() const {
+        const uintptr_t p1 = player_info::player(0);
+        if (lobby_kind == lobby::Kind::Fixed || !last_start.bloody_palace || !p1) {
+            return;
+        }
+        const bool want_nero = last_start.character >= 4;
+        const bool nero = *(const uint32_t*)(p1 + 0x1494) == 1;
+        if (nero == want_nero) {
+            return;
+        }
+        char text[160];
+        snprintf(text, sizeof text, "netplay: player 1 is %s here, but the start says %s: this stage won't play the same as the "
+            "others'", nero ? "Nero" : "Dante", want_nero ? "Nero" : "Dante");
+        spdlog::screen(text, 0xFF4C4CFF);
+        probe_log(text);
     }
 
     void on_stage_start() override {
         if (!session_wanted()) {
             return;
         }
+        run_started = true;
+        check_start_character();
         hold_synced_lines(true);   // until the session's first tick
         if (session) {
             end_session();
@@ -2662,7 +3050,8 @@ struct OnlineComponent : NetplayComponent {
                 }
             }
             if (session) {
-                ImGui::Text(_("In a session: ping %d ms, frames ahead %.2f"), avg_ping_ms, frames_ahead);
+                ImGui::Text(_("In a session: ping %d ms, frames ahead %.2f, input delay %d"), avg_ping_ms, frames_ahead,
+                    local_control >= 0 && local_control < MAX_PLAYERS ? (int)peers[local_control].local_delay : 0);
             } else if (lobby::local() >= 0 && num_players < 2) {
                 ImGui::TextUnformatted(_("Waiting for players to join"));
             } else if (lobby::all_connected()) {
@@ -2703,13 +3092,25 @@ struct OnlineComponent : NetplayComponent {
             ImGui::SameLine();
             gui::help_marker(_("How many frames this machine may run ahead of the other players' input before it waits "
                           "for it (rolling back when the guess was wrong)"));
+            ImGui::Checkbox(_("Automatic input delay"), &auto_delay);
+            ImGui::SameLine();
+            gui::help_marker(_("The input delay follows the ping during a session: just enough that this machine doesn't "
+                               "wait for the others' input (2 frames on a LAN, about 3 at 250 ms, 10 at 500 ms). Off: the "
+                               "Local delay below"));
+            if (auto_delay) {
+                ImGui::BeginDisabled();
+            }
             ImGui::SetNextItemWidth(Mod::sameLineItemWidth / 2.0f);
             ImGui::InputScalar(_("Local delay"), ImGuiDataType_U8, &peers[local_control].local_delay);
             if (peers[local_control].local_delay > kMaxLocalDelay) {
                 peers[local_control].local_delay = kMaxLocalDelay;
             }
             ImGui::SameLine();
-            gui::help_marker(_("Frames this machine's input waits before it's used: more delay, fewer rollbacks"));
+            gui::help_marker(_("Frames this machine's input waits before it's used: more delay, fewer rollbacks and "
+                               "fewer waits"));
+            if (auto_delay) {
+                ImGui::EndDisabled();
+            }
             if (open) {
                 ImGui::EndDisabled();
             }
@@ -2763,6 +3164,19 @@ struct OnlineComponent : NetplayComponent {
 
     // The code check's lines in the panel: what differs, per machine.
     void draw_code_check() {
+        if (!large_address_aware()) {
+            // not a difference between machines (the check leaves the 4 GB patch out), but this machine's rollback can
+            // run out of memory on a long link and stop restoring frames
+            ImGui::PushTextWrapPos(0.0f);
+            ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.3f, 1.0f),
+                _("This game exe has only 2 GB of memory: play with DevilMayCry4_DX9_laa.exe"));
+            ImGui::PopTextWrapPos();
+            ImGui::SameLine();
+            gui::help_marker(_("Online play keeps the last frames of the game in memory to roll back to. The plain exe can "
+                               "use 2 GB, and on a long link that runs out: rollbacks then stop working and the players go "
+                               "out of sync. DevilMayCry4_DX9_laa.exe is the same game with the 4 GB patch (in the game "
+                               "folder). Every machine can use it; the code check doesn't count the patch"));
+        }
         for (int i = 0; i < num_players && i < lobby::kMaxPlayers; ++i) {
             const CodeCheck& c = code_check[i];
             if (i == local_control || (!lobby::host() && i != 0) || !c.known || c.differs.empty()) {
@@ -2772,14 +3186,18 @@ struct OnlineComponent : NetplayComponent {
             for (size_t k = 0; k < c.differs.size(); ++k) {
                 list += (k ? ", " : "") + c.differs[k];
             }
+            ImGui::PushTextWrapPos(0.0f);   // the list can be longer than the panel
             if (i == 0) {
                 ImGui::TextColored(ImVec4(1.0f, 0.4f, 0.4f, 1.0f), _("Your code differs from the host's: %s"), list.c_str());
             } else {
                 ImGui::TextColored(ImVec4(1.0f, 0.4f, 0.4f, 1.0f), _("Player %d's code differs: %s"), i + 1, list.c_str());
             }
+            ImGui::PopTextWrapPos();
             ImGui::SameLine();
-            gui::help_marker(_("Every machine needs the same game exe, dmc4_hook.dll and gameplay plugins (compared by "
-                               "their contents). Nothing is sent: the one who differs gets the same build themselves"));
+            gui::help_marker(_("Every machine needs the same game exe, the same dmc4_hook.dll file and the same running "
+                               "plugins, compared by their contents: two builds of one version still differ, so share one "
+                               "build's files. The 4 GB patch of the exe doesn't count. Nothing is sent: the one who differs "
+                               "gets the files themselves"));
         }
     }
 
@@ -2859,7 +3277,8 @@ struct OnlineComponent : NetplayComponent {
                 everyone_ready = false;
             }
         }
-        const bool can_start = lobby::all_connected() && code_ok();
+        const bool here_in_menu = mission_menu::in_mission_menu();
+        const bool can_start = lobby::all_connected() && code_ok() && everyone_ready && here_in_menu;
         if (!can_start) {
             ImGui::BeginDisabled();
         }
@@ -2870,14 +3289,18 @@ struct OnlineComponent : NetplayComponent {
             ImGui::EndDisabled();
         }
         ImGui::SameLine();
-        gui::help_marker(_("Every machine starts it at once, in its Mission Menu (each player waits there). Stay in yours "
-                           "too: the start happens as the menu runs"));
+        gui::help_marker(_("Every machine starts it at once, from its Mission Menu: everyone, you included, has to be in "
+                           "it (each player waits there). The stage and Player 1's character are the ones picked here, "
+                           "on every machine; don't pick a mission or a character in the game's own menu"));
         if (start_id && !lobby::start_confirmed()) {
             ImGui::SameLine();
             ImGui::TextDisabled(_("(sending)"));
         } else if (lobby::all_connected() && !code_ok()) {
             ImGui::SameLine();
             ImGui::TextDisabled(_("(the code check isn't through)"));
+        } else if (!here_in_menu && lobby::all_connected()) {
+            ImGui::SameLine();
+            ImGui::TextDisabled(_("(go to your Mission Menu first)"));
         } else if (!everyone_ready && lobby::all_connected()) {
             ImGui::SameLine();
             ImGui::TextDisabled(_("(not everyone is in the Mission Menu)"));
@@ -2923,6 +3346,9 @@ struct OnlineComponent : NetplayComponent {
         }
         roster_seen = lobby::roster_serial() - 1;   // taken at the next frame
         lobby::set_blob(lobby::Blob::Code, session_check::code_text());
+        if (lobby_kind == lobby::Kind::Host) {
+            lobby::set_blob(lobby::Blob::Save, session_save::own_text());   // the session plays with the host's save
+        }
         if (lobby_kind != lobby::Kind::Fixed) {
             ArcadeMode::hold_own_start(true);   // every machine starts with the host's start
         }
@@ -2952,6 +3378,9 @@ struct OnlineComponent : NetplayComponent {
         s.floor = (int16_t)start_floor;
         s.character = (uint8_t)(auto_start_character >= 0 ? auto_start_character
             : character_values[std::clamp(start_character, 0, (int)IM_ARRAYSIZE(character_values) - 1)]);
+        for (int i = 0; i < 4 && i < coop::kMaxPlayers; ++i) {
+            s.characters[i] = (uint8_t)coop::players[i].character;
+        }
         lobby::start(s);
         do_start(s);
     }
@@ -2959,6 +3388,21 @@ struct OnlineComponent : NetplayComponent {
     // Every machine, the host's start in hand: the Mission Menu launches it and the session starts at that stage's load
     // (where CoopOnline::on_stage_start seeds the random stream the same on every machine).
     void do_start(const lobby::Start& s) {
+        g_rng_salt = mix32((uint32_t)s.id << 16 ^ (uint32_t)(uint16_t)s.mission << 8 ^ (uint32_t)(uint16_t)s.floor);
+        if (!lobby::host()) {
+            std::string host_save;
+            const bool have = lobby::host_blob(lobby::Blob::Save, host_save);
+            const bool applied = have && session_save::apply(host_save);
+            probe_log(applied ? "lobby: playing with the host's save" : have ? "lobby: the host's save didn't fit, playing with this one's"
+                                                                             : "lobby: the host's save hasn't arrived, playing with this one's");
+            if (!applied) {
+                spdlog::screen(_("netplay: the host's save data hasn't arrived: the players may not match"), 0xFF4C4CFF);
+            }
+        }
+        for (int i = 1; i < 4 && i < coop::kMaxPlayers; ++i) {
+            coop::players[i].character = s.characters[i] <= 1 ? s.characters[i] : 0;
+        }
+        run_locked = true;
         ArcadeMode::Launch launch;
         launch.difficulty = s.difficulty;
         launch.mission = s.mission;
@@ -2970,6 +3414,10 @@ struct OnlineComponent : NetplayComponent {
         }
         connect_requested = true;
         coop_prep_pending = true;
+        last_start = s;
+        launch_mark = ArcadeMode::launches_taken();
+        run_started = false;
+        player_types::set_player1(s.bloody_palace ? (s.character >= 4 ? player_types::kNero : player_types::kDante) : -1);
         char text[120];
         snprintf(text, sizeof text, "lobby start %u: %s %d, difficulty %d, player 1 as %d", (unsigned)s.id,
             s.bloody_palace ? "Bloody Palace floor" : "mission", s.bloody_palace ? s.floor : s.mission, s.difficulty,
@@ -2979,6 +3427,9 @@ struct OnlineComponent : NetplayComponent {
 
     // to_menu: in a stage played together (a session or the start for everyone), go back to the Mission Menu after
     void leave(bool to_menu = false) {
+        session_save::restore();
+        run_locked = false;
+        locked_pick = -1;
         if (to_menu && (session || connect_requested)) {
             g_to_mission_menu = true;
         }
@@ -2992,9 +3443,13 @@ struct OnlineComponent : NetplayComponent {
             }
         }
         connect_requested = false;
+        player_types::set_player1(-1);
         hold_synced_lines(false);
         end_session();
         lobby::close();
+        if (auto_delay && local_control >= 0 && local_control < MAX_PLAYERS) {
+            peers[local_control].local_delay = 2;   // the next lobby's ping decides again
+        }
         host_rules::set_role(host_rules::Role::None);
         ArcadeMode::hold_own_start(false);
         std::fill(std::begin(peer_was_connected), std::end(peer_was_connected), false);
@@ -3018,9 +3473,31 @@ struct OnlineComponent : NetplayComponent {
         if (!lobby::is_open()) {
             return;
         }
+        if (connect_requested && run_started && lobby_kind != lobby::Kind::Fixed && mission_menu::in_mission_menu()) {
+            connect_requested = false;   // the start is spent: the next one comes from the host's Start for everyone
+            run_started = false;
+            run_locked = false;
+            if (locked_pick >= 0 && local_control >= 1 && local_control < coop::kMaxPlayers) {
+                coop::players[local_control].character = locked_pick;   // the pick made during the run, now
+            }
+            locked_pick = -1;
+            player_types::set_player1(-1);
+            probe_log("lobby: back in the Mission Menu: the run played together is over");
+        }
         const lobby::Where where = mission_menu::in_mission_menu() ? lobby::Where::MissionMenu
             : player_info::player(0) ? lobby::Where::Stage : lobby::Where::Elsewhere;
-        lobby::set_self((uint8_t)coop::players[local_control].character, where);
+        if (run_locked) {
+            for (int i = 1; i < 4 && i < coop::kMaxPlayers; ++i) {
+                const int want = last_start.characters[i] <= 1 ? last_start.characters[i] : 0;
+                if (coop::players[i].character != want) {
+                    if (i == local_control) {
+                        locked_pick = coop::players[i].character;   // the panel's change: sent for the next start
+                    }
+                    coop::players[i].character = want;
+                }
+            }
+        }
+        lobby::set_self((uint8_t)(run_locked && locked_pick >= 0 ? locked_pick : coop::players[local_control].character), where);
         lobby::update(session != nullptr);
         if (lobby::kind() != lobby::Kind::Fixed && lobby::roster_serial() != roster_seen) {
             roster_seen = lobby::roster_serial();
@@ -3079,8 +3556,8 @@ struct OnlineComponent : NetplayComponent {
             lobby::Rules r;
             r.players = (uint8_t)num_players;
             for (int i = 1; i < num_players && i < lobby::kMaxPlayers; ++i) {
-                // each player picks their own character; the host spawns them so
-                if (i != local_control && lobby::peer(i).connected) {
+                // each player picks their own character; the host spawns them so (from the next start, during a run)
+                if (i != local_control && lobby::peer(i).connected && !run_locked) {
                     coop::players[i].character = lobby::peer(i).character;
                 }
                 r.character[i] = (uint8_t)coop::players[i].character;
@@ -3101,7 +3578,7 @@ struct OnlineComponent : NetplayComponent {
             return;
         }
         for (int i = 1; i < lobby::kMaxPlayers; ++i) {
-            if (i != local_control) {
+            if (i != local_control && !run_locked) {
                 coop::players[i].character = r.character[i];
             }
         }
@@ -4199,6 +4676,12 @@ static OnlineComponent g_online_component{};
 enum class NetplayMode { None, Online, Stress };
 static NetplayMode g_mode = NetplayMode::None;
 
+static bool reseeding()
+{
+    static const bool off = test_switch("DMC4_NO_RESEED") != nullptr;
+    return !off && g_mode == NetplayMode::Online;
+}
+
 // Swapping modes ends the old component's session first; the new one starts its own
 // session from its UI or from on_stage_start().
 static void install_fault_logger();
@@ -4483,6 +4966,10 @@ static void run_simulation_tick(sDevil4Main* main, GekkoGameEvent* event, SimCtx
         }
     }
     restore_tick_rng();
+    g_reseed_thread = GetCurrentThreadId();
+    g_reseed = event != nullptr && reseeding();
+    struct ReseedOff { ~ReseedOff() { g_reseed = false; } } reseed_off;
+    reseed_step(10);
     pin_simulation_environment();
     // The measured fps is frame-time smoothing, per machine, and it feeds both the clock
     // increment below and the captured timing state (timing.fps on the wire). Only the locked
@@ -4516,21 +5003,29 @@ static void run_simulation_tick(sDevil4Main* main, GekkoGameEvent* event, SimCtx
         host_rules::tick(g_tick_rules);
     }
     // the mods' per-tick work (Coop's tick), forward and re-simulated alike: after the prelude, as on a forward tick
+    reseed_step(11);   // after the prelude, which only re-simulated ticks run here
     frame_hooks::tick_start(g_tick_frame);
 
+    reseed_step(12);
     sCollisionGame__checkInit_sub_47B620(main->mpCollisionGame);
     main->mpUnit->moveExForAll();
+    reseed_step(13);
     main->mpD4Collision->move();
+    reseed_step(14);
     sCollisionGame__checkPushMain_sub_47BBA0(main->mpCollisionGame);
+    reseed_step(15);
     sMediator__clearEnemyList_sub_4937A0(main->mpMediator);
     for (int w = 0; w < 0x20; ++w) {
         main->mpUnit->sync0(w);
     }
     main->mpUnit->moveAfter();
+    reseed_step(16);
     sCollisionGame__checkAttackMain_sub_47BC30(main->mpCollisionGame);
     // the native block's FRAME_END site (0x8AF03F) is skipped with it: the debug server and plugins run here,
     // once per forward tick
     if (!ctx.g_resimulating) {
+        const bool reseed = g_reseed;
+        g_reseed = false;   // not the simulation's: the local passes keep the stream as they found it
         {
             // forward ticks only: what runs here (mods' frame-end work, plugins, the debug server) must not draw from the
             // game's random stream, or the same frame simulated again would draw differently
@@ -4540,8 +5035,11 @@ static void run_simulation_tick(sDevil4Main* main, GekkoGameEvent* event, SimCtx
             std::memcpy(mt_random_global(), &saved, sizeof saved);
         }
         local_world::tick();   // the local units (visual mods), never re-simulated: after the forward tick, before the draw
+        g_reseed = reseed;
     }
+    reseed_step(17);
     call_system(main->mpD4Collision, 0x20);   // original 0x8AF03F post-attack sync pass
+    reseed_step(18);
     settle_loads(main);
     {
         // Test switch DMC4_TEST_DESYNC=<frame>:<control>[:<every>]: the machine playing <control> moves the first enemy
@@ -4900,6 +5398,49 @@ static LONG CALLBACK probe_fault_logger(EXCEPTION_POINTERS* info)
             }
             if (!shown) {
                 probe_log("  no model\\game\\pl000\\pl000* in the resource table");
+            }
+        }
+    }
+    // diagnostics: a fault drawing a model (uModel::setupLitPass 0x9F5640, the model at [ebp+8], the mesh record at esi -
+    // 0x30, its material at +0x02): which model, where it lives, its rModel and its material array (uModel +0xA30
+    // mpRModel, +0xA78 mpMaterial, +0xA7C MaterialNum), and the frame's thread
+    if (c.Eip >= 0x009F5640 && c.Eip < 0x009F6C36) {
+        const auto readable = [](uintptr_t p, size_t n) { return p >= 0x10000 && !IsBadReadPtr((const void*)p, n); };
+        const uintptr_t model = readable(c.Ebp + 8, 4) ? *(const uintptr_t*)(c.Ebp + 8) : 0;
+        if (readable(model, 0xA80)) {
+            uintptr_t block = 0;
+            uint32_t bytes = 0;
+            const char* heap = heap_snapshot::locate(model, block, bytes);
+            const uintptr_t rmodel = *(const uintptr_t*)(model + 0xA30);
+            char path[72] = "?";
+            if (readable(rmodel, 0x44)) {
+                std::memcpy(path, (const char*)rmodel + 4, 64);
+                path[64] = 0;
+            }
+            const int material = readable(c.Esi - 0x2E, 2) ? (int)*(const uint16_t*)(c.Esi - 0x2E) : -1;
+            snprintf(line, sizeof line, "  model %08X vtable %08X in %s block %08X +%X of %X, rModel %08X %s, materials %08X x %u, "
+                "mesh material %d, thread %lu (the tick's %lu)", (unsigned)model, *(const uint32_t*)model, heap ? heap : "no heap",
+                (unsigned)block, (unsigned)(block ? model - block : 0), bytes, (unsigned)rmodel, path,
+                *(const uint32_t*)(model + 0xA78), *(const uint32_t*)(model + 0xA7C), material, GetCurrentThreadId(),
+                (unsigned long)g_pres_thread);
+            probe_log(line);
+            // what the local heap did with the material array's block and the model's (DMC4_TRACE_LOCAL_HEAP)
+            static const uintptr_t dll = (uintptr_t)GetModuleHandleA("dinput8.dll");
+            for (uintptr_t block_of : {(uintptr_t)*(const uint32_t*)(model + 0xA78), model}) {
+                local_world::HeapEvent events[8];
+                const int n = local_world::local_heap_history(block_of, events, 8);
+                for (int k = 0; k < n; ++k) {
+                    const local_world::HeapEvent& e = events[k];
+                    int at = snprintf(line, sizeof line, "    %08X %s seq %u f%d thread %u (%u bytes):", (unsigned)block_of,
+                        e.size ? "made" : "freed", e.seq, e.frame, e.thread, e.size);
+                    for (uintptr_t s : e.stack) {
+                        if (s && at < (int)sizeof line - 12) {
+                            const bool ours = s >= dll && s < dll + 0x1500000;
+                            at += snprintf(line + at, sizeof line - at, ours ? " d+%X" : " %08X", ours ? (unsigned)(s - dll) : (unsigned)s);
+                        }
+                    }
+                    probe_log(line);
+                }
             }
         }
     }
@@ -6220,6 +6761,16 @@ static void install_presentation_thunks()
 }
 
 std::optional<std::string> CoopOnline::on_initialize() {
+    if (!player_types::hook_installed) {   // player 1 built by us when a start names it (sdk/PlayerTypes.hpp)
+        if (install_hook_absolute(player_types::kSite, hook1, &player_types::detour, &player_types::jmp_ret, 6)) {
+            player_types::hook_installed = true;
+        } else {
+            spdlog::error("CoopOnline: failed to hook aRoom::setRoom's player 1 (0x40D899)");
+        }
+    }
+    if (!session_save::install()) {   // saving keeps this machine's own save while it plays with the host's
+        spdlog::error("CoopOnline: failed to hook sSave::getData (0x49F8F0)");
+    }
     capture_canonical_environment();
     install_presentation_thunks();
     g_pause_check_hook = std::make_unique<FunctionHook>(0x0040DE6D, (uintptr_t)&pause_check_detour);
@@ -6291,6 +6842,25 @@ std::optional<std::string> CoopOnline::on_initialize() {
     if (!g_request_se_hook->create()) {
         return "Failed to hook sDevil4Sound::requestSe";
     }
+    {
+        // the move lines' passes: the stream reseeded before each in a session's tick (g_reseed)
+        const uintptr_t sites[3] = {0x008DC290, 0x008DC3D0, 0x008DC480};
+        const uintptr_t detours[3] = {(uintptr_t)&line_pass_detour<0>, (uintptr_t)&line_pass_detour<1>,
+            (uintptr_t)&line_pass_detour<2>};
+        for (int i = 0; i < 3; ++i) {
+            g_line_pass_hooks[i] = std::make_unique<FunctionHook>(sites[i], detours[i]);
+            if (!g_line_pass_hooks[i]->create()) {
+                return "Failed to hook sUnit's move line passes";
+            }
+            g_line_pass_original[i] = (LinePassFn)g_line_pass_hooks[i]->get_original();
+        }
+        if (const char* v = test_switch("DMC4_TEST_STRAY_DRAW")) {
+            sscanf_s(v, "%d:%d:%d", &g_stray_control, &g_stray_line, &g_stray_every);
+            if (g_stray_every <= 0) {
+                g_stray_every = 30;
+            }
+        }
+    }
     if (auto res = install_hooks(this)) {
         return res;
     }
@@ -6326,6 +6896,7 @@ static void back_to_mission_menu()
 }
 
 void CoopOnline::on_frame(fmilliseconds& dt) {
+    player_types::enforce();   // the start's player 1 (Bloody Palace), from the room area's first frame
     if (g_test_leave_due) {   // DMC4_TEST_LEAVE: the Leave button, outside the session's tick
         g_test_leave_due = false;
         g_online_component.leave(true);
