@@ -1467,6 +1467,9 @@ bool sets_released(uintptr_t at)
 // Main.cpp startup, through install_early: before the game's threads run the effects
 void install()
 {
+    if (test_switch("DMC4_NO_GPU_BLOCKS")) {   // test: the GPU particle blocks without the journal
+        return;
+    }
     static const uint8_t kPass[] = {0x39, 0x69, 0x28, 0x8B, 0x79, 0x10, 0x74, 0x21};
     if (g_hooked || !calls_alloc(kAllocEffect) || !calls_alloc(kAllocEm005) || !sets_released(kReleaseEffect)
         || !sets_released(kReleaseEm005) || std::memcmp((const void*)kDeletePass, kPass, sizeof kPass) != 0) {
@@ -1633,6 +1636,9 @@ __declspec(naked) void create_detour()
 
 void install()
 {
+    if (test_switch("DMC4_NO_DEP_REFS")) {   // test: loads' references not kept
+        return;
+    }
     static const uint8_t kEntry[] = {0x55, 0x8B, 0xEC, 0x83, 0xE4, 0xF8};
     if (g_create_hook || std::memcmp((const void*)kCreate, kEntry, sizeof kEntry) != 0) {
         return;
