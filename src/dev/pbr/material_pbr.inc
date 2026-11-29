@@ -11,10 +11,12 @@ R"hlsl(// material_pbr.hlsl: dmc4_hook PbrMaterials, the pixel shader of XfMater
 // Settings: PBR_SHADOW (1: the stage shadow is shaded here, see "the stage shadow" below; the Shadows mod binds its maps),
 // PBR_LINEAR (light in linear space, the scene stays gamma), PBR_SIMPLE_SPEC (the 4 point lights get specular),
 // PBR_REFLECT (what reflects: 0 the scene's ambient light, 1 the cube relit to it, 2 the cube as is; see below), PBR_DEBUG
-// (0 off, 1 albedo, 2 normal, 3 roughness, 4 metal, 5 occlusion, 6 diffuse light, 7 specular).
+// (0 off, 1 albedo, 2 normal, 3 roughness, 4 metal, 5 occlusion, 6 diffuse light, 7 specular, 8 sheen), PBR_ENERGY,
+// PBR_SHEEN (both below).
 //
 // The material (Albam's PBR mode):
-//   MaskMap = ORM: R occlusion, G roughness (perceptual), B metal
+//   MaskMap = ORM: R occlusion, G roughness (perceptual), B metal, A 1 - sheen (cloth, velvet: 0 = full sheen; DXT1 masks
+//     and the engine's NullWhite read 1, no sheen). The sheen's roughness, tint and strength are Tuning values (SHEEN_*).
 //   gXfFresnelFactor = (roughness scale, metal scale, dielectric F0, reflection strength): the record's FresnelFactor,
 //     FresnelBias, SpecularPow and EnvMapPower (x mColor2.w)
 //   gXfEnvMapFactor = the environment cube's last mip (envmap_bias 5): roughness 1 reads it
@@ -85,11 +87,37 @@ R"hlsl(// material_pbr.hlsl: dmc4_hook PbrMaterials, the pixel shader of XfMater
 #define TRANSMISSION 1.1
 #endif
 
+// ---- energy and sheen ----
+// PBR_ENERGY 1: reflections from the split-sum of this shader's own GGX (exact height-correlated Smith, Schlick Fresnel;
+// fitted in dfg_ab) and the energy single scattering loses on rough surfaces given back (multiple scattering, Fdez-Aguera
+// 2019: specular x 1 + F0 (1 / E - 1)). Karis' analytic fit, used until 2026-11-29, is a fit of another BRDF: smooth
+// reflections came out 11 % dark and rough ones at normal view 45 % bright (0.45 against 0.31), and a fully rough metal
+// kept a third of its light. 0: that fit, no compensation (A / B comparisons).
+// PBR_SHEEN 1: a sheen layer (cloth, velvet; Charlie distribution, Estevez & Kulla 2017, Neubelt visibility, as
+// Filament / glTF KHR_materials_sheen) where the mask map's alpha is below 1, over the rest by its directional albedo.
+// SHEEN_ROUGHNESS: its perceptual roughness (0.3 .. 1; low = a thin bright rim, high = a broad soft glow).
+// SHEEN_TINT: its colour, 0 = white .. 1 = the albedo's hue. SHEEN_STRENGTH: scales it.
+#ifndef PBR_ENERGY
+#define PBR_ENERGY 1
+#endif
+#ifndef PBR_SHEEN
+#define PBR_SHEEN 1
+#endif
+#ifndef SHEEN_ROUGHNESS
+#define SHEEN_ROUGHNESS 0.5
+#endif
+#ifndef SHEEN_TINT
+#define SHEEN_TINT 0.0
+#endif
+#ifndef SHEEN_STRENGTH
+#define SHEEN_STRENGTH 1.0
+#endif
+
 // ---- live tuning ----
-// The PbrMaterials panel's Tuning sliders write the values above into c200 / c201 every frame, with c201.w = 1 (no game
-// pixel shader uses a float register above c61, and the engine uploads each parameter to its own register only, so
-// nothing else touches them). Until it has (a dmc4_hook without the sliders, the first frame after a device reset) the
-// defines above apply.
+// The PbrMaterials panel's Tuning sliders write the values above into c200 / c201 / c220 every frame and whenever one of
+// these shaders is bound, with c201.w = 1 (no game pixel shader uses a float register above c61, and the engine uploads
+// each parameter to its own register only; other mods' shaders use c210-c223, hence the write at every bind). Until it has
+// (a dmc4_hook without the sliders, the first frame after a device reset) the defines above apply.
 float4 gPbrTune0 : register(c200);     // SSS width, SSS saturation, SSS strength, reflection strength
 float4 gPbrTune1 : register(c201);     // vertex occlusion, light gamma, transmission, 1 = written by the panel
 #define TUNE0 (gPbrTune1.w > 0.5 ? gPbrTune0 : float4(SSS_WIDTH, SSS_SATURATION, SSS_STRENGTH, REFLECT_STRENGTH))
@@ -101,6 +129,11 @@ float4 gPbrTune1 : register(c201);     // vertex occlusion, light gamma, transmi
 #define K_VERTEX_AO        (TUNE1.x)
 #define K_LIGHT_GAMMA      (TUNE1.y)
 #define K_TRANSMISSION     (TUNE1.z)
+float4 gPbrTune2 : register(c220);     // sheen roughness, sheen tint, sheen strength
+#define TUNE2 (gPbrTune1.w > 0.5 ? gPbrTune2.xyz : float3(SHEEN_ROUGHNESS, SHEEN_TINT, SHEEN_STRENGTH))
+#define K_SHEEN_ROUGHNESS  (TUNE2.x)
+#define K_SHEEN_TINT       (TUNE2.y)
+#define K_SHEEN_STRENGTH   (TUNE2.z)
 #ifndef NORMALMAP
 #define NORMALMAP 1
 #endif
@@ -263,6 +296,10 @@ struct Surf {
     float3 Nb;          // the normal seen by scattered light: the normal map's detail blurred toward Ng
     float  wrap;        // how far scattered light reaches past the shadow line (0 = Lambert)
     float3 tint;        // the colour of that extra light (the scatter colour, half desaturated)
+    float3 ms;          // the specular's multiple-scattering gain, 1 + F0 (1 / E - 1) (PBR_ENERGY)
+    float3 sheen;       // the sheen's colour x amount (0 = none, PBR_SHEEN)
+    float  sa;          // its roughness (alpha = perceptual squared)
+    float  base;        // what the sheen leaves of the layers under it, 1 - max(sheen) x its albedo
 };
 
 // One light: diffuse (before albedo, times 1 - F) and specular into the sums. Lights are in the stock shader's units, where a
@@ -283,15 +320,23 @@ void add_light(inout float3 diff, inout float3 spec, Surf s, float3 L, float3 ra
     // over the whole lit side, and pale skin under a strong light clipped to pink (2B, 2026-11-14).
     const float lam = saturate(dot(s.N, L));
     const float scat = saturate((dot(s.Nb, L) + s.wrap) / ((1.0 + s.wrap) * (1.0 + s.wrap)));
-    diff += radiance * (lam + max(scat - lam, 0.0) * K_SSS_STRENGTH * s.tint) * dfac * (1.0 - F);
+    diff += radiance * (lam + max(scat - lam, 0.0) * K_SSS_STRENGTH * s.tint) * dfac * (1.0 - F) * s.base;
 #else
-    diff += radiance * (nl * dfac) * (1.0 - F);
+    diff += radiance * (nl * dfac) * (1.0 - F) * s.base;
 #endif
     if (with_spec) {
         const float d = nh * nh * (s.a2 - 1.0) + 1.0;
         const float D = s.a2 / (PI * d * d);
         const float Vis = 0.5 / (nl * (s.nv * (1.0 - s.a) + s.a) + s.nv * (nl * (1.0 - s.a) + s.a) + 1e-5);
-        spec += radiance * (nl * D * Vis * PI) * F;
+        spec += radiance * (nl * D * Vis * PI * s.base) * F * s.ms;
+#if PBR_SHEEN
+        // the sheen: Charlie D = (2 + 1 / a) sin^(1 / a) / 2 pi, Neubelt V = 1 / 4 (N.L + N.V - N.L N.V); no Fresnel
+        [branch] if (s.base < 1.0) {
+            const float Ds = (2.0 + 1.0 / s.sa) * pow(max(1.0 - nh * nh, 1e-6), 0.5 / s.sa) * (0.5 / PI);
+            const float Vs = 0.25 / (nl + s.nv - nl * s.nv + 1e-5);
+            spec += radiance * (nl * Ds * Vs * PI) * s.sheen;
+        }
+#endif
     }
 }
 )hlsl"
@@ -364,15 +409,39 @@ float spec_occlusion(float nv, float occlusion, float rough) {
     return saturate(pow(nv + occlusion, exp2(-16.0 * rough - 1.0)) - 1.0 + occlusion);
 }
 
-// Split-sum environment BRDF, Karis' analytic fit (no lookup texture).
-float3 env_brdf(float3 f0, float rough, float nv) {
+// The split-sum environment BRDF's scale and bias (reflection = F0 x A + B; A + B = E, the share of light a surface of F0 1
+// reflects), no lookup texture. PBR_ENERGY 1: a least-squares fit of this shader's GGX (exact height-correlated Smith,
+// Schlick Fresnel), computed by importance sampling over perceptual roughness 0.03 .. 1 and N.V 0.02 .. 1, as polynomials of
+// degree 5 in u = 2 roughness - 1 and w = 2 sqrt(N.V) - 1; worst error 0.019, mean 0.002 (Vibed\PBR\README.md "Energy").
+// 0: Karis' analytic fit, used until 2026-11-29.
+float2 dfg_ab(float rough, float nv) {
+#if PBR_ENERGY
+    const float u = 2.0 * saturate(rough) - 1.0;
+    const float w = 2.0 * sqrt(clamp(nv, 0.02, 1.0)) - 1.0;
+    return saturate(mad(mad(mad(mad(mad(mad(mad(mad(mad(mad(float2(-1.5882581, 0.88001777), w, float2(1.6428305, -1.6831142)), w, float2(1.4773571, 0.35439285)), w, float2(-1.5337594, 0.89742107)), w, float2(-0.089525986, -0.48232693)), w, float2(0.11325159, 0.033176829)), u, mad(mad(mad(mad(mad(float2(0.68751472, 0.053083541), w, float2(-1.5302022, 0.58697015)), w, float2(0.28226493, -0.85903843)), w, float2(1.2008256, -0.12476406)), w, float2(-0.44826801, 0.47846736)), w, float2(-0.0011211103, -0.12452434))), u, mad(mad(mad(mad(mad(float2(1.962672, -1.376285), w, float2(-1.5855697, 2.1288395)), w, float2(-2.5113091, 0.1726075)), w, float2(1.8179318, -1.4065319)), w, float2(0.51964412, 0.42354671)), w, float2(-0.20272072, 0.051743993))), u, mad(mad(mad(mad(mad(float2(-0.79525318, 0.1532471), w, float2(1.6705017, -0.88271311)), w, float2(-0.090079906, 0.71982247)), w, float2(-1.6069117, 0.54186964)), w, float2(0.46262419, -0.69421648)), w, float2(-0.084744382, 0.15344725))), u, mad(mad(mad(mad(mad(float2(-0.45823014, 0.4289217), w, float2(-0.077163698, -0.29267056)), w, float2(1.1794472, -0.51197239)), w, float2(-0.045280102, 0.17212616)), w, float2(-0.97874801, 0.3969465)), w, float2(0.0069534255, -0.18756689))), u, mad(mad(mad(mad(mad(float2(0.16085111, -0.081139044), w, float2(-0.15249938, 0.060462967)), w, float2(-0.23007897, 0.1105449)), w, float2(0.23994716, -0.013724114)), w, float2(0.13798056, -0.15912246)), w, float2(0.75809835, 0.082591954))));
+#else
     const float4 c0 = float4(-1.0, -0.0275, -0.572, 0.022);
     const float4 c1 = float4(1.0, 0.0425, 1.04, -0.04);
     const float4 r = rough * c0 + c1;
     const float a004 = min(r.x * r.x, exp2(-9.28 * nv)) * r.x + r.y;
-    const float2 ab = float2(-1.04, 1.04) * a004 + r.zw;
+    return float2(-1.04, 1.04) * a004 + r.zw;
+#endif
+}
+float3 env_brdf(float3 f0, float rough, float nv) {
+    const float2 ab = dfg_ab(rough, nv);
     return f0 * ab.x + ab.y;
 }
+
+#if PBR_SHEEN
+// The sheen's directional albedo (Charlie D x Neubelt V over the hemisphere) for its perceptual roughness 0.3 .. 1: a fit of
+// degree 3 in u = 2 roughness - 1 and w = 2 sqrt(N.V) - 1, worst error 0.015. The layers below get 1 - max(sheen) x this,
+// and the surroundings' light reflects by sheen x this.
+float sheen_albedo(float srough, float nv) {
+    const float u = 2.0 * clamp(srough, 0.3, 1.0) - 1.0;
+    const float w = 2.0 * sqrt(clamp(nv, 0.02, 1.0)) - 1.0;
+    return max(mad(mad(mad(mad(mad(mad(0.066149298, w, -0.38125715), w, 0.19386639), w, 0.052377754), u, mad(mad(mad(-0.028363909, w, 0.66324224), w, -0.49680604), w, -0.064657904)), u, mad(mad(mad(-0.08236304, w, -0.36852405), w, 0.57659055), w, -0.023420938)), u, mad(mad(mad(0.048357912, w, 0.086696411), w, -0.53389322), w, 0.43218954)), 0.0);
+}
+#endif
 
 #ifdef HAS_XfSamplerEnvironmentMap
 // A cube texel: rgb gamma, alpha a linear HDR scale (rgb / a). Converting the decoded value instead turned DefaultCube_CM's
@@ -514,10 +583,11 @@ float4 main(PSIn i) : COLOR0 {
     const float tw = i.uv0.w;
 
 #ifdef HAS_XfSamplerMaskMap
-    const float3 orm = tex2D(XfSamplerMaskMap, i.uv2).rgb;
+    const float4 orm = tex2D(XfSamplerMaskMap, i.uv2);
 #else
-    const float3 orm = float3(1.0, 0.5, 0.0);
+    const float4 orm = float4(1.0, 0.5, 0.0, 1.0);
 #endif
+    const float sheen_amt = 1.0 - orm.a;    // the mask's alpha: 1 - sheen
 #ifdef HAS_gXfFresnelFactor
     const float4 knobs = gXfFresnelFactor;
 #else
@@ -581,6 +651,28 @@ float4 main(PSIn i) : COLOR0 {
     s.a = sqrt(a2);
     s.a2 = a2;
     s.f0 = lerp(knobs.zzz, albedo, metal);
+    // multiple scattering: what a single bounce of this roughness loses, given back in F0's colour
+#if PBR_ENERGY
+    const float2 dfg = dfg_ab(rough_aa, s.nv);
+    s.ms = 1.0 + s.f0 * (1.0 / max(dfg.x + dfg.y, 0.05) - 1.0);
+#else
+    s.ms = 1.0;
+#endif
+    // the sheen over everything else
+    s.sheen = 0;
+    s.sa = 0.25;
+    s.base = 1.0;
+    float sheen_e = 0;
+    const float sheen_r = clamp(K_SHEEN_ROUGHNESS, 0.3, 1.0);
+#if PBR_SHEEN
+    if (sheen_amt > 0.002) {
+        const float3 hue = albedo / max(max(albedo.r, albedo.g), max(albedo.b, 1e-4));
+        s.sheen = sheen_amt * max(K_SHEEN_STRENGTH, 0.0) * lerp(1.0, hue, saturate(K_SHEEN_TINT));
+        s.sa = sheen_r * sheen_r;
+        sheen_e = sheen_albedo(sheen_r, s.nv);
+        s.base = saturate(1.0 - max(max(s.sheen.r, s.sheen.g), s.sheen.b) * sheen_e);
+    }
+#endif
 
     // ---- direct light ----
     float3 diff = 0, spec = 0, back = 0;
@@ -693,14 +785,18 @@ R"hlsl(
     const float lod_range = 0.0;
 #endif
     const float3 R = I - 2.0 * dot(N, I) * N;
+    const float so = spec_occlusion(s.nv, ao, rough_aa) * spec_occ;
     float3 refl = 0;
+    float3 sheen_rad = 0;       // the surroundings' light for the sheen: from R, at the sheen's roughness
 #ifdef HAS_XfSamplerEnvironmentMap
     // A negative reflection strength (gXfFresnelFactor.w, the record's EnvMapPower) asks for the material's own cube as it
     // is, whatever PBR_REFLECT says: the PBR test spheres (PbrSpheres.cpp) put a stage cube there, since roughness only
     // shows in a reflection with detail (the scene's SH, the default, is equally smooth at every roughness).
     if (knobs.w < 0.0) {
-        refl = cube_radiance(R, rough_aa, lod_range) * env_brdf(s.f0, rough_aa, s.nv) *
-               (-knobs.w * spec_occlusion(s.nv, ao, rough_aa) * spec_occ);
+        refl = cube_radiance(R, rough_aa, lod_range) * env_brdf(s.f0, rough_aa, s.nv) * (-knobs.w * so);
+#if PBR_SHEEN
+        if (sheen_e > 0.0) sheen_rad = cube_radiance(R, sheen_r, lod_range);
+#endif
     } else
 #endif
     {
@@ -711,10 +807,13 @@ R"hlsl(
     //   1: the cube divided by its own mean and scaled to the ambient light at this point: its shape, the scene's level.
     //   2: the cube as it is (a material with a cube made for its place).
 #if PBR_REFLECT == 0 && defined(HAS_gXfSHc)
-    refl = to_lin(sh(R)) * env_brdf(s.f0, rough_aa, s.nv) * (knobs.w * spec_occlusion(s.nv, ao, rough_aa) * spec_occ);
+    sheen_rad = to_lin(sh(R));
+    refl = sheen_rad * env_brdf(s.f0, rough_aa, s.nv) * (knobs.w * so);
 #elif defined(HAS_XfSamplerEnvironmentMap)
-    refl = cube_radiance(R, rough_aa, lod_range) * env_brdf(s.f0, rough_aa, s.nv) *
-           (knobs.w * spec_occlusion(s.nv, ao, rough_aa) * spec_occ);
+    refl = cube_radiance(R, rough_aa, lod_range) * env_brdf(s.f0, rough_aa, s.nv) * (knobs.w * so);
+#if PBR_SHEEN
+    if (sheen_e > 0.0) sheen_rad = cube_radiance(R, sheen_r, lod_range);
+#endif
 #if PBR_REFLECT != 2
     // Relit: the cube over its own mean (its smallest mip, one lookup per face so no seam) times the ambient light this
     // point gets (SH / vertex colour / lightmap; in the stock shaders' units a white surface under uniform radiance L
@@ -726,14 +825,21 @@ R"hlsl(
         cube_mean += to_lin(m.rgb) / max(m.a, 1.0 / 255.0);
     }
     const float3 luma = float3(0.2126, 0.7152, 0.0722);
-    refl *= dot(amb, luma) / max(dot(cube_mean / 6.0, luma), 1e-3);
+    const float relit = dot(amb, luma) / max(dot(cube_mean / 6.0, luma), 1e-3);
+    refl *= relit;
+    sheen_rad *= relit;
 #endif
 #endif
     }
 
+    // the specular's multiple scattering, and the sheen over the layers below
+    refl *= s.ms * s.base;
+#if PBR_SHEEN
+    refl += sheen_rad * s.sheen * (sheen_e * so);
+#endif
     refl *= K_REFLECT_STRENGTH;
     const float3 kd = (1.0 - metal) * albedo;
-    float3 col = kd * (diff + amb * ao) + albedo * emit + spec + refl;
+    float3 col = kd * (diff + amb * ao * s.base) + albedo * emit + spec + refl;
 
 #if PBR_DEBUG == 1
     col = albedo;
@@ -749,6 +855,8 @@ R"hlsl(
     col = diff + amb;
 #elif PBR_DEBUG == 7
     col = spec + refl;
+#elif PBR_DEBUG == 8
+    col = to_lin(ramp(sheen_amt));
 #endif
 
     // ---- out: gamma, fog, the "LDR x 2" encoding ----

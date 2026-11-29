@@ -35,6 +35,7 @@ Tuning tuning;
 namespace {
 
 constexpr UINT kTuneRegister = 200;                // material_pbr.inc gPbrTune0 / gPbrTune1
+constexpr UINT kTune2Register = 220;               // material_pbr.inc gPbrTune2 (the sheen)
 
 constexpr uintptr_t kShaderInstance = 0x00E55700;  // sShader::mpInstance
 constexpr uintptr_t kTechniques     = 0x4838;      // sShader: mpTechnique[]
@@ -154,6 +155,7 @@ constexpr int                 kMaxOurs = 64;
 IDirect3DPixelShader9* volatile g_bind_ours[kMaxOurs] = {};
 volatile int                  g_bind_count = 0;
 float                         g_bind_tune[8] = {};
+float                         g_bind_tune2[4] = {};
 uintptr_t                     jmp_ret_bind_ps = 0;
 
 // sRender::dispatchCommands is about to bind pixel shader `ps` (a different one from the last): ours gets the Tuning values
@@ -163,6 +165,7 @@ void __stdcall on_bind_ps(IDirect3DDevice9* device, IDirect3DPixelShader9* ps) {
     for (int i = 0; i < n; ++i)
         if (g_bind_ours[i] == ps) {
             device->SetPixelShaderConstantF(kTuneRegister, g_bind_tune, 2);
+            device->SetPixelShaderConstantF(kTune2Register, g_bind_tune2, 1);   // other mods' shaders use c210-c223
             return;
         }
 }
@@ -549,8 +552,11 @@ void update() {
         std::memcmp(held, g_tune_last, sizeof(held)) != 0)
         ++g_tune_lost;
     device->SetPixelShaderConstantF(kTuneRegister, tune, 2);
+    const float tune2[4] = { std::clamp(tuning.sheen_roughness, 0.3f, 1.0f), tuning.sheen_tint, tuning.sheen_strength, 0.0f };
+    device->SetPixelShaderConstantF(kTune2Register, tune2, 1);
     std::memcpy(g_tune_last, tune, sizeof(tune));
     std::memcpy(g_bind_tune, tune, sizeof(tune));
+    std::memcpy(g_bind_tune2, tune2, sizeof(tune2));
     g_tune_written = true;
     if (g_tech) {                               // the technique reloaded: its records are new
         uintptr_t tech = 0;
@@ -658,7 +664,7 @@ void PbrMaterials::on_gui_frame(int display) {
                   "and in its colours (best without a cube). Cube, scene brightness: the cube's pattern at the stage's "
                   "brightness. Cube as is: for materials with a cube made for where they're used."));
     const char* views[] = { _("Off"), _("Albedo"), _("Normal"), _("Roughness"), _("Metal"), _("Occlusion"), _("Diffuse light"),
-                            _("Specular") };
+                            _("Specular"), _("Sheen") };
     ImGui::PushItemWidth(180.0f);
     if (ImGui::Combo(_("Debug view"), &debug_view, views, IM_ARRAYSIZE(views))) request_compile();
     ImGui::PopItemWidth();
@@ -709,6 +715,17 @@ void PbrMaterials::on_gui_frame(int display) {
         ImGui::SameLine();
         help_marker(_("With Linear lighting on: 2.2 = true linear lighting (cleaner falloff), 1.0 = the game's gamma-space "
                       "lighting (matches vanilla models and stages). In between trades one for the other."));
+        ImGui::TextDisabled(_("Sheen (cloth, velvet)"));
+        ImGui::SliderFloat(_("Sheen roughness"), &tuning.sheen_roughness, 0.3f, 1.0f, "%.2f");
+        ImGui::SameLine();
+        help_marker(_("The soft glow fabric gets toward its edges, on materials whose mask map has sheen (Albam: Principled "
+                      "Sheen). Low = a thin bright rim, high = a broad soft glow."));
+        ImGui::SliderFloat(_("Sheen tint"), &tuning.sheen_tint, 0.0f, 1.0f, "%.2f");
+        ImGui::SameLine();
+        help_marker(_("The sheen's colour: 0 = white, 1 = the colour of the material itself."));
+        ImGui::SliderFloat(_("Sheen strength"), &tuning.sheen_strength, 0.0f, 2.0f, "%.2f");
+        ImGui::SameLine();
+        help_marker(_("Scales every material's sheen. 0 = none."));
         ImGui::PopItemWidth();
         if (ImGui::Button(_("Defaults"))) tuning = Tuning{};
         ImGui::SameLine();
@@ -716,8 +733,10 @@ void PbrMaterials::on_gui_frame(int display) {
             char text[256];
             std::snprintf(text, sizeof(text),
                           "SSS_WIDTH %.2f\nSSS_SATURATION %.2f\nSSS_STRENGTH %.2f\nTRANSMISSION %.2f\nREFLECT_STRENGTH %.2f\n"
-                          "VERTEX_AO %.2f\nLIGHT_GAMMA %.2f\n", tuning.sss_width, tuning.sss_saturation, tuning.sss_strength,
-                          tuning.transmission, tuning.reflect_strength, tuning.vertex_ao, tuning.light_gamma);
+                          "VERTEX_AO %.2f\nLIGHT_GAMMA %.2f\nSHEEN_ROUGHNESS %.2f\nSHEEN_TINT %.2f\nSHEEN_STRENGTH %.2f\n",
+                          tuning.sss_width, tuning.sss_saturation, tuning.sss_strength, tuning.transmission,
+                          tuning.reflect_strength, tuning.vertex_ao, tuning.light_gamma, tuning.sheen_roughness,
+                          tuning.sheen_tint, tuning.sheen_strength);
             ImGui::SetClipboardText(text);
         }
         ImGui::SameLine();
@@ -814,6 +833,9 @@ void PbrMaterials::on_config_load(const utility::Config& cfg) {
     tuning.reflect_strength = cfg.get<float>("pbr_reflect_strength").value_or(d.reflect_strength);
     tuning.vertex_ao = cfg.get<float>("pbr_vertex_ao").value_or(d.vertex_ao);
     tuning.light_gamma = std::clamp(cfg.get<float>("pbr_light_gamma").value_or(d.light_gamma), 1.0f, 2.4f);
+    tuning.sheen_roughness = std::clamp(cfg.get<float>("pbr_sheen_roughness").value_or(d.sheen_roughness), 0.3f, 1.0f);
+    tuning.sheen_tint = cfg.get<float>("pbr_sheen_tint").value_or(d.sheen_tint);
+    tuning.sheen_strength = cfg.get<float>("pbr_sheen_strength").value_or(d.sheen_strength);
 }
 
 void PbrMaterials::on_config_save(utility::Config& cfg) {
@@ -830,4 +852,7 @@ void PbrMaterials::on_config_save(utility::Config& cfg) {
     cfg.set<float>("pbr_reflect_strength", tuning.reflect_strength);
     cfg.set<float>("pbr_vertex_ao", tuning.vertex_ao);
     cfg.set<float>("pbr_light_gamma", tuning.light_gamma);
+    cfg.set<float>("pbr_sheen_roughness", tuning.sheen_roughness);
+    cfg.set<float>("pbr_sheen_tint", tuning.sheen_tint);
+    cfg.set<float>("pbr_sheen_strength", tuning.sheen_strength);
 }

@@ -38,8 +38,8 @@ extern int  debug_view;        // 0 off, 1 albedo, 2 normal, 3 roughness, 4 meta
 extern bool cube_filter;       // the environment cube sampler made trilinear (the engine's record; every material's cube)
 extern bool cube_cone;         // rough reflections averaged over a cone of the cube's 16 x 16 mip (PBR_CUBE_CONE)
 
-// The shader's tuning values, live: written to pixel shader registers c200 / c201 (c201.w = 1 = written; no game pixel
-// shader uses a float register above c61) whenever sRender::dispatchCommands binds one of ours (hook at 0x8F4E34), and
+// The shader's tuning values, live: written to pixel shader registers c200 / c201 and c220 (c201.w = 1 = written; no game
+// pixel shader uses a float register above c61; other mods' shaders use c210-c223) whenever sRender::dispatchCommands binds one of ours (hook at 0x8F4E34), and
 // once a frame. Writing them only once a frame (at Present) didn't reach the draws in the game (2026-11-14). Defaults =
 // the shader's own defines (SSS_WIDTH ...), which apply until the registers are written.
 struct Tuning {
@@ -50,6 +50,10 @@ struct Tuning {
     float reflect_strength = 1.0f;  // reflection of the surroundings
     float vertex_ao = 1.0f;         // how much the per-vertex occlusion also darkens ambient light and reflections
     float light_gamma = 2.2f;       // with linear lighting: 2.2 true linear .. 1.0 the game's gamma-space lighting
+    // the sheen (cloth, velvet: where a material's mask map alpha is below 1), c220
+    float sheen_roughness = 0.5f;   // 0.3 a thin bright rim .. 1 a broad soft glow
+    float sheen_tint = 0.0f;        // 0 white .. 1 the albedo's hue
+    float sheen_strength = 1.0f;
 };
 extern Tuning tuning;
 
