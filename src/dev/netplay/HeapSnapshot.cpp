@@ -7,6 +7,7 @@
 #include <intrin.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstring>
 #include <deque>
 #include <unordered_map>
@@ -235,6 +236,7 @@ struct Record {
     std::vector<std::pair<uintptr_t, int32_t>> resources;   // each resource's count, without the hold
     std::vector<uint8_t> mods;                                // the mods' state (sdk/Rollback.hpp)
     std::vector<uintptr_t> sound_units;                       // the unit each sound voice / command followed
+    uint32_t gpu_mark = 0;                                    // gpu_blocks' event count at this save
 };
 std::deque<Record> g_records;
 size_t g_max_records = 16;
@@ -1303,6 +1305,388 @@ bool in_lock(uintptr_t a)
     return inside;
 }
 
+// GPU particle blocks (sub_AA82C0: 832 bytes each). Effect generators of particle type 8 hold one at Generator +0xD8
+// (uEffectVFR::Generator::AllocMemory, 0x9DD73B), the uEm005 emitters at +0xAC (sub_B1A920, 0xB1A977). The blocks belong
+// to the GPU particle pool (sDevil4Main +0x10378, its list at +0x28), which the snapshot leaves out with the renderer's
+// objects, and come from the pool's allocator (off_E145A0) in memory no rewind touches; the generators are rewound. A
+// generator lets go of its block by setting the block's +0x28 (0x9DDA8D, 0xAEA5E3), and the pool deletes such blocks in
+// its pass at the frame's start (sub_AA8390, 0xAA83A0). So a load could bring back a generator whose block the pool had
+// deleted since: its next writes went into whatever had the memory (an AfterImage copy's material array, read by
+// uModel::setupLitPass 0x9F591C). Each release and allocation made by the synced world is numbered and every save keeps
+// the count:
+//   - a released block is stamped with its number and the pool keeps it until no kept frame is older than the release;
+//   - load(frame) undoes what came after that frame's save, newest first: an undone release clears its stamp (the
+//     generator holds the block again), an undone allocation releases its block (nothing holds it any more).
+// Blocks of the local world's generators, and ones let go inside a local_world::Scope, are left to the game. All five
+// hooks or none: a stamp the pool's own test deleted at once would leave a load writing into a freed block.
+namespace gpu_blocks {
+constexpr uintptr_t kAllocEffect = 0x009DD73B, kAllocEm005 = 0x00B1A977;   // call sub_AA82C0
+constexpr uintptr_t kReleaseEffect = 0x009DDA8D, kReleaseEm005 = 0x00AEA5E3;   // mov dword ptr [eax+28h], 1
+constexpr uintptr_t kDeletePass = 0x00AA83A0;   // cmp [ecx+28h], ebp; mov edi, [ecx+10h]; jz 0xAA83C9
+constexpr uint32_t kReleased = 0x28;
+
+struct Event {
+    uintptr_t block;
+    uint32_t seq;
+    bool alloc;
+};
+SRWLOCK g_lock = SRWLOCK_INIT;
+std::deque<Event> g_events;                       // in number order
+uint32_t g_seq = 1;                               // numbers start at 2: the game's own release writes 1
+bool g_hooked = false;
+std::atomic<bool> g_tracking{false};
+std::atomic<uint32_t> g_oldest{0xFFFFFFFFu};      // the oldest kept save's count: releases up to it are final
+int g_logged = 0;
+std::unique_ptr<FunctionHook> g_hooks[5];
+uintptr_t g_alloc_fn = 0x00AA82C0;
+uintptr_t g_alloc_effect_next = kAllocEffect + 5, g_alloc_em005_next = kAllocEm005 + 5;
+uintptr_t g_release_effect_next = kReleaseEffect + 7, g_release_em005_next = kReleaseEm005 + 7;
+uintptr_t g_delete_next = 0x00AA83A8, g_keep_next = 0x00AA83C9;
+
+bool synced_owner(uintptr_t owner)
+{
+    return g_tracking.load(std::memory_order_relaxed) && !local_world::contains(owner) && !local_world::in_scope();
+}
+
+void __stdcall note_alloc(uintptr_t block, uintptr_t owner)
+{
+    if (!block || !synced_owner(owner)) {
+        return;
+    }
+    AcquireSRWLockExclusive(&g_lock);
+    g_events.push_back({block, ++g_seq, true});
+    ReleaseSRWLockExclusive(&g_lock);
+}
+
+void __stdcall note_release(uintptr_t block, uintptr_t owner)
+{
+    uint32_t stamp = 1;
+    if (synced_owner(owner)) {
+        AcquireSRWLockExclusive(&g_lock);
+        stamp = ++g_seq;
+        g_events.push_back({block, stamp, false});
+        ReleaseSRWLockExclusive(&g_lock);
+    }
+    *(uint32_t*)(block + kReleased) = stamp;
+}
+
+// the pool's pass, for a released block: may it delete it now
+bool __stdcall deletable(uintptr_t block)
+{
+    const uint32_t stamp = *(const uint32_t*)(block + kReleased);
+    if (stamp != 1 && g_tracking.load(std::memory_order_relaxed) && stamp > g_oldest.load(std::memory_order_relaxed)) {
+        return false;
+    }
+    AcquireSRWLockExclusive(&g_lock);
+    for (auto it = g_events.begin(); it != g_events.end();) {
+        it = it->block == block ? g_events.erase(it) : it + 1;
+    }
+    ReleaseSRWLockExclusive(&g_lock);
+    return true;
+}
+
+__declspec(naked) void alloc_effect_detour()
+{
+    __asm {
+        call dword ptr [g_alloc_fn]   // as the game called it: eax = the pool, the count pushed (sub_AA82C0 pops it)
+        pushad
+        push esi                      // the generator
+        push eax                      // its block, 0 when the pool is full
+        call note_alloc
+        popad
+        jmp dword ptr [g_alloc_effect_next]
+    }
+}
+
+__declspec(naked) void alloc_em005_detour()
+{
+    __asm {
+        call dword ptr [g_alloc_fn]
+        pushad
+        push esi                      // the emitter
+        push eax
+        call note_alloc
+        popad
+        jmp dword ptr [g_alloc_em005_next]
+    }
+}
+
+__declspec(naked) void release_effect_detour()
+{
+    __asm {
+        pushad
+        push esi                      // the generator
+        push eax                      // its block
+        call note_release
+        popad
+        jmp dword ptr [g_release_effect_next]
+    }
+}
+
+__declspec(naked) void release_em005_detour()
+{
+    __asm {
+        pushad
+        push esi                      // the emitter
+        push eax
+        call note_release
+        popad
+        jmp dword ptr [g_release_em005_next]
+    }
+}
+
+__declspec(naked) void delete_pass_detour()
+{
+    __asm {
+        mov edi, [ecx+0x10]           // the next block, as the original
+        cmp dword ptr [ecx+0x28], 0
+        je keep
+        pushad
+        push ecx
+        call deletable
+        test al, al
+        popad                         // leaves the flags
+        jz keep
+        jmp dword ptr [g_delete_next]
+    keep:
+        jmp dword ptr [g_keep_next]
+    }
+}
+
+bool calls_alloc(uintptr_t at)
+{
+    return *(const uint8_t*)at == 0xE8 && at + 5 + *(const int32_t*)(at + 1) == g_alloc_fn;
+}
+
+bool sets_released(uintptr_t at)
+{
+    static const uint8_t kBytes[] = {0xC7, 0x40, 0x28, 0x01, 0x00, 0x00, 0x00};
+    return std::memcmp((const void*)at, kBytes, sizeof kBytes) == 0;
+}
+
+// Main.cpp startup, through install_early: before the game's threads run the effects
+void install()
+{
+    static const uint8_t kPass[] = {0x39, 0x69, 0x28, 0x8B, 0x79, 0x10, 0x74, 0x21};
+    if (g_hooked || !calls_alloc(kAllocEffect) || !calls_alloc(kAllocEm005) || !sets_released(kReleaseEffect)
+        || !sets_released(kReleaseEm005) || std::memcmp((const void*)kDeletePass, kPass, sizeof kPass) != 0) {
+        return;
+    }
+    const struct {
+        uintptr_t at;
+        void (*detour)();
+    } sites[] = {
+        {kDeletePass, &delete_pass_detour},
+        {kAllocEffect, &alloc_effect_detour},
+        {kAllocEm005, &alloc_em005_detour},
+        {kReleaseEffect, &release_effect_detour},
+        {kReleaseEm005, &release_em005_detour},
+    };
+    bool ok = true;
+    for (int i = 0; i < 5 && ok; ++i) {
+        g_hooks[i] = std::make_unique<FunctionHook>(sites[i].at, (uintptr_t)sites[i].detour);
+        ok = g_hooks[i]->create();
+    }
+    if (!ok) {
+        for (auto& hook : g_hooks) {
+            if (hook) {
+                hook->remove();
+                hook.reset();
+            }
+        }
+        return;
+    }
+    g_hooked = true;
+}
+
+void start()
+{
+    AcquireSRWLockExclusive(&g_lock);
+    g_events.clear();
+    g_oldest.store(0xFFFFFFFFu);
+    g_tracking.store(g_hooked);
+    ReleaseSRWLockExclusive(&g_lock);
+}
+
+void stop()
+{
+    AcquireSRWLockExclusive(&g_lock);
+    g_tracking.store(false);
+    g_events.clear();
+    g_oldest.store(0xFFFFFFFFu);
+    ReleaseSRWLockExclusive(&g_lock);
+}
+
+uint32_t mark()
+{
+    AcquireSRWLockShared(&g_lock);
+    const uint32_t seq = g_seq;
+    ReleaseSRWLockShared(&g_lock);
+    return seq;
+}
+
+void set_oldest(uint32_t mark)
+{
+    AcquireSRWLockExclusive(&g_lock);
+    g_oldest.store(mark);
+    while (!g_events.empty() && g_events.front().seq <= mark) {
+        g_events.pop_front();
+    }
+    ReleaseSRWLockExclusive(&g_lock);
+}
+
+void undo_after(uint32_t mark, int frame)
+{
+    uint32_t releases = 0, allocs = 0;
+    AcquireSRWLockExclusive(&g_lock);
+    while (!g_events.empty() && g_events.back().seq > mark) {
+        const Event e = g_events.back();
+        g_events.pop_back();
+        uint32_t& word = *(uint32_t*)(e.block + kReleased);
+        if (e.alloc) {
+            word = 1;
+            ++allocs;
+        } else if (word == e.seq) {
+            word = 0;
+            ++releases;
+        }
+    }
+    ReleaseSRWLockExclusive(&g_lock);
+    if ((releases || allocs) && g_logged < 20) {
+        ++g_logged;
+        if (FILE* f = std::fopen("netplay_probe.log", "a")) {   // diagnostics
+            std::fprintf(f, "gpu blocks: load f%d gave back %u released, let go of %u made since\n", frame, releases, allocs);
+            std::fclose(f);
+        }
+    }
+}
+} // namespace gpu_blocks
+
+// Dependency references. A resource's load takes a reference on each file it uses (rEffectList::load 0xA3B6F0 ->
+// sub_A3DD10 -> sResource::create for its .ean, textures, models), and that reference lives as long as the resource.
+// A file the undone ticks asked for stays loaded after a load (nothing frees a resource then), but restore_counts put
+// the files it uses back to their counts at the save, without its references: each came out one short, and once the
+// hold came off (the room change ends the session) and the old room let go of its own, the file was freed under the
+// resource still using it (an effect's animation table read at 0x97C0B0 / 0x9780DD, a texture at 0xA37B71, both in the
+// next room). sResource::create called inside another resource's load (one of the loaders' vtable +0x20 calls below is
+// on the stack) is such a reference: it is added to the resource's count in every kept frame, so a load keeps it. A
+// stale return address in a caller's locals can only add one too many: that file stays loaded, nothing else.
+namespace dep_refs {
+constexpr uintptr_t kCreate = 0x008DF530;        // sResource::create: eax = sResource, dti, path, mode; retn 0Ch
+constexpr uintptr_t kLoadReturns[] = {
+    0x008DDD93,   // sResource::loaderHandler (the loader thread)
+    0x008DF4FE,   // sub_8DF380 (an archive's files)
+    0x008DFACD,   // sResource::create_file_load
+    0x008E0162,   // sResource::decodeProc
+    0x008E18A8,   // sub_8E17B0
+};
+
+SRWLOCK g_lock = SRWLOCK_INIT;
+std::vector<uintptr_t> g_pending;
+std::atomic<bool> g_on{false};
+uint32_t g_added = 0;
+std::unique_ptr<FunctionHook> g_create_hook;
+uintptr_t g_create_original = 0;
+
+bool inside_load()
+{
+    const uintptr_t* sp = (const uintptr_t*)_AddressOfReturnAddress();
+    const uintptr_t top = (uintptr_t)__readfsdword(4);   // the thread's stack base
+    for (int i = 0; i < 2048 && (uintptr_t)(sp + i + 1) <= top; ++i) {
+        const uintptr_t v = sp[i];
+        if (v < kLoadReturns[0] || v > kLoadReturns[4]) {
+            continue;
+        }
+        for (uintptr_t ret : kLoadReturns) {
+            if (v == ret) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+void __stdcall created(uintptr_t resource)
+{
+    if (!resource || !g_on.load(std::memory_order_relaxed) || !inside_load()) {
+        return;
+    }
+    AcquireSRWLockExclusive(&g_lock);
+    g_pending.push_back(resource);
+    ReleaseSRWLockExclusive(&g_lock);
+}
+
+__declspec(naked) void create_detour()
+{
+    __asm {
+        push dword ptr [esp+0x0C]     // mode
+        push dword ptr [esp+0x0C]     // path
+        push dword ptr [esp+0x0C]     // dti
+        call dword ptr [g_create_original]   // eax = the sResource, as called; pops its three
+        pushad
+        push eax
+        call created
+        popad
+        ret 0x0C
+    }
+}
+
+void install()
+{
+    static const uint8_t kEntry[] = {0x55, 0x8B, 0xEC, 0x83, 0xE4, 0xF8};
+    if (g_create_hook || std::memcmp((const void*)kCreate, kEntry, sizeof kEntry) != 0) {
+        return;
+    }
+    g_create_hook = std::make_unique<FunctionHook>(kCreate, (uintptr_t)&create_detour);
+    g_create_original = (uintptr_t)g_create_hook->get_original();
+    if (!g_create_original || !g_create_hook->create()) {
+        g_create_hook->remove();
+        g_create_hook.reset();
+        g_create_original = 0;
+    }
+}
+
+void set_on(bool on)
+{
+    AcquireSRWLockExclusive(&g_lock);
+    g_pending.clear();
+    g_on.store(on && g_create_hook != nullptr);
+    ReleaseSRWLockExclusive(&g_lock);
+    if (!on && g_added) {
+        if (FILE* f = std::fopen("netplay_probe.log", "a")) {   // diagnostics
+            std::fprintf(f, "dependency references kept through loads: %u\n", g_added);
+            std::fclose(f);
+        }
+    }
+    g_added = 0;
+}
+
+// game thread, before a save or a load uses the records: the references taken since go into every frame kept
+void apply(std::deque<Record>& records)
+{
+    std::vector<uintptr_t> taken;
+    AcquireSRWLockExclusive(&g_lock);
+    taken.swap(g_pending);
+    ReleaseSRWLockExclusive(&g_lock);
+    if (taken.empty()) {
+        return;
+    }
+    std::unordered_map<uintptr_t, int32_t> more;
+    for (uintptr_t r : taken) {
+        ++more[r];
+    }
+    for (Record& rec : records) {
+        for (auto& [r, count] : rec.resources) {
+            const auto it = more.find(r);
+            if (it != more.end()) {
+                count += it->second;
+            }
+        }
+    }
+    g_added += (uint32_t)taken.size();
+}
+} // namespace dep_refs
+
 } // namespace
 
 void install_early()
@@ -1339,6 +1723,8 @@ void install_early()
     *cell = (DWORD)(uintptr_t)&snap_virtual_alloc;
     VirtualProtect(cell, sizeof(DWORD), old, &old);
     g_installed = true;
+    gpu_blocks::install();
+    dep_refs::install();
 }
 
 bool available()
@@ -1445,61 +1831,9 @@ uintptr_t region_base(const char* name)
     return 0;
 }
 
-// Effect lights (sub_AA82C0: 832-byte objects, freed at 0xAA7950 / 0xAA926F, the only users of off_E145A0) come from the
-// game's default allocator (0xE13EB0, plain process memory), which is never rewound, while the light list (the light
-// system 0xE559F4) and the generators holding the lights (Generator +0xD8) are: after a load a generator could hold a
-// light freed and reused since, and ending it would write into whatever has the memory (a fault at 0x9DDA8D). The slot
-// gets an allocator that takes lights from the Unit heap, so they go back with the frames; a light made before the
-// switch goes back to the old allocator. Installed once and kept: lights made through it must free back to the Unit
-// heap.
-namespace light_heap {
-constexpr uintptr_t kSlot = 0x00E145A0;
-constexpr uintptr_t kUnitSlot = 0x00E1434C;
-using AllocFn = void*(__thiscall*)(uintptr_t, size_t, int);
-using FreeFn = void(__thiscall*)(uintptr_t, void*);
-uintptr_t g_old = 0;
-void* g_vtable[32];
-struct Allocator { void** vtable; } g_allocator{g_vtable};
-
-void* __fastcall alloc(uintptr_t, void*, size_t size, int align)
-{
-    const uintptr_t unit = *(const uintptr_t*)kUnitSlot;
-    return ((AllocFn)(*(void***)unit)[5])(unit, size, align);
-}
-
-void __fastcall free(uintptr_t, void*, void* p)
-{
-    if (!p) {
-        return;
-    }
-    uintptr_t block = 0;
-    uint32_t bytes = 0;
-    const bool game_heap = locate((uintptr_t)p, block, bytes) || local_world::contains((uintptr_t)p);
-    const uintptr_t owner = game_heap ? *(const uintptr_t*)kUnitSlot : g_old;   // the Unit heap's free hands it to its heap
-    ((FreeFn)(*(void***)owner)[6])(owner, p);
-}
-
-void install()
-{
-    const uintptr_t current = *(const uintptr_t*)kSlot;
-    if (g_old || !current || !*(const uintptr_t*)kUnitSlot) {
-        return;
-    }
-    g_old = current;
-    std::memcpy(g_vtable, *(void***)current, sizeof g_vtable);
-    g_vtable[5] = (void*)&alloc;
-    g_vtable[6] = (void*)&free;
-    DWORD old_protect = 0;
-    VirtualProtect((void*)kSlot, 4, PAGE_EXECUTE_READWRITE, &old_protect);
-    *(uintptr_t*)kSlot = (uintptr_t)&g_allocator;
-    VirtualProtect((void*)kSlot, 4, old_protect, &old_protect);
-}
-} // namespace light_heap
-
 bool begin(int max_records)
 {
     local_world::set_scope_watch(&local_refs_enter, &local_refs_exit);
-    light_heap::install();
     if (g_active) {
         end();
     }
@@ -1621,6 +1955,8 @@ bool begin(int max_records)
     g_stats.saves = g_stats.loads = g_stats.repeat_saves = 0;
     g_stats.max_save_ms = g_stats.max_load_ms = 0.0f;
     g_active = true;
+    gpu_blocks::start();
+    dep_refs::set_on(true);
     refresh_stats();
     return true;
 }
@@ -1683,6 +2019,8 @@ void end()
     g_data_copy.clear();
     g_data_copy.shrink_to_fit();
     g_active = false;
+    gpu_blocks::stop();
+    dep_refs::set_on(false);
     refresh_stats();
 }
 
@@ -1787,6 +2125,7 @@ bool save(int frame)
         ++g_stats.repeat_saves;
         return true;
     }
+    dep_refs::apply(g_records);
     const double t0 = now_ms();
     SoundLocks sound;
     if (!sound.take()) {
@@ -1843,6 +2182,7 @@ bool save(int frame)
     if (!g_with_sound) {
         record_sound_units(rec.sound_units);
     }
+    rec.gpu_mark = gpu_blocks::mark();
     if (g_track_data) {
         g_data_copy.resize(kDataEnd - kDataBegin);
         std::memcpy(g_data_copy.data(), (const void*)kDataBegin, kDataEnd - kDataBegin);
@@ -1851,6 +2191,7 @@ bool save(int frame)
     while (g_records.size() > g_max_records && !g_verifying) {
         drop_oldest();
     }
+    gpu_blocks::set_oldest(g_records.front().gpu_mark);
     lap(6);
     const float ms = (float)(now_ms() - t0);
     ++g_stats.saves;
@@ -1869,6 +2210,7 @@ bool load(int frame)
         fail("load of a frame that is no longer kept");
         return false;
     }
+    dep_refs::apply(g_records);
     const double t0 = now_ms();
     SoundLocks sound;
     if (!sound.take()) {
@@ -1905,6 +2247,7 @@ bool load(int frame)
         }
         g_records.pop_back();
     }
+    gpu_blocks::undo_after(g_records.back().gpu_mark, frame);
     apply_blobs(g_records.back().blobs);
     restore_counts(g_records.back().resources);
     if (trace_new_resources()) {
@@ -2072,6 +2415,9 @@ bool verify_end(VerifyResult& out)
     verify_clear();
     while (g_records.size() > g_max_records) {
         drop_oldest();
+    }
+    if (!g_records.empty()) {
+        gpu_blocks::set_oldest(g_records.front().gpu_mark);
     }
     refresh_stats();
     return true;
