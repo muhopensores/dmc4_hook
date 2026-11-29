@@ -32,9 +32,10 @@ const char* const kOwnMods[] = {
     "Plugins",
 };
 
-// Keys of the host's mods that stay each player's own: looks only.
+// Keys of the host's mods that stay each player's own: looks only. Not DisablePropFade: it stops a stage set unit's
+// phase step (sub_863000 0x8634D7), so the prop's unit would live on differently on each machine.
 const char* const kOwnKeys[] = {
-    "DisablePropFade", "shadow_upgrade_enabled", "water_upgrade_enabled", "disable_bloom_enabled", "disable_lightshafts_enabled",
+    "shadow_upgrade_enabled", "water_upgrade_enabled", "disable_bloom_enabled", "disable_lightshafts_enabled",
     "provoke_aura_r", "provoke_aura_g", "provoke_aura_b", "provoke_aura_brightness", "provoke_aura_width", "provoke_aura_scale",
 };
 
