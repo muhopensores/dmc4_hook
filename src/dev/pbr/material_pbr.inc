@@ -11,14 +11,19 @@ R"hlsl(// material_pbr.hlsl: dmc4_hook PbrMaterials, the pixel shader of XfMater
 // Settings: PBR_SHADOW (1: the stage shadow is shaded here, see "the stage shadow" below; the Shadows mod binds its maps),
 // PBR_LINEAR (light in linear space, the scene stays gamma), PBR_SIMPLE_SPEC (the 4 point lights get specular),
 // PBR_REFLECT (what reflects: 0 the scene's ambient light, 1 the cube relit to it, 2 the cube as is; see below), PBR_DEBUG
-// (0 off, 1 albedo, 2 normal, 3 roughness, 4 metal, 5 occlusion, 6 diffuse light, 7 specular, 8 sheen), PBR_ENERGY,
-// PBR_SHEEN (both below).
+// (0 off, 1 albedo, 2 normal, 3 roughness, 4 metal, 5 occlusion, 6 diffuse light, 7 specular, 8 sheen, 9 hair strands),
+// PBR_ENERGY, PBR_SHEEN, PBR_HAIR (below).
 //
 // The material (Albam's PBR mode):
 //   MaskMap = ORM: R occlusion, G roughness (perceptual), B metal, A 1 - sheen (cloth, velvet: 0 = full sheen; DXT1 masks
 //     and the engine's NullWhite read 1, no sheen). The sheen's roughness, tint and strength are Tuning values (SHEEN_*).
 //   gXfFresnelFactor = (roughness scale, metal scale, dielectric F0, reflection strength): the record's FresnelFactor,
 //     FresnelBias, SpecularPow and EnvMapPower (x mColor2.w)
+//   Hair = a negative metal scale (hair is never metal), its size the strands' direction from root to tip in the tangent
+//     frame: 1 along the bitangent (the normal map's green axis), 2 against it, 3 along the tangent (its red axis), 4
+//     against it. MaskMap B is then the strands' variation (1 = none, as without a mask; lower moves the texel's
+//     highlights along the strands by up to HAIR_VARIATION); dielectric F0 0.046 is hair's (IOR 1.55). Needs a normal map
+//     (the tangent frame) and not THIN: otherwise a hair material is shaded as plain PBR. See PBR_HAIR below.
 //   gXfEnvMapFactor = the environment cube's last mip (envmap_bias 5): roughness 1 reads it
 // Subsurface scattering = lighting THINSH4SPOT (LIGHTING 4), the game's own "light through thin surfaces" permutation:
 //   gXfLightMapScale (the record's lightmap_factor, the stock THIN colour) = the scatter colour: its largest channel is how
@@ -113,6 +118,30 @@ R"hlsl(// material_pbr.hlsl: dmc4_hook PbrMaterials, the pixel shader of XfMater
 #define SHEEN_STRENGTH 1.0
 #endif
 
+// ---- hair ----
+// PBR_HAIR 1: hair materials (a negative metal scale, see the material above) get hair highlights instead of GGX's round
+// one: Marschner et al. 2003's three lobes along the strands, in the approximation of Karis 2016 ("Physically Based Hair
+// Shading in Unreal", Unreal's HairShading): R, the white reflection off the strands' surface, a band moved toward the
+// roots; TRT, light that went in and reflected off the strand's far side, coloured by the hair, moved toward the tips; TT,
+// light through the hair from behind, kept to the silhouettes (hair cards sit on a head, which blocks it elsewhere). The
+// material's roughness is the bands' width. R and TRT fade past the cards' shadow line (no self-shadowing otherwise).
+// The surroundings reflect by the lobes' albedo, from the longitudinal mirror of the view.
+// HAIR_SHIFT: the strands' cuticle tilt, radians (Unreal's 0.035: R at -2x, TT at 1x, TRT at 4x).
+// HAIR_VARIATION: how far the mask's B moves a texel's highlights along the strands (sine units).
+// HAIR_BACKLIGHT: scales the light through the hair from behind (TT).
+#ifndef PBR_HAIR
+#define PBR_HAIR 1
+#endif
+#ifndef HAIR_SHIFT
+#define HAIR_SHIFT 0.035
+#endif
+#ifndef HAIR_VARIATION
+#define HAIR_VARIATION 0.2
+#endif
+#ifndef HAIR_BACKLIGHT
+#define HAIR_BACKLIGHT 1.0
+#endif
+
 // ---- live tuning ----
 // The PbrMaterials panel's Tuning sliders write the values above into c200 / c201 / c220 every frame and whenever one of
 // these shaders is bound, with c201.w = 1 (no game pixel shader uses a float register above c61, and the engine uploads
@@ -129,11 +158,12 @@ float4 gPbrTune1 : register(c201);     // vertex occlusion, light gamma, transmi
 #define K_VERTEX_AO        (TUNE1.x)
 #define K_LIGHT_GAMMA      (TUNE1.y)
 #define K_TRANSMISSION     (TUNE1.z)
-float4 gPbrTune2 : register(c220);     // sheen roughness, sheen tint, sheen strength
-#define TUNE2 (gPbrTune1.w > 0.5 ? gPbrTune2.xyz : float3(SHEEN_ROUGHNESS, SHEEN_TINT, SHEEN_STRENGTH))
+float4 gPbrTune2 : register(c220);     // sheen roughness, sheen tint, sheen strength, hair backlight
+#define TUNE2 (gPbrTune1.w > 0.5 ? gPbrTune2 : float4(SHEEN_ROUGHNESS, SHEEN_TINT, SHEEN_STRENGTH, HAIR_BACKLIGHT))
 #define K_SHEEN_ROUGHNESS  (TUNE2.x)
 #define K_SHEEN_TINT       (TUNE2.y)
 #define K_SHEEN_STRENGTH   (TUNE2.z)
+#define K_HAIR_BACKLIGHT   (TUNE2.w)
 #ifndef NORMALMAP
 #define NORMALMAP 1
 #endif
@@ -143,9 +173,12 @@ float4 gPbrTune2 : register(c220);     // sheen roughness, sheen tint, sheen str
 #ifndef LIGHTING
 #define LIGHTING 2
 #endif
+// hair needs the tangent frame (a normal map); a THIN material (subsurface) isn't hair (hair's TT is its light through)
+#define HAIR_ON (PBR_HAIR && NORMALMAP == 1 && LIGHTING != 4)
 
 #define PI 3.14159265
-
+)hlsl"
+R"hlsl(
 // ---- parameters (registers from the replaced shader) ----
 #ifdef HAS_gXfLightEnable0
 bool gXfLightEnable0 : register(REG_gXfLightEnable0);
@@ -300,7 +333,67 @@ struct Surf {
     float3 sheen;       // the sheen's colour x amount (0 = none, PBR_SHEEN)
     float  sa;          // its roughness (alpha = perceptual squared)
     float  base;        // what the sheen leaves of the layers under it, 1 - max(sheen) x its albedo
+    float  hair;        // 1 = a hair material (PBR_HAIR)
+    float3 T;           // hair: the strands' direction, root to tip
+    float  hshift;      // hair: this texel's highlight offset along the strands (sine units)
+    float3 col;         // hair: the albedo, the colour light takes inside the strands (pow: kept above 0)
 };
+
+#if HAIR_ON
+// ---- hair (PBR_HAIR, see the defines above; Karis 2016's form of Marschner's lobes) ----
+// a normalized Gaussian of width b (the lobes' spread along the strands), and Schlick's Fresnel
+float hair_g(float b, float t) { return exp(-0.5 * t * t / (b * b)) / (2.5066283 * b); }
+float hair_f(float f0, float c) { return f0 + (1.0 - f0) * pow(1.0 - saturate(c), 5.0); }
+
+// how much a texel shows the light through the hair: the silhouettes (cards seen edge on)
+float hair_rim(Surf s) { return (1.0 - saturate(s.nv)) * (1.0 - saturate(s.nv)); }
+
+// The hair's specular for light L, as a BRDF x cosine (add_light scales it by pi as the GGX): R and TRT weighed by r_w,
+// TT by tt_w.
+float3 hair_spec(Surf s, float3 L, float r_w, float tt_w) {
+    const float sl = dot(s.T, L), sv = dot(s.T, s.V);       // sines of the longitudinal angles
+    const float cl = sqrt(saturate(1.0 - sl * sl)), cv = sqrt(saturate(1.0 - sv * sv));
+    const float cos_d = max(sqrt(saturate(0.5 + 0.5 * (cl * cv + sl * sv))), 0.05);   // cos of half their difference
+    const float3 Lp = L - sl * s.T, Vp = s.V - sv * s.T;
+    const float cos_phi = dot(Lp, Vp) * rsqrt(dot(Lp, Lp) * dot(Vp, Vp) + 1e-4);       // the azimuth around the strand
+    const float cos_hphi = sqrt(saturate(0.5 + 0.5 * cos_phi));
+    const float t = sl + sv - s.hshift;
+    const float b = max(s.a, 0.04);                         // roughness squared (with the specular anti-aliasing)
+    const float f0 = s.f0.x;
+    // R: off the surface, white; the tilted cuticle's shift as Unreal computes it
+    const float sa = sin(-2.0 * HAIR_SHIFT), ca = cos(-2.0 * HAIR_SHIFT);
+    const float shift_r = 2.0 * sa * (ca * cos_hphi * cv + sa * sv);
+    float3 S = hair_g(max(b * 1.4142136 * cos_hphi, 0.01), t - shift_r) * (0.25 * cos_hphi)
+             * hair_f(f0, sqrt(saturate(0.5 + 0.5 * dot(L, s.V))));
+    // TRT: in, off the strand's far side, out: the hair's colour
+    const float f2 = hair_f(f0, cos_d * 0.5);
+    S += hair_g(b * 2.0, t - 4.0 * HAIR_SHIFT) * exp(17.0 * cos_phi - 16.78) * ((1.0 - f2) * (1.0 - f2) * f2)
+       * pow(max(s.col, 1e-4), 0.8 / cos_d);
+    S *= r_w;
+    // TT: through the strand, from behind
+    [branch] if (tt_w > 0.001) {
+        const float a = 1.0 / (1.19 / cos_d + 0.36 * cos_d);
+        const float h = cos_hphi * (1.0 + a * (0.6 - 0.8 * cos_phi));
+        const float f = hair_f(f0, cos_d * sqrt(saturate(1.0 - h * h)));
+        S += hair_g(b * 0.5, t - HAIR_SHIFT) * exp(-3.65 * cos_phi - 3.98) * ((1.0 - f) * (1.0 - f))
+           * pow(max(s.col, 1e-4), 0.5 * sqrt(saturate(1.0 - h * h * a * a)) / cos_d) * tt_w;
+    }
+    return S;
+}
+
+// The hair's albedo toward the surroundings (an even light; checked against the lobes' integrals, Vibed/PBR/fit/
+// hair_check.py): R ~ its Fresnel at 0.5 sqrt(cos theta_v) (the azimuths away from the mirror reflect more; within ~10 %),
+// TRT ~ 0.76 x its Fresnel and colour (the azimuth integral of exp(17 cos - 16.78)); tt = TT's, from behind (~1 x its
+// Fresnel and colour). TRT and TT match the integrals within a few percent.
+float3 hair_env(Surf s, out float3 tt) {
+    const float sv = dot(s.T, s.V);
+    const float cv = max(sqrt(saturate(1.0 - sv * sv)), 0.05);
+    const float ft = hair_f(s.f0.x, cv);
+    const float f2 = hair_f(s.f0.x, cv * 0.5);
+    tt = (1.0 - ft) * (1.0 - ft) * pow(max(s.col, 1e-4), 0.5 / cv);
+    return hair_f(s.f0.x, 0.5 * sqrt(cv)) + 0.76 * (1.0 - f2) * (1.0 - f2) * f2 * pow(max(s.col, 1e-4), 0.8 / cv);
+}
+#endif
 
 // One light: diffuse (before albedo, times 1 - F) and specular into the sums. Lights are in the stock shader's units, where a
 // white Lambert surface shows the light's colour x N.L (no 1 / pi), so the specular BRDF is scaled by pi to match.
@@ -325,10 +418,19 @@ void add_light(inout float3 diff, inout float3 spec, Surf s, float3 L, float3 ra
     diff += radiance * (nl * dfac) * (1.0 - F) * s.base;
 #endif
     if (with_spec) {
-        const float d = nh * nh * (s.a2 - 1.0) + 1.0;
-        const float D = s.a2 / (PI * d * d);
-        const float Vis = 0.5 / (nl * (s.nv * (1.0 - s.a) + s.a) + s.nv * (nl * (1.0 - s.a) + s.a) + 1e-5);
-        spec += radiance * (nl * D * Vis * PI * s.base) * F * s.ms;
+#if HAIR_ON
+        // hair: R and TRT fade a little past the card's shadow line, TT only on the silhouettes
+        [branch] if (s.hair > 0.5) {
+            const float face = saturate((dot(s.N, L) + 0.3) / 1.3);
+            spec += radiance * (PI * s.base) * hair_spec(s, L, face, hair_rim(s) * max(K_HAIR_BACKLIGHT, 0.0));
+        } else
+#endif
+        {
+            const float d = nh * nh * (s.a2 - 1.0) + 1.0;
+            const float D = s.a2 / (PI * d * d);
+            const float Vis = 0.5 / (nl * (s.nv * (1.0 - s.a) + s.a) + s.nv * (nl * (1.0 - s.a) + s.a) + 1e-5);
+            spec += radiance * (nl * D * Vis * PI * s.base) * F * s.ms;
+        }
 #if PBR_SHEEN
         // the sheen: Charlie D = (2 + 1 / a) sin^(1 / a) / 2 pi, Neubelt V = 1 / 4 (N.L + N.V - N.L N.V); no Fresnel
         [branch] if (s.base < 1.0) {
@@ -673,31 +775,45 @@ float4 main(PSIn i) : COLOR0 {
         s.base = saturate(1.0 - max(max(s.sheen.r, s.sheen.g), s.sheen.b) * sheen_e);
     }
 #endif
+    // hair: the strands' direction, root to tip, from the code in the metal scale (the material, above)
+    s.hair = 0;
+    s.T = 0;
+    s.hshift = 0;
+    s.col = albedo;
+#if HAIR_ON
+    const float hair_code = floor(0.5 - knobs.y);
+    if (hair_code >= 1.0) {
+        const float3 axis = (hair_code < 2.5 ? i.bin : i.tan) * (fmod(hair_code, 2.0) > 0.5 ? 1.0 : -1.0);
+        const float3 Tp = axis - N * dot(N, axis);
+        s.T = Tp * rsqrt(max(dot(Tp, Tp), 1e-8));
+        s.hair = 1;
+        s.hshift = (1.0 - orm.b) * HAIR_VARIATION;
+        s.ms = 1.0;
+    }
+#endif
 
     // ---- direct light ----
     float3 diff = 0, spec = 0, back = 0;
+    // The lights come on in order (the stock shader tests them nested): count them, then one loop each, so the lighting code
+    // is in the shader twice, not eight times (with the hair it came to 3100 instruction slots, near some drivers' 4096)
 #ifdef HAS_gXfLightParam
-    if (gXfLightEnable0) {
-        spot(diff, spec, back, s, i.wpos, 0);
-        if (gXfLightEnable1) {
-            spot(diff, spec, back, s, i.wpos, 1);
-            if (gXfLightEnable2) {
-                spot(diff, spec, back, s, i.wpos, 2);
-                if (gXfLightEnable3) spot(diff, spec, back, s, i.wpos, 3);
-            }
-        }
+    // (the enables are bool registers, only usable as branch conditions)
+    int spots = 0;
+    if (gXfLightEnable0) { spots = 1; if (gXfLightEnable1) { spots = 2; if (gXfLightEnable2) { spots = 3; if (gXfLightEnable3) spots = 4; } } }
+    [loop] for (int k = 0; k < 4; ++k) {
+        if (k >= spots) break;
+        spot(diff, spec, back, s, i.wpos, k);
     }
 #endif
 #ifdef HAS_gXfLightSimple
+    int points = 0;
     if (gXfSimpleLightEnable0) {
-        simple(diff, spec, back, s, i.wpos, 0);
-        if (gXfSimpleLightEnable1) {
-            simple(diff, spec, back, s, i.wpos, 1);
-            if (gXfSimpleLightEnable2) {
-                simple(diff, spec, back, s, i.wpos, 2);
-                if (gXfSimpleLightEnable3) simple(diff, spec, back, s, i.wpos, 3);
-            }
-        }
+        points = 1;
+        if (gXfSimpleLightEnable1) { points = 2; if (gXfSimpleLightEnable2) { points = 3; if (gXfSimpleLightEnable3) points = 4; } }
+    }
+    [loop] for (int j = 0; j < 4; ++j) {
+        if (j >= points) break;
+        simple(diff, spec, back, s, i.wpos, j);
     }
 #endif
     diff *= tw;
@@ -784,7 +900,15 @@ R"hlsl(
 #else
     const float lod_range = 0.0;
 #endif
-    const float3 R = I - 2.0 * dot(N, I) * N;
+    float3 R = I - 2.0 * dot(N, I) * N;
+    float3 envf = env_brdf(s.f0, rough_aa, s.nv);  // the share of the surroundings' light reflected (the split sum)
+    float3 hair_tt = 0;
+#if HAIR_ON
+    if (s.hair > 0.5) {
+        R = s.V - 2.0 * dot(s.T, s.V) * s.T;        // hair: the view's longitudinal mirror, where R and TRT's light is from
+        envf = hair_env(s, hair_tt);
+    }
+#endif
     const float so = spec_occlusion(s.nv, ao, rough_aa) * spec_occ;
     float3 refl = 0;
     float3 sheen_rad = 0;       // the surroundings' light for the sheen: from R, at the sheen's roughness
@@ -793,7 +917,7 @@ R"hlsl(
     // is, whatever PBR_REFLECT says: the PBR test spheres (PbrSpheres.cpp) put a stage cube there, since roughness only
     // shows in a reflection with detail (the scene's SH, the default, is equally smooth at every roughness).
     if (knobs.w < 0.0) {
-        refl = cube_radiance(R, rough_aa, lod_range) * env_brdf(s.f0, rough_aa, s.nv) * (-knobs.w * so);
+        refl = cube_radiance(R, rough_aa, lod_range) * envf * (-knobs.w * so);
 #if PBR_SHEEN
         if (sheen_e > 0.0) sheen_rad = cube_radiance(R, sheen_r, lod_range);
 #endif
@@ -808,9 +932,9 @@ R"hlsl(
     //   2: the cube as it is (a material with a cube made for its place).
 #if PBR_REFLECT == 0 && defined(HAS_gXfSHc)
     sheen_rad = to_lin(sh(R));
-    refl = sheen_rad * env_brdf(s.f0, rough_aa, s.nv) * (knobs.w * so);
+    refl = sheen_rad * envf * (knobs.w * so);
 #elif defined(HAS_XfSamplerEnvironmentMap)
-    refl = cube_radiance(R, rough_aa, lod_range) * env_brdf(s.f0, rough_aa, s.nv) * (knobs.w * so);
+    refl = cube_radiance(R, rough_aa, lod_range) * envf * (knobs.w * so);
 #if PBR_SHEEN
     if (sheen_e > 0.0) sheen_rad = cube_radiance(R, sheen_r, lod_range);
 #endif
@@ -834,6 +958,17 @@ R"hlsl(
 
     // the specular's multiple scattering, and the sheen over the layers below
     refl *= s.ms * s.base;
+#if HAIR_ON
+    // hair: the surroundings' light through the strands from behind, on the silhouettes (TT)
+    if (s.hair > 0.5) {
+#ifdef HAS_gXfSHc
+        const float3 behind = to_lin(sh(-s.V));
+#else
+        const float3 behind = amb;
+#endif
+        refl += behind * hair_tt * (hair_rim(s) * max(K_HAIR_BACKLIGHT, 0.0) * abs(knobs.w) * so * s.base);
+    }
+#endif
 #if PBR_SHEEN
     refl += sheen_rad * s.sheen * (sheen_e * so);
 #endif
@@ -857,6 +992,16 @@ R"hlsl(
     col = spec + refl;
 #elif PBR_DEBUG == 8
     col = to_lin(ramp(sheen_amt));
+#elif PBR_DEBUG == 9
+    // hair: stripes along the strands (4 cm apart), each 8 cm along them going blue -> red toward the tips; not hair: dark
+    // blue
+    if (s.hair > 0.5) {
+        const float along = frac(dot(i.wpos, s.T) / 8.0);
+        const float across = 0.5 + 0.5 * sin(dot(i.wpos, cross(N, s.T)) * 1.5);
+        col = to_lin(ramp(along) * (0.4 + 0.6 * across));
+    } else {
+        col = to_lin(ramp(0.0));
+    }
 #endif
 
     // ---- out: gamma, fog, the "LDR x 2" encoding ----

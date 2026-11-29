@@ -35,7 +35,7 @@ Tuning tuning;
 namespace {
 
 constexpr UINT kTuneRegister = 200;                // material_pbr.inc gPbrTune0 / gPbrTune1
-constexpr UINT kTune2Register = 220;               // material_pbr.inc gPbrTune2 (the sheen)
+constexpr UINT kTune2Register = 220;               // material_pbr.inc gPbrTune2 (the sheen, the hair's backlight)
 
 constexpr uintptr_t kShaderInstance = 0x00E55700;  // sShader::mpInstance
 constexpr uintptr_t kTechniques     = 0x4838;      // sShader: mpTechnique[]
@@ -552,7 +552,8 @@ void update() {
         std::memcmp(held, g_tune_last, sizeof(held)) != 0)
         ++g_tune_lost;
     device->SetPixelShaderConstantF(kTuneRegister, tune, 2);
-    const float tune2[4] = { std::clamp(tuning.sheen_roughness, 0.3f, 1.0f), tuning.sheen_tint, tuning.sheen_strength, 0.0f };
+    const float tune2[4] = { std::clamp(tuning.sheen_roughness, 0.3f, 1.0f), tuning.sheen_tint, tuning.sheen_strength,
+                             tuning.hair_backlight };
     device->SetPixelShaderConstantF(kTune2Register, tune2, 1);
     std::memcpy(g_tune_last, tune, sizeof(tune));
     std::memcpy(g_bind_tune, tune, sizeof(tune));
@@ -664,7 +665,7 @@ void PbrMaterials::on_gui_frame(int display) {
                   "and in its colours (best without a cube). Cube, scene brightness: the cube's pattern at the stage's "
                   "brightness. Cube as is: for materials with a cube made for where they're used."));
     const char* views[] = { _("Off"), _("Albedo"), _("Normal"), _("Roughness"), _("Metal"), _("Occlusion"), _("Diffuse light"),
-                            _("Specular"), _("Sheen") };
+                            _("Specular"), _("Sheen"), _("Hair strands") };
     ImGui::PushItemWidth(180.0f);
     if (ImGui::Combo(_("Debug view"), &debug_view, views, IM_ARRAYSIZE(views))) request_compile();
     ImGui::PopItemWidth();
@@ -726,6 +727,11 @@ void PbrMaterials::on_gui_frame(int display) {
         ImGui::SliderFloat(_("Sheen strength"), &tuning.sheen_strength, 0.0f, 2.0f, "%.2f");
         ImGui::SameLine();
         help_marker(_("Scales every material's sheen. 0 = none."));
+        ImGui::TextDisabled(_("Hair"));
+        ImGui::SliderFloat(_("Hair backlight"), &tuning.hair_backlight, 0.0f, 2.0f, "%.2f");
+        ImGui::SameLine();
+        help_marker(_("On hair materials (Albam: Hair in the DMC4 PBR panel): the light shining through the hair from behind, "
+                      "seen around its outline. 0 = none."));
         ImGui::PopItemWidth();
         if (ImGui::Button(_("Defaults"))) tuning = Tuning{};
         ImGui::SameLine();
@@ -733,10 +739,11 @@ void PbrMaterials::on_gui_frame(int display) {
             char text[256];
             std::snprintf(text, sizeof(text),
                           "SSS_WIDTH %.2f\nSSS_SATURATION %.2f\nSSS_STRENGTH %.2f\nTRANSMISSION %.2f\nREFLECT_STRENGTH %.2f\n"
-                          "VERTEX_AO %.2f\nLIGHT_GAMMA %.2f\nSHEEN_ROUGHNESS %.2f\nSHEEN_TINT %.2f\nSHEEN_STRENGTH %.2f\n",
+                          "VERTEX_AO %.2f\nLIGHT_GAMMA %.2f\nSHEEN_ROUGHNESS %.2f\nSHEEN_TINT %.2f\nSHEEN_STRENGTH %.2f\n"
+                          "HAIR_BACKLIGHT %.2f\n",
                           tuning.sss_width, tuning.sss_saturation, tuning.sss_strength, tuning.transmission,
                           tuning.reflect_strength, tuning.vertex_ao, tuning.light_gamma, tuning.sheen_roughness,
-                          tuning.sheen_tint, tuning.sheen_strength);
+                          tuning.sheen_tint, tuning.sheen_strength, tuning.hair_backlight);
             ImGui::SetClipboardText(text);
         }
         ImGui::SameLine();
@@ -836,6 +843,7 @@ void PbrMaterials::on_config_load(const utility::Config& cfg) {
     tuning.sheen_roughness = std::clamp(cfg.get<float>("pbr_sheen_roughness").value_or(d.sheen_roughness), 0.3f, 1.0f);
     tuning.sheen_tint = cfg.get<float>("pbr_sheen_tint").value_or(d.sheen_tint);
     tuning.sheen_strength = cfg.get<float>("pbr_sheen_strength").value_or(d.sheen_strength);
+    tuning.hair_backlight = cfg.get<float>("pbr_hair_backlight").value_or(d.hair_backlight);
 }
 
 void PbrMaterials::on_config_save(utility::Config& cfg) {
@@ -855,4 +863,5 @@ void PbrMaterials::on_config_save(utility::Config& cfg) {
     cfg.set<float>("pbr_sheen_roughness", tuning.sheen_roughness);
     cfg.set<float>("pbr_sheen_tint", tuning.sheen_tint);
     cfg.set<float>("pbr_sheen_strength", tuning.sheen_strength);
+    cfg.set<float>("pbr_hair_backlight", tuning.hair_backlight);
 }

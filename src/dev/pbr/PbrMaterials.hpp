@@ -54,6 +54,7 @@ struct Tuning {
     float sheen_roughness = 0.5f;   // 0.3 a thin bright rim .. 1 a broad soft glow
     float sheen_tint = 0.0f;        // 0 white .. 1 the albedo's hue
     float sheen_strength = 1.0f;
+    float hair_backlight = 1.0f;    // hair materials: the light through the hair from behind, on the silhouettes (c220.w)
 };
 extern Tuning tuning;
 
