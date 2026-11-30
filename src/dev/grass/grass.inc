@@ -4,21 +4,24 @@ R"hlsl(// grass.hlsl: dmc4_hook Grass (Vibed\Grass\README.md). Blades from SE-fo
 // 8 vertices each (vert_no 0-7: 4 rows of 2, root to tip), drawn into the main scene after its opaque passes.
 //
 // The blade: a ribbon of 3 segments along an arc of its height's length, bent by its own lean, the wind (a travelling
-// gust wave along the wind plus a flutter) and the players walking through it (pushed away from each within a radius),
-// tapering to a point. Its colour is the lit ground under its root, read from a copy of the scene taken just before
-// (so the stage's own lighting, shadows, fog and light sets carry over), darker at the root and lighter toward the tip;
-// where the root is off screen or hidden behind something nearer, the file's grass colour stands in.
+// gust wave along the wind plus a flutter) and the characters walking through it (players and enemies, pushed away
+// from each within a radius), tapering to a point. Its colour is the lit ground under its root, read from a copy of the
+// scene taken just before (so the stage's own lighting, shadows, fog and light sets carry over), pulled toward the
+// grass's own hue at the ground's brightness (worn, pale ground under a blade made it straw-coloured), darker at the
+// root and lighter toward the tip; a root off screen takes the nearest ground on screen, one hidden behind something
+// nearer the file's grass colour.
 
 float4 gViewProj[4] : register(c0);     // the game's gXfViewProj as it uploads it: clip = (dot(p, c0), ..., dot(p, c3))
 float4 gEye         : register(c4);     // xyz the camera (cm), w time (s)
 float4 gWind        : register(c5);     // x, y = the wind's way on the ground (game x, z), z = strength (rad), w = power scale
 float4 gWindWave    : register(c6);     // x wavelength (cm), y speed (cm/s), z flutter (rad), w flutter rate (rad/s)
 float4 gFade        : register(c7);     // x fade begin, y fade end (cm), z height scale, w width scale
-float4 gPush[4]     : register(c8);     // xyz a player's feet (cm), w radius (0 = none)
+float4 gPushCount   : register(c8);     // x the characters in gPush
 float4 gPushParam   : register(c12);    // x strength (rad), y height range (cm), z most bend (rad), w lean scale
 float4 gColorDark   : register(c13);    // the file's grass colour: dark + range x color_blend (sRGB)
 float4 gColorRange  : register(c14);
 float4 gScreen      : register(c15);    // x, y half a texel of the scene copy
+float4 gPush[16]    : register(c16);    // xyz a character's feet (cm), w radius
 
 struct VsIn {
     float3 root   : POSITION0;
@@ -60,11 +63,12 @@ VsOut vs_grass(VsIn i) {
     const float seed = frac(i.root.x * 0.0137 + i.root.z * 0.0291);
     const float flutter = sin(gEye.w * gWindWave.w + seed * 40.0) * gWindWave.z;
     bend += wdir * (gWind.z * lerp(1.0, i.wh.z, gWind.w) * (0.25 + 0.75 * gust)) + face * flutter;
-    // the players: pushed away from their feet
-    [unroll] for (int k = 0; k < 4; ++k) {
+    // the characters: pushed away from their feet
+    [loop] for (int k = 0; k < 16; ++k) {
+        if (k >= gPushCount.x) break;
         const float3 d = i.root - gPush[k].xyz;
         const float r = length(d.xz);
-        if (gPush[k].w > 0.0 && r < gPush[k].w && abs(d.y) < gPushParam.y) {
+        if (r < gPush[k].w && abs(d.y) < gPushParam.y) {
             const float s = 1.0 - r / gPush[k].w;
             bend += d.xz / max(r, 1.0) * (gPushParam.x * s * s);
         }
@@ -101,6 +105,7 @@ sampler2D sDepth : register(s1);         // the frame's depth texture (sRender +
 float4 gDepthParam : register(c0);       // x P33, y P43, z P34 (the projection), w how much nearer counts as hidden (cm)
 float4 gShade      : register(c1);       // x root, y tip brightness, z the file colour's brightness, w variation
 float4 gTip        : register(c2);       // rgb a tint toward the tip, a its strength
+float4 gGrassHue   : register(c3);       // rgb the grass's hue at brightness 1, a how far the ground is pulled toward it
 
 float4 ps_grass(VsOut i) : COLOR {
     // the ground under the root; a root off screen takes the nearest ground on it (the screen's edge), a root hidden
@@ -113,6 +118,7 @@ float4 ps_grass(VsOut i) : COLOR {
         const float scene = abs(gDepthParam.y / (z * gDepthParam.z - gDepthParam.x));
         if (z < 0.99999 && scene < i.root.z - gDepthParam.w) ground = i.colour.rgb * gShade.z;
     }
+    ground = lerp(ground, dot(ground, float3(0.2126, 0.7152, 0.0722)) * gGrassHue.rgb, gGrassHue.a);
     const float t = i.root.w;
     float3 c = ground * lerp(gShade.x, gShade.y, t);
     c *= 1.0 + gShade.w * (i.colour.a - 0.5);

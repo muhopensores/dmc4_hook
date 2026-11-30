@@ -6,6 +6,9 @@
 #include "../../sdk/sArea.hpp"
 #include "../../sdk/Players.hpp"
 #include "../../sdk/Cam.hpp"
+#include "../../sdk/sUnit.hpp"
+#include "../../sdk/cUnit.hpp"
+#include "../debug_server/Memory.hpp"
 #include "sdk/TestSwitch.hpp"
 #include <spdlog/spdlog.h>
 #include <d3d9.h>
@@ -56,8 +59,8 @@ struct Tuning {
     float wavelength = 1100.0f;   // cm between gusts
     float flutter = 0.05f;        // rad
     float flutter_rate = 7.0f;    // rad/s
-    float push = 1.25f;           // rad at the player's feet
-    float push_radius = 70.0f;    // cm
+    float push = 1.6f;            // rad at a character's feet (the bend stops at 1.45: flattened there)
+    float push_radius = 90.0f;    // cm
     float lean = 1.0f;            // the blades' own lean x
     float fade_begin = 1400.0f;   // cm
     float fade_end = 2600.0f;     // cm
@@ -67,6 +70,8 @@ struct Tuning {
     float tip_tint[3] = { 1.12f, 1.08f, 0.82f };
     float tip_tint_amount = 0.35f;
     bool  scene_colour = true;    // off: the file's colour only
+    float hue = 0.6f;             // how far the ground's colour is pulled toward the grass's hue (0 = the ground's own)
+    bool  enemies = true;         // enemies push it too
 };
 Tuning g_tune;
 
@@ -168,9 +173,21 @@ std::shared_ptr<GrassFile> g_pending;        // guarded: a file loaded on the ga
 std::shared_ptr<GrassFile> g_shown;          // guarded: the last file loaded (for the panel)
 int                        g_room = -1;      // game thread
 
-// players' feet, game thread -> render thread
+// characters' feet (the players, then the enemies nearest player 1), game thread -> render thread
+constexpr int kMaxPush = 16;
 std::mutex g_push_mutex;
-float      g_push[4][4] = {};
+float      g_push[kMaxPush][4] = {};
+int        g_push_count = 0;
+uintptr_t  g_dti_player = 0, g_dti_enemy = 0;
+bool       g_dti_looked = false;
+
+bool dti_under(uintptr_t dti, uintptr_t target) {
+    for (int i = 0; dti && target && i < 16; ++i) {
+        if (dti == target) return true;
+        dti = *reinterpret_cast<const uintptr_t*>(dti + 0x10);   // MtDTI::mp_parent
+    }
+    return false;
+}
 
 // ---- compile (worker thread) -> shaders (render thread) ----
 
@@ -444,10 +461,12 @@ void draw(IDirect3DDevice9* dev) {
 
     const float time = std::chrono::duration<float>(std::chrono::steady_clock::now() - g_start).count();
     const float yaw = g_tune.wind_dir * 3.14159265f / 180.0f;
-    float push[4][4];
+    float push[kMaxPush][4];
+    int push_count = 0;
     {
         std::lock_guard lock(g_push_mutex);
         std::memcpy(push, g_push, sizeof push);
+        push_count = g_push_count;
     }
     const float c4[4] = { eye[0], eye[1], eye[2], time };
     const float c5[4] = { std::cos(yaw), std::sin(yaw), g_tune.wind, 1.0f };
@@ -462,7 +481,9 @@ void draw(IDirect3DDevice9* dev) {
     dev->SetVertexShaderConstantF(5, c5, 1);
     dev->SetVertexShaderConstantF(6, c6, 1);
     dev->SetVertexShaderConstantF(7, c7, 1);
-    dev->SetVertexShaderConstantF(8, &push[0][0], 4);
+    const float c8[4] = { static_cast<float>(push_count), 0.0f, 0.0f, 0.0f };
+    dev->SetVertexShaderConstantF(8, c8, 1);
+    dev->SetVertexShaderConstantF(16, &push[0][0], kMaxPush);
     dev->SetVertexShaderConstantF(12, c12, 1);
     dev->SetVertexShaderConstantF(13, c13, 1);
     dev->SetVertexShaderConstantF(14, c14, 1);
@@ -474,6 +495,12 @@ void draw(IDirect3DDevice9* dev) {
     dev->SetPixelShaderConstantF(0, p0, 1);
     dev->SetPixelShaderConstantF(1, p1, 1);
     dev->SetPixelShaderConstantF(2, p2, 1);
+    // the grass's hue: the file's middle colour at brightness 1
+    float hue[4] = { g_colour_dark[0] + 0.5f * g_colour_range[0], g_colour_dark[1] + 0.5f * g_colour_range[1],
+                     g_colour_dark[2] + 0.5f * g_colour_range[2], g_tune.hue };
+    const float lum = 0.2126f * hue[0] + 0.7152f * hue[1] + 0.0722f * hue[2];
+    for (int k = 0; k < 3; ++k) hue[k] = lum > 1e-4f ? hue[k] / lum : 1.0f;
+    dev->SetPixelShaderConstantF(3, hue, 1);
     dev->SetPixelShaderConstantF(15, c15, 1);   // half a texel of the copy, for clamping the root's place
 
     dev->SetVertexDeclaration(g_decl);
@@ -542,19 +569,60 @@ void Grass::on_frame(fmilliseconds& dt) {
         g_pending = f;
         g_shown = f;
     }
-    float push[4][4] = {};
+    // the characters: the players first, then the enemies nearest player 1 (uActor mPos +0x30, the feet)
+    float push[kMaxPush][4] = {};
+    int count = 0;
     const int n = std::min(player_info::count(), 4);
-    for (int i = 0; i < n; ++i) {
+    for (int i = 0; i < n && count < kMaxPush; ++i) {
         const uintptr_t p = player_info::player(i);
         if (!p) continue;
-        const float* pos = reinterpret_cast<const float*>(p + 0x30);   // uActor mPos (the feet)
-        push[i][0] = pos[0];
-        push[i][1] = pos[1];
-        push[i][2] = pos[2];
-        push[i][3] = g_tune.push_radius;
+        const float* pos = reinterpret_cast<const float*>(p + 0x30);
+        push[count][0] = pos[0];
+        push[count][1] = pos[1];
+        push[count][2] = pos[2];
+        push[count][3] = g_tune.push_radius;
+        ++count;
+    }
+    if (g_tune.enemies && count > 0) {
+        if (!g_dti_looked) {
+            g_dti_player = debug_server::mem::find_dti("uPlayer");
+            g_dti_enemy = debug_server::mem::find_dti("uEnemy");
+            g_dti_looked = true;
+        }
+        struct Near { float d2; float p[3]; };
+        static std::vector<Near> enemies;
+        enemies.clear();
+        const uintptr_t su = reinterpret_cast<uintptr_t>(devil4_sdk::get_sUnit());
+        for (int line = 0; su && g_dti_enemy && line < 32; ++line) {
+            const auto* ml = reinterpret_cast<const MoveLine*>(su + 0x20 + line * sizeof(MoveLine));
+            int guard = 0;
+            for (uintptr_t u = reinterpret_cast<uintptr_t>(ml->mTop); u && guard < 20000; ++guard) {
+                const auto* cu = reinterpret_cast<const cUnit*>(u);
+                const uintptr_t next = reinterpret_cast<uintptr_t>(cu->mp_next_unit);
+                if (cu->flags.bits.mBeFlag == BEFLAG_MOVE) {
+                    const uintptr_t dti = debug_server::mem::dti_of(u);
+                    if (dti && dti_under(dti, g_dti_enemy) && !dti_under(dti, g_dti_player)) {
+                        const float* q = reinterpret_cast<const float*>(u + 0x30);
+                        const float dx = q[0] - push[0][0], dy = q[1] - push[0][1], dz = q[2] - push[0][2];
+                        enemies.push_back({ dx * dx + dy * dy + dz * dz, { q[0], q[1], q[2] } });
+                    }
+                }
+                u = next;
+            }
+        }
+        std::sort(enemies.begin(), enemies.end(), [](const Near& a, const Near& b) { return a.d2 < b.d2; });
+        for (const Near& e : enemies) {
+            if (count >= kMaxPush) break;
+            push[count][0] = e.p[0];
+            push[count][1] = e.p[1];
+            push[count][2] = e.p[2];
+            push[count][3] = g_tune.push_radius;
+            ++count;
+        }
     }
     std::lock_guard lock(g_push_mutex);
     std::memcpy(g_push, push, sizeof push);
+    g_push_count = count;
 }
 
 void Grass::on_reset() {
@@ -590,13 +658,18 @@ void Grass::on_gui_frame(int display) {
     ImGui::SliderFloat(_("Width"), &g_tune.width, 0.2f, 3.0f, "%.2f x");
     ImGui::SliderFloat(_("Wind"), &g_tune.wind, 0.0f, 1.2f, "%.2f");
     ImGui::SliderFloat(_("Wind direction"), &g_tune.wind_dir, -180.0f, 180.0f, "%.0f deg");
-    ImGui::SliderFloat(_("Push by players"), &g_tune.push, 0.0f, 1.5f, "%.2f");
+    ImGui::SliderFloat(_("Push by characters"), &g_tune.push, 0.0f, 2.5f, "%.2f");
+    ImGui::Checkbox(_("Enemies push it too"), &g_tune.enemies);
     ImGui::SliderFloat(_("Push radius"), &g_tune.push_radius, 20.0f, 200.0f, "%.0f cm");
     ImGui::SliderFloat(_("Fade begins"), &g_tune.fade_begin, 200.0f, 6000.0f, "%.0f cm");
     ImGui::SliderFloat(_("Fade ends"), &g_tune.fade_end, 300.0f, 8000.0f, "%.0f cm");
     ImGui::SliderFloat(_("Root brightness"), &g_tune.root, 0.0f, 1.5f, "%.2f");
     ImGui::SliderFloat(_("Tip brightness"), &g_tune.tip, 0.5f, 2.0f, "%.2f");
     ImGui::Checkbox(_("Colour from the ground under each blade"), &g_tune.scene_colour);
+    ImGui::SliderFloat(_("Pull toward the grass colour"), &g_tune.hue, 0.0f, 1.0f, "%.2f");
+    ImGui::SameLine();
+    help_marker(_("Blades take the colour of the ground under them; on worn, pale ground that made them straw-coloured. "
+                  "This keeps the ground's brightness but moves its colour toward the grass's."));
     ImGui::Unindent(lineIndent);
 }
 
