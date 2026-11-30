@@ -17,4 +17,7 @@ uint32_t load_gen();     // changes whenever the room or area layer changes (too
 void register_screenshot();   // S4's screenshot (Screenshot.cpp), called by register_tools
 void screenshot_present();    // render thread, in the Present hook before ImGui: takes the queued shots
 void register_pick();         // the object picker's `pick` and `selection` (Pick.cpp; dev/picker), called by register_tools
+void register_drive();        // move_to and camera (Drive.cpp), called by register_tools
+void drive_frame();           // game thread, every frame after the jobs: the free camera's place, move_to's stick
+void stick_override(bool on, float x, float y);   // move_to: player 1's left stick from the next pad update (Input.cpp)
 }

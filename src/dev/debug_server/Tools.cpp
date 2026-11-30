@@ -84,6 +84,7 @@ void register_tools() {
     register_sdl();
     register_screenshot();
     register_pick();
+    register_drive();
 }
 
 } // namespace debug_server

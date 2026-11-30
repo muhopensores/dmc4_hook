@@ -501,6 +501,7 @@ set(DEV_SRC
   dev/debug_server/Sdl.cpp
   dev/debug_server/Screenshot.cpp
   dev/debug_server/Pick.cpp
+  dev/debug_server/Drive.cpp
   ../plugin_sdk/include/dmc4_plugin.h
   dev/ps_bind.hpp
   dev/shader_file.hpp

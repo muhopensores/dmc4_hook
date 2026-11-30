@@ -35,6 +35,7 @@ void drain_jobs(void*) {
     debug_server::input_frame();     // a step a job starts this frame runs from the next one
     debug_server::on_game_frame();
     debug_server::actions_frame();
+    debug_server::drive_frame();     // after the jobs: a camera or a walk set this frame applies at once
 }
 
 void apply(bool on) {

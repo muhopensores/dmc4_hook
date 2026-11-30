@@ -96,6 +96,9 @@ uint32_t g_prev = 0;             // the buttons injected last frame (for edges)
 std::atomic<long long> g_queued_frames{0};
 std::atomic<long long> g_pad_frames{0};
 
+std::atomic<bool> g_ov_on{false};            // move_to's stick (Drive.cpp), when no queued step gives one
+std::atomic<float> g_ov_x{0.0f}, g_ov_y{0.0f};
+
 std::unique_ptr<FunctionHook> g_hook;
 using PadMove = int(__fastcall*)(void* self, void* edx);
 PadMove g_original = nullptr;
@@ -134,6 +137,14 @@ void apply(uintptr_t pad) {
                 if (s->has_right) anlg[2] = s->right[0], anlg[3] = s->right[1];
                 safe_write(pad + kAnlg, anlg, sizeof(anlg));
             }
+        }
+    }
+    if (g_ov_on.load() && !(s && s->has_left)) {
+        float anlg[2];
+        if (rd(pad + kAnlg, anlg)) {
+            anlg[0] = g_ov_x.load();
+            anlg[1] = g_ov_y.load();
+            safe_write(pad + kAnlg, anlg, sizeof(anlg));
         }
     }
     g_prev = now;
@@ -322,6 +333,12 @@ json obj(std::initializer_list<std::pair<const char*, json>> props) {
 json prop(const char* type, const char* description) { return json{{"type", type}, {"description", description}}; }
 
 } // namespace
+
+void stick_override(bool on, float x, float y) {
+    g_ov_x = std::clamp(x, -1.0f, 1.0f);
+    g_ov_y = std::clamp(y, -1.0f, 1.0f);
+    g_ov_on = on;
+}
 
 void input_frame() {
     // the frame hook (FRAME_END), before this frame's jobs: a step set by a job runs from the next frame
