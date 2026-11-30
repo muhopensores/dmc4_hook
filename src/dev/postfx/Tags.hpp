@@ -29,6 +29,9 @@ void on_reset();
 
 // render thread, PostFX's tag hook: for a depth-pass tag's command, sets c220 to its model's ID
 void on_depth_tag(void* device, uintptr_t command);
+// render thread, any other tag: c220 back to 0, so draws outside the depth pass's tags (the alpha-tested lattice girders
+// mid-jump) don't keep the last model's ID
+void on_other_tag(void* device);
 void on_dispatch_start();                      // render thread, the first tag of a dispatch
 
 // the unit an ID belongs to, and a unit's ID (0 = none); any thread

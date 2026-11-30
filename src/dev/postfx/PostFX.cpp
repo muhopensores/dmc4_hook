@@ -174,6 +174,7 @@ StreakSettings         g_streak;                // from AfterImage, every frame 
 std::mutex             g_streak_mutex;
 uint8_t                g_streak_ids[4][streak::kMaxIds] = {};   // guarded: each player's models' IDs while his trail is open
 float                  g_streak_pos[4][2][3] = {};              // guarded: each player's position now and the tick before
+float                  g_streak_joints[4][streak::kMaxJoints][4] = {};   // guarded: joints (xyz, w 1 = used)
 int                    g_echo_cur = 0;
 bool                   g_echo_valid = false;
 float                  g_echo_prev_vp[16] = {};
@@ -667,9 +668,11 @@ void draw_post() {
         // screen (his position then and now, both seen with this frame's camera)
         float ids[4 * streak::kMaxIds] = {};
         float sweep[4][4] = {};
+        float body[4][4] = {};
         int n = 0;
         {
             std::lock_guard lock(g_streak_mutex);
+            float depth = 0.0f;   // the last to_uv's view depth (cm)
             auto to_uv = [&](const float p[3], float uv[2]) {
                 const float q[4] = { p[0], p[1] + 100.0f, p[2], 1.0f };   // about his middle
                 float c[4];
@@ -677,6 +680,7 @@ void draw_post() {
                 if (c[3] <= 1.0f) return false;
                 uv[0] = c[0] / c[3] * 0.5f + 0.5f;
                 uv[1] = 0.5f - c[1] / c[3] * 0.5f;
+                depth = c[3];
                 return true;
             };
             for (int i = 0; i < 4; ++i) {
@@ -685,7 +689,13 @@ void draw_post() {
                     if (g_streak_ids[i][k]) { ids[i * streak::kMaxIds + k] = g_streak_ids[i][k] / 255.0f; any = true; ++n; }
                 if (!any) continue;
                 float now[2], before[2];
-                if (to_uv(g_streak_pos[i][0], now) && to_uv(g_streak_pos[i][1], before)) {
+                if (!to_uv(g_streak_pos[i][0], now)) continue;
+                sweep[i][3] = depth;
+                body[i][0] = g_streak_pos[i][0][0];   // his feet now: a pixel outside a capsule round him isn't his
+                body[i][1] = g_streak_pos[i][0][1];
+                body[i][2] = g_streak_pos[i][0][2];
+                body[i][3] = 1.0f;
+                if (to_uv(g_streak_pos[i][1], before)) {
                     const float dx = before[0] - now[0], dy = before[1] - now[1];
                     if (dx * dx + dy * dy < 0.09f) { sweep[i][0] = dx; sweep[i][1] = dy; }   // (a warp: no sweep)
                 }
@@ -695,6 +705,34 @@ void draw_post() {
         const float c41[4] = { streak.cycle ? 1.0f : 0.0f, streak.hue, 0.0f, 0.0f };
         dev->SetPixelShaderConstantF(37, &sweep[0][0], 4);
         dev->SetPixelShaderConstantF(41, c41, 1);
+        // this frame's view-projection and the inverse of last frame's (the echoes carried with their own depth)
+        float inv_prev[16];
+        if (!invert4(g_echo_prev_vp, inv_prev)) std::memcpy(inv_prev, inv_vp, sizeof inv_prev);
+        dev->SetPixelShaderConstantF(42, vp, 4);
+        dev->SetPixelShaderConstantF(46, inv_prev, 4);
+        dev->SetPixelShaderConstantF(50, &body[0][0], 4);
+        {
+            std::lock_guard lock(g_streak_mutex);
+            dev->SetPixelShaderConstantF(56, &g_streak_joints[0][0][0], 4 * streak::kMaxJoints);   // c56 - c151
+        }
+        // the trail's move on screen: player 1's place last tick (about his middle) seen with last frame's camera and
+        // with this one's
+        float shift[4] = {};
+        {
+            std::lock_guard lock(g_streak_mutex);
+            const float* p = g_streak_pos[0][1][0] != 0.0f || g_streak_pos[0][1][2] != 0.0f ? g_streak_pos[0][1] : g_streak_pos[0][0];
+            const float q[4] = { p[0], p[1] + 100.0f, p[2], 1.0f };
+            float a[4], b[4];
+            for (int r = 0; r < 4; ++r) {
+                a[r] = q[0] * g_echo_prev_vp[r * 4] + q[1] * g_echo_prev_vp[r * 4 + 1] + q[2] * g_echo_prev_vp[r * 4 + 2] + g_echo_prev_vp[r * 4 + 3];
+                b[r] = q[0] * vp[r * 4] + q[1] * vp[r * 4 + 1] + q[2] * vp[r * 4 + 2] + vp[r * 4 + 3];
+            }
+            if (a[3] > 1.0f && b[3] > 1.0f && (p[0] != 0.0f || p[2] != 0.0f)) {
+                const float du = (a[0] / a[3] - b[0] / b[3]) * 0.5f, dv = (b[1] / b[3] - a[1] / a[3]) * 0.5f;
+                if (du * du + dv * dv < 0.09f) { shift[0] = du; shift[1] = dv; shift[2] = b[3] - a[3]; }
+            }
+        }
+        dev->SetPixelShaderConstantF(54, shift, 1);
         if (g_echo_valid) {
             const int cur = g_echo_cur, prev = cur ^ 1;
             const float len = (std::max)(streak.length, 1.0f);
@@ -834,9 +872,12 @@ int __stdcall on_tag(const uint32_t* list, uint32_t index, uint32_t count) {
         tags::on_dispatch_start();
     }
     // object IDs: before each depth-pass command (any view), c220 = the ID of the model that made it
-    if (tags::enabled && ((list[index * 2 + 1] >> 20) & 0xF) == 1) {
+    if (tags::enabled) {
         const uintptr_t render = *reinterpret_cast<uintptr_t*>(kRenderInstance);
-        if (render) tags::on_depth_tag(at<void*>(render, kDevice), list[index * 2]);
+        if (render) {
+            if (((list[index * 2 + 1] >> 20) & 0xF) == 1) tags::on_depth_tag(at<void*>(render, kDevice), list[index * 2]);
+            else tags::on_other_tag(at<void*>(render, kDevice));
+        }
     }
     if (g_diag.capture == 3 && g_diag.nseq < 64) {
         const uint32_t k = list[index * 2 + 1] >> 20;
@@ -1112,9 +1153,15 @@ void post_fx::streak::set(bool on, float opacity, float length_frames, const flo
     if (on && g_want_compile && !g_compiling) start_compile();
 }
 
-void post_fx::streak::emit(int player_index, const uint8_t* ids, int n, const float pos[3], const float prev_pos[3]) {
+void post_fx::streak::emit(int player_index, const uint8_t* ids, int n, const float pos[3], const float prev_pos[3],
+                           const float* joints, int joint_count) {
     if (player_index < 0 || player_index > 3) return;
     std::lock_guard lock(g_streak_mutex);
+    for (int k = 0; k < kMaxJoints; ++k) {
+        const bool used = joints && k < joint_count;
+        for (int c = 0; c < 3; ++c) g_streak_joints[player_index][k][c] = used ? joints[k * 3 + c] : 0.0f;
+        g_streak_joints[player_index][k][3] = used ? 1.0f : 0.0f;
+    }
     for (int k = 0; k < kMaxIds; ++k) g_streak_ids[player_index][k] = (ids && k < n) ? ids[k] : 0;
     if (pos && prev_pos) {
         std::memcpy(g_streak_pos[player_index][0], pos, sizeof(float) * 3);

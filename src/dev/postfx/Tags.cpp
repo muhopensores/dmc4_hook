@@ -46,8 +46,8 @@ struct Entry {
     uintptr_t unit;
     uint8_t id;
 };
-constexpr uint32_t kRing = 4096;
-constexpr uint32_t kScan = 1024;           // the latest entries looked at (a few frames' draws)
+constexpr uint32_t kRing = 8192;
+constexpr uint32_t kScan = 2048;           // the latest entries looked at (a frame's draws and more)
 Entry g_ring[kRing];
 std::atomic<uint32_t> g_head{ 0 };         // entries written so far (the next slot = g_head % kRing)
 std::mutex g_push;                         // draws may come from several threads
@@ -58,8 +58,8 @@ struct Slot {
 };
 Slot g_ids[256];                           // [id]; 0 unused (untagged)
 uint32_t g_draws = 0;                      // lit draws so far (guarded by g_push)
-constexpr uint32_t kForget = 20000;        // draws after which an unseen unit's ID is free again
-constexpr uint32_t kLately = 4000;         // draws within which a unit counts as still drawn (a few frames)
+constexpr uint32_t kForget = 60000;        // draws after which an unseen unit's ID is free again
+constexpr uint32_t kLately = 12000;        // draws within which a unit counts as still drawn (a few frames)
 std::atomic<int> g_live{ 0 };              // IDs in use (for the panel)
 
 using DrawFn = void(__fastcall*)(void* self, void* edx, void* trans);
@@ -91,7 +91,10 @@ void __fastcall draw_detour(void* self, void* edx, void* trans) {
     const uint8_t mode = ctx ? at<uint8_t>(ctx, 0x1FC) : 0;
     const uintptr_t before = t ? at<uintptr_t>(t, kTransAlloc) : 0;
     g_draw(self, edx, trans);
-    if (mode != kModeLit || !t) return;
+    // every mode's draw is recorded (2026-11-30): only lit ones were, so a model's commands from another mode had no fresh
+    // range, and the lookup matched an older frame's range at the same (reused) addresses: girders took Nero's ID
+    (void)mode;
+    if (!t) return;
     const uintptr_t after = at<uintptr_t>(t, kTransAlloc);
     if (after >= before) return;   // nothing drawn
     std::lock_guard lock(g_push);
@@ -299,6 +302,13 @@ void on_depth_tag(void* device, uintptr_t command) {
     const float v[4] = { id / 255.0f, 0.0f, 0.0f, 0.0f };
     static_cast<IDirect3DDevice9*>(device)->SetPixelShaderConstantF(kTagRegister, v, 1);
     g_set = id;
+}
+
+void on_other_tag(void* device) {
+    if (!enabled || g_set == 0) return;
+    const float v[4] = {};
+    static_cast<IDirect3DDevice9*>(device)->SetPixelShaderConstantF(kTagRegister, v, 1);
+    g_set = 0;
 }
 
 uintptr_t unit_of(uint8_t id) {

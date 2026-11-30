@@ -3,6 +3,7 @@
 #include "ShadowReceiver.hpp"
 #include "PbrShadow.hpp"
 #include "../../ModFramework.hpp"
+#include "../../utility/FunctionHook.hpp"
 #include <spdlog/spdlog.h>
 #include <d3d9.h>
 #include <algorithm>
@@ -16,6 +17,7 @@ namespace shadows {
 
 bool mod_enabled = true;
 int  map_size = 2048;
+bool stable = true;
 
 namespace {
 
@@ -293,6 +295,106 @@ Status status() {
     return st;
 }
 
+// ---- Stable cascades -------------------------------------------------------------------------------------------
+// sub_A7A200 (stdcall: uShadow*, view out, projection out, cTrans*, the slice's two distances; both callers, the cascades
+// 0xA73E90 and the single map 0xA72E30): the game's own builds LiSPSM, a perspective warp of the light's view refitted to
+// the camera each frame. Stable: the slice's 8 corners (the camera sCamera::getCamera(cTrans +0x2ABC) gives, its view =
+// vtable 13 and projection = 14, right-handed, looking down -z), their bounding sphere (the radius depends on the slice
+// alone, not on where the camera looks), a light view with its origin at the world's origin looking along
+// mInfiniteLightDir (+0x40), and an orthographic box around the sphere whose centre is snapped to whole texels of the map
+// (mMapSize +0x224), reaching 100 m further toward the sun for casters outside the view. MT matrices: row vectors.
+namespace {
+
+using CascadeFn = float*(__stdcall*)(float* shadow, float* view_out, float* proj_out, uintptr_t trans, float a, float b);
+std::unique_ptr<FunctionHook> g_cascade_hook;
+constexpr uintptr_t kGetCamera = 0x486580;      // sCamera::getCamera (thiscall: sCamera, index)
+constexpr uintptr_t kCameraInstance = 0x00E552D4;
+
+// sCamera::getCamera: this in ecx, the view number in eax (no stack arguments), the viewport's camera in eax
+uintptr_t get_camera(uintptr_t sys, int no) {
+    static const uintptr_t fn = kGetCamera;
+    uintptr_t result = 0;
+    __asm {
+        mov ecx, sys
+        mov eax, no
+        call dword ptr [fn]
+        mov result, eax
+    }
+    return result;
+}
+
+float* __stdcall cascade_hook(float* shadow, float* view_out, float* proj_out, uintptr_t trans, float a, float b) {
+    auto original = g_cascade_hook->get_original<std::remove_pointer_t<CascadeFn>>();
+    if (!mod_enabled || !stable || !shadow || !trans) return original(shadow, view_out, proj_out, trans, a, b);
+    const uintptr_t cam_sys = *reinterpret_cast<uintptr_t*>(kCameraInstance);
+    if (!cam_sys) return original(shadow, view_out, proj_out, trans, a, b);
+    const uintptr_t cam = get_camera(cam_sys, *reinterpret_cast<int*>(trans + 0x2ABC));
+    if (!cam) return original(shadow, view_out, proj_out, trans, a, b);
+    using MatrixFn = float*(__thiscall*)(uintptr_t, float*);
+    auto vt = *reinterpret_cast<uintptr_t**>(cam);
+    alignas(16) float vbuf[16], pbuf[16];
+    const float* V = reinterpret_cast<MatrixFn>(vt[13])(cam, vbuf);
+    const float* P = reinterpret_cast<MatrixFn>(vt[14])(cam, pbuf);
+    const float d0 = (std::min)(a, b), d1 = (std::max)(a, b);
+    if (!V || !P || P[0] == 0.0f || P[5] == 0.0f || d1 <= 0.0f) return original(shadow, view_out, proj_out, trans, a, b);
+
+    // the slice's corners in the world: view space (x, y, -d) back through the view (rows m1-m3 rotation, m4 translation)
+    float corners[8][3];
+    int k = 0;
+    for (float d : { d0, d1 })
+        for (float sy : { -1.0f, 1.0f })
+            for (float sx : { -1.0f, 1.0f }) {
+                const float v[3] = { sx * d / std::fabs(P[0]), sy * d / std::fabs(P[5]), -d };
+                const float q[3] = { v[0] - V[12], v[1] - V[13], v[2] - V[14] };
+                for (int r = 0; r < 3; ++r) corners[k][r] = q[0] * V[r * 4 + 0] + q[1] * V[r * 4 + 1] + q[2] * V[r * 4 + 2];
+                ++k;
+            }
+    float c[3] = {};
+    for (auto& p : corners) for (int i = 0; i < 3; ++i) c[i] += p[i] / 8.0f;
+    float radius = 0.0f;
+    for (auto& p : corners) {
+        const float dx = p[0] - c[0], dy = p[1] - c[1], dz = p[2] - c[2];
+        radius = (std::max)(radius, std::sqrt(dx * dx + dy * dy + dz * dz));
+    }
+    radius = std::ceil(radius / 16.0f) * 16.0f;     // (a size that doesn't flicker with rounding)
+
+    // the light's view: origin at the world's origin, looking along the way the light travels (right-handed: -z ahead)
+    float L[3] = { shadow[16], shadow[17], shadow[18] };
+    const float ll = std::sqrt(L[0] * L[0] + L[1] * L[1] + L[2] * L[2]);
+    if (ll < 1e-6f) return original(shadow, view_out, proj_out, trans, a, b);
+    for (float& x : L) x /= ll;
+    const float zax[3] = { -L[0], -L[1], -L[2] };
+    float up[3] = { 0.0f, 1.0f, 0.0f };
+    if (std::fabs(L[1]) > 0.99f) { up[0] = 1.0f; up[1] = 0.0f; }
+    float xax[3] = { up[1] * zax[2] - up[2] * zax[1], up[2] * zax[0] - up[0] * zax[2], up[0] * zax[1] - up[1] * zax[0] };
+    const float xl = std::sqrt(xax[0] * xax[0] + xax[1] * xax[1] + xax[2] * xax[2]);
+    for (float& x : xax) x /= xl;
+    const float yax[3] = { zax[1] * xax[2] - zax[2] * xax[1], zax[2] * xax[0] - zax[0] * xax[2], zax[0] * xax[1] - zax[1] * xax[0] };
+    float view[16] = { xax[0], yax[0], zax[0], 0.0f,
+                       xax[1], yax[1], zax[1], 0.0f,
+                       xax[2], yax[2], zax[2], 0.0f,
+                       0.0f,   0.0f,   0.0f,   1.0f };
+    // the centre in light space, snapped to whole texels
+    const float cx = c[0] * xax[0] + c[1] * xax[1] + c[2] * xax[2];
+    const float cy = c[0] * yax[0] + c[1] * yax[1] + c[2] * yax[2];
+    const float cz = c[0] * zax[0] + c[1] * zax[1] + c[2] * zax[2];
+    const uint32_t size = (std::max)(*reinterpret_cast<uint32_t*>(reinterpret_cast<uintptr_t>(shadow) + 0x224), 256u);
+    const float texel = 2.0f * radius / static_cast<float>(size);
+    const float sx = std::floor(cx / texel) * texel, sy = std::floor(cy / texel) * texel;
+    // the box: x / y +- radius around the snapped centre, depth (-z) from the sphere's near side minus 100 m to its far side
+    const float zn = -cz - radius - 10000.0f, zf = -cz + radius;
+    const float l = sx - radius, r = sx + radius, bot = sy - radius, top = sy + radius;
+    float proj[16] = { 2.0f / (r - l), 0.0f, 0.0f, 0.0f,
+                       0.0f, 2.0f / (top - bot), 0.0f, 0.0f,
+                       0.0f, 0.0f, 1.0f / (zn - zf), 0.0f,
+                       (l + r) / (l - r), (top + bot) / (bot - top), zn / (zn - zf), 1.0f };
+    std::memcpy(view_out, view, sizeof view);
+    std::memcpy(proj_out, proj, sizeof proj);
+    return proj_out;
+}
+
+} // namespace
+
 } // namespace shadows
 
 using namespace shadows;
@@ -316,6 +418,11 @@ std::optional<std::string> Shadows::on_initialize() {
         pbr_shadow::settings.on = false;
     }
     pbr_shadow::init();
+    g_cascade_hook = std::make_unique<FunctionHook>(0xA7A200, reinterpret_cast<uintptr_t>(&cascade_hook));
+    if (!g_cascade_hook->create()) {
+        spdlog::error("Shadows: failed to hook the cascade matrices (0xA7A200); no stable shadows");
+        g_cascade_hook.reset();
+    }
     refresh_map_size();
     return Mod::on_initialize();
 }
@@ -346,6 +453,13 @@ void Shadows::on_gui_frame(int display) {
     if (!mod_enabled) return;
     ImGui::Indent(lineIndent);
     ImGui::PushID("Shadows");
+    if (!g_cascade_hook) ImGui::BeginDisabled();
+    ImGui::Checkbox(_("Stable shadows"), &stable);
+    if (!g_cascade_hook) ImGui::EndDisabled();
+    ImGui::SameLine();
+    help_marker(_("Shadows that hold still as the camera moves and turns. The game warps its shadow map toward the camera "
+                  "each frame (sharper up close, but edges crawl and shapes swim); this fits each cascade with a fixed-size "
+                  "box snapped to the map's pixels instead. Up-close shadows can be a little softer: a bigger map helps."));
 
     const Status st = status();
     static const char* kQuality[] = { "NONE", "DEFAULT", "HIGH" };
@@ -536,6 +650,7 @@ void Shadows::on_config_load(const utility::Config& cfg) {
     mod_enabled = cfg_enabled = cfg.get<bool>("shadows_enabled").value_or(true);
     if (test_switch("DMC4_NO_GFX")) mod_enabled = false;   // test runs (frame-rate checks): the cfg keeps its value
     map_size = cfg.get<int>("shadows_map_size").value_or(2048);
+    stable = cfg.get<bool>("shadows_stable").value_or(true);
     if (map_size != 0 && map_size != 2048 && map_size != 4096) map_size = 2048;
     for (int i = 0; i < FIELD_COUNT; ++i) {
         const FieldDef& f = kFields[i];
@@ -565,6 +680,7 @@ void Shadows::on_config_load(const utility::Config& cfg) {
 void Shadows::on_config_save(utility::Config& cfg) {
     cfg.set<bool>("shadows_enabled", test_switch("DMC4_NO_GFX") ? cfg_enabled : mod_enabled);
     cfg.set<int>("shadows_map_size", map_size);
+    cfg.set<bool>("shadows_stable", stable);
     for (int i = 0; i < FIELD_COUNT; ++i) {
         const std::string key = std::string("shadows_") + kFields[i].key;
         cfg.set<bool>(key + "_on", overrides[i].on);

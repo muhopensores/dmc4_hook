@@ -52,6 +52,7 @@ struct SunOverride {
 
 extern bool        mod_enabled;
 extern int         map_size;               // 0 = the game's (1024 with ShadowQuality HIGH), else 2048 / 4096
+extern bool        stable;                 // stable cascades: an orthographic box per slice snapped to texels (not LiSPSM)
 extern Override    overrides[FIELD_COUNT];
 #ifndef NDEBUG
 extern SunOverride sun;

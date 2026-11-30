@@ -484,12 +484,29 @@ void tick(uintptr_t pl) {
         for (size_t o = 0; o < models.size() && models.size() < 32; ++o)
             for (uintptr_t a : model_extension::attachments_of(models[o]))
                 if (std::find(models.begin(), models.end(), a) == models.end()) models.push_back(a);
+        // and his joints: spread over the shown models' joints (every k-th, up to kMaxJoints), where a pixel can be his
+        float joints[post_fx::streak::kMaxJoints * 3];
+        int nj = 0, total = 0;
+        for (uintptr_t m : models)
+            if (!model_extension::hidden(m)) total += (int)reinterpret_cast<uDevil4Model*>(m)->mJointNum;
+        const int step = std::max(1, (total + post_fx::streak::kMaxJoints - 1) / post_fx::streak::kMaxJoints);
+        int counter = 0;
         for (uintptr_t m : models) {
-            if (n >= post_fx::streak::kMaxIds) break;
+            if (n < post_fx::streak::kMaxIds && !model_extension::hidden(m))
+                if (const uint8_t id = tags::id_of(m)) ids[n++] = id;
             if (model_extension::hidden(m)) continue;
-            if (const uint8_t id = tags::id_of(m)) ids[n++] = id;
+            auto* model = reinterpret_cast<uDevil4Model*>(m);
+            if (!model->mpJoint) continue;
+            for (uint32_t j = 0; j < model->mJointNum && nj < post_fx::streak::kMaxJoints; ++j)
+                if (counter++ % step == 0) {
+                    const MtMatrix& w = model->mpJoint[j].mWmat;
+                    joints[nj * 3] = w.m4.x;
+                    joints[nj * 3 + 1] = w.m4.y;
+                    joints[nj * 3 + 2] = w.m4.z;
+                    ++nj;
+                }
         }
-        post_fx::streak::emit(idx, ids, n, pos, prev);
+        post_fx::streak::emit(idx, ids, n, pos, prev, joints, nj);
     } else {
         post_fx::streak::emit(idx, nullptr, 0);
     }

@@ -144,22 +144,65 @@ float4 ps_temporal(float2 uv : TEXCOORD0) : COLOR0 {
     return float4(lerp(h.x, cur, weight), d, 0, 1);
 }
 
-// ---- motion echoes: the players' outlines left behind while they move fast, glowing and fading ----
+)hlsl" R"hlsl(// ---- motion echoes: the players' outlines left behind while they move fast, glowing and fading ----
 sampler2D gEcho      : register(s5);   // echoes (r strength, g distance in cm, b hue)
 float4 gEchoParam    : register(c22);  // x fade per frame, y the outline's share, z farthest (cm), w opacity
 float4 gEchoTint     : register(c23);  // rgb the glow's colour, a the fill's share
 float4 gEchoPrevVP[4]: register(c24);  // rows of last frame's view-projection
 float4 gEchoEmit     : register(c28);  // x 1 = this frame leaves an echo
 float4 gEchoIds[8]   : register(c29);  // the players' models' object IDs / 255 (0 = none): player i in 2i, 2i + 1
-float4 gEchoSweep[4] : register(c37);  // per player: xy where his silhouette was last tick relative to now (uv), z 1 = on
+float4 gEchoSweep[4] : register(c37);  // per player: xy where his silhouette was last tick relative to now (uv), z 1 = on,
+                                       // w his distance now (cm)
 float4 gEchoCycle    : register(c41);  // x 1 = the Sandevistan colours, y the hue now
+float4 gEchoVP[4]    : register(c42);  // rows of this frame's view-projection
+float4 gEchoInvPrevVP[4] : register(c46);  // rows of inverse(last frame's view-projection)
+float4 gEchoBody[4]  : register(c50);  // per player: xyz his feet now (game cm), w 1 = known
+float4 gEchoJoints[96] : register(c56);  // per player 24: xyz a joint of his (game cm), w 1 = used
+float4 gEchoShift    : register(c54);  // xy where the trail was on screen last frame relative to now (uv), z its change
+                                       // in distance (cm): the whole trail moves as one piece with the camera
+
+// The world point on the ray through uv at view depth d (a camera's inverse view-projection's rows): two points on the
+// ray and their depths (1 / the homogeneous w), view depth being linear along it.
+float3 point_on_ray(float2 uv, float d, float4 r0, float4 r1, float4 r2, float4 r3) {
+    float2 ndc = float2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+    float4 ca = float4(ndc, 0.5, 1.0), cb = float4(ndc, 0.99, 1.0);
+    float4 ha = float4(dot(ca, r0), dot(ca, r1), dot(ca, r2), dot(ca, r3));
+    float4 hb = float4(dot(cb, r0), dot(cb, r1), dot(cb, r2), dot(cb, r3));
+    float wa = abs(1.0 / ha.w), wb = abs(1.0 / hb.w);
+    float3 a = ha.xyz / ha.w, b = hb.xyz / hb.w;
+    return lerp(a, b, (d - wa) / (wb - wa));
+}
+float3 point_now(float2 uv, float d) { return point_on_ray(uv, d, gInvVP[0], gInvVP[1], gInvVP[2], gInvVP[3]); }
+float3 point_then(float2 uv, float d) {
+    return point_on_ray(uv, d, gEchoInvPrevVP[0], gEchoInvPrevVP[1], gEchoInvPrevVP[2], gEchoInvPrevVP[3]);
+}
+float depth_now(float3 w) { return abs(dot(float4(w, 1.0), gEchoVP[3])); }
+float2 uv_then(float3 w) {
+    float4 p = float4(w, 1.0);
+    float4 pc = float4(dot(p, gEchoPrevVP[0]), dot(p, gEchoPrevVP[1]), dot(p, gEchoPrevVP[2]), dot(p, gEchoPrevVP[3]));
+    if (pc.w <= 0.0) return float2(-1.0, -1.0);
+    return float2(pc.x / pc.w * 0.5 + 0.5, 0.5 - pc.y / pc.w * 0.5);
+}
+float4 echo_then(float2 puv) { return all(puv == saturate(puv)) ? tex2Dlod(gEcho, float4(puv, 0, 0)) : float4(0, 0, 0, 0); }
 
 // player i's model at uv (its ID in the depth's blue byte)
 bool is_player_i(float2 uv, int i) {
     float id = tex2Dlod(gDepth, float4(uv, 0, 0)).b;
     if (id < 0.5 / 255.0) return false;
     float4 t = float4(id, id, id, id);
-    return any(abs(gEchoIds[i * 2] - t) < 0.5 / 255.0) || any(abs(gEchoIds[i * 2 + 1] - t) < 0.5 / 255.0);
+    if (!(any(abs(gEchoIds[i * 2] - t) < 0.5 / 255.0) || any(abs(gEchoIds[i * 2 + 1] - t) < 0.5 / 255.0))) return false;
+    // and inside a body-sized capsule around him: the ID byte alone isn't trustworthy (a model whose draw wasn't
+    // recorded this frame can match an older frame's command range and come back with his ID: girders glowed)
+    if (gEchoBody[i].w < 0.5) return false;
+    float3 w = point_now(uv, distance_of(raw_depth(uv)));
+    // within 45 cm of one of his joints (a girder beside him isn't, whatever its ID byte says)
+    [loop] for (int k = 0; k < 24; ++k) {
+        float4 j = gEchoJoints[i * 24 + k];
+        if (j.w < 0.5) break;
+        float3 d = w - j.xyz;
+        if (dot(d, d) < 45.0 * 45.0) return true;
+    }
+    return false;
 }
 
 float3 hue_rgb(float h) {
@@ -177,20 +220,20 @@ float2 reproject(float2 uv, float z, out float expect) {
     return float2(pc.x / pc.w * 0.5 + 0.5, 0.5 - pc.y / pc.w * 0.5);
 }
 
-// The echoes, carried with the camera and faded; while a player's trail is open, every pixel his silhouette swept over
+)hlsl" R"hlsl(// The echoes, carried with the camera and faded; while a player's trail is open, every pixel his silhouette swept over
 // since the last tick (it covers uv when moved back toward where it was by s of the way), at the strength of s ago, with
 // the hue of now.
 float4 ps_echo_update(float2 uv : TEXCOORD0) : COLOR0 {
-    float z = raw_depth(uv);
-    float expect;
-    float2 puv = reproject(uv, z, expect);
-    float4 old = all(puv == saturate(puv)) ? tex2Dlod(gEcho, float4(puv, 0, 0)) : float4(0, 0, 0, 0);
+    // last frame's trail, moved as one piece by how a point at the player's place moved on screen (the trail lies around
+    // him; carrying each pixel by its own depth smeared it along thin nearby things, girders)
+    float4 old = echo_then(uv + gEchoShift.xy);
+    old.g += gEchoShift.z;
     old.r *= gEchoParam.x;
     if (gEchoEmit.x < 0.5) return old;
     float best = 2.0, dist = 0.0;
-    for (int i = 0; i < 4; ++i) {
+    [unroll] for (int i = 0; i < 4; ++i) {
         if (gEchoSweep[i].z < 0.5) continue;
-        for (int k = 0; k <= 8; ++k) {
+        [loop] for (int k = 0; k <= 8; ++k) {
             float s = k / 8.0;
             float2 q = uv - gEchoSweep[i].xy * s;      // where the silhouette was s ago, moved forward to now
             if (any(q != saturate(q))) break;
@@ -223,9 +266,13 @@ float4 ps_echo_apply(float2 uv : TEXCOORD0) : COLOR0 {
     if (soft <= 0.002) return 0;
     if (e.g <= 0.0) e.g = 1e6;   // (outside the streak itself: the soft edge goes over whatever is there)
     e.r = soft;
+    // not over the players themselves, nor over what is clearly in front of it (30 cm nearer); level with it (a girder
+    // he brushed past) it goes over the bars as well as through the holes
+    [unroll] for (int i = 0; i < 4; ++i)
+        if (gEchoSweep[i].z > 0.5 && is_player_i(uv, i)) return 0;
     float z = raw_depth(uv);
     float d = z >= 0.99999 ? 1e6 : distance_of(z);
-    if (d < e.g * 1.03 + 10.0) return 0;
+    if (d < e.g - 30.0) return 0;
     float2 o = 2.0 * gScreen.xy;
     float n = min(min(tex2Dlod(gEcho, float4(uv + float2(o.x, 0), 0, 0)).r, tex2Dlod(gEcho, float4(uv - float2(o.x, 0), 0, 0)).r),
                   min(tex2Dlod(gEcho, float4(uv + float2(0, o.y), 0, 0)).r, tex2Dlod(gEcho, float4(uv - float2(0, o.y), 0, 0)).r));

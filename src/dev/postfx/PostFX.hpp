@@ -59,7 +59,10 @@ void set(bool on, float opacity, float length_frames, const float rgb[3], bool c
 // most kMaxIds), or closed (n = 0). Game thread.
 constexpr int kMaxIds = 8;
 // pos / prev_pos: his position this tick and the last (game cm): the streak fills what his silhouette swept over between
-void emit(int player_index, const uint8_t* ids, int n, const float pos[3] = nullptr, const float prev_pos[3] = nullptr);
+// joints: up to kMaxJoints world positions (xyz, game cm) on his models: a pixel is his only near one of them
+constexpr int kMaxJoints = 24;
+void emit(int player_index, const uint8_t* ids, int n, const float pos[3] = nullptr, const float prev_pos[3] = nullptr,
+          const float* joints = nullptr, int joint_count = 0);
 } // namespace streak
 
 // The world point under a pixel, from the frame's depth texture (the object picker's first half; Vibed\PostFX\README.md
