@@ -114,7 +114,11 @@ std::shared_ptr<GrassFile> load_file(int room) {
     f->path = path;
     std::ifstream in(path, std::ios::binary);
     if (!in) { f->error = "no file"; return f; }
-    std::vector<uint8_t> d((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    in.seekg(0, std::ios::end);
+    const std::streamoff size = in.tellg();
+    in.seekg(0, std::ios::beg);
+    std::vector<uint8_t> d(size > 0 ? static_cast<size_t>(size) : 0);
+    if (size > 0 && !in.read(reinterpret_cast<char*>(d.data()), size)) { f->error = "can't read it"; return f; }
     Reader r{ d };
     const uint32_t magic = r.get<uint32_t>();
     const uint16_t version = r.get<uint16_t>();
@@ -344,6 +348,8 @@ bool ensure_static(IDirect3DDevice9* dev) {
     return true;
 }
 
+void upload(IDirect3DDevice9* dev, const GrassFile* f);
+
 void take_pending(IDirect3DDevice9* dev) {
     std::shared_ptr<GrassFile> f;
     {
@@ -352,6 +358,14 @@ void take_pending(IDirect3DDevice9* dev) {
         g_pending.reset();
     }
     if (!f) return;
+    upload(dev, f.get());
+    // the vertices live in the buffer now (managed: Direct3D keeps its own copy); the panel keeps the file's other fields,
+    // so the CPU copy goes (a whole room's grass is tens of MB in a 32-bit game)
+    std::lock_guard lock(g_file_mutex);
+    std::vector<uint8_t>().swap(f->vertices);
+}
+
+void upload(IDirect3DDevice9* dev, const GrassFile* f) {
     release(g_vb);
     g_clusters.clear();
     if (!f->error.empty() || f->clusters.empty()) return;
