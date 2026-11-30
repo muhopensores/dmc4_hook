@@ -1,7 +1,8 @@
 // The grass blades' shaders (Grass.cpp includes them as one string). In the game, Write file puts a copy in
 // nativePC\shader\grass\grass.hlsl, which is then used instead (Reload recompiles it).
 R"hlsl(// grass.hlsl: dmc4_hook Grass (Vibed\Grass\README.md). Blades from SE-format grass files (rGrass, Vibed\RE\grass_se.md),
-// 8 vertices each (vert_no 0-7: 4 rows of 2, root to tip), drawn into the main scene after its opaque passes.
+// 8 vertices each (vert_no 0-7: 4 rows of 2, root to tip; drawn as instances of an 8-vertex template, the blade's own
+// values per instance), drawn into the main scene after its opaque passes.
 //
 // The blade: a ribbon of 3 segments along an arc of its height's length, bent by its own lean, the wind (a travelling
 // gust wave along the wind plus a flutter) and the characters walking through it (players and enemies, pushed away
@@ -17,6 +18,7 @@ float4 gWind        : register(c5);     // x, y = the wind's way on the ground (
 float4 gWindWave    : register(c6);     // x wavelength (cm), y speed (cm/s), z flutter (rad), w flutter rate (rad/s)
 float4 gFade        : register(c7);     // x fade begin, y fade end (cm), z height scale, w width scale
 float4 gPushCount   : register(c8);     // x the characters in gPush
+float4 gPixel       : register(c9);     // x a pixel's size at clip w 1, y the narrowest a blade's root may be (pixels)
 float4 gPushParam   : register(c12);    // x strength (rad), y height range (cm), z most bend (rad), w lean scale
 float4 gColorDark   : register(c13);    // the file's grass colour: dark + range x color_blend (sRGB)
 float4 gColorRange  : register(c14);
@@ -52,7 +54,9 @@ VsOut vs_grass(VsIn i) {
     const float dist = distance(i.root, gEye.xyz);
     const float fade = saturate((dist - gFade.x) / max(gFade.y - gFade.x, 1.0));
     const float h = i.wh.y * gFade.z * (1.0 - fade * fade);
-    const float w = i.wh.x * gFade.w * (1.0 + 1.5 * fade);    // wider far away, so thin blades don't break up
+    // wider far away, and never under gPixel.y pixels at the root: thinner blades fall between pixels and shimmer
+    const float4 rc = clip_of(i.root);
+    const float w = max(i.wh.x * gFade.w * (1.0 + 1.5 * fade), gPixel.x * gPixel.y * max(rc.w, 1.0));
 
     const float2 face = i.blend.zw;
     float2 bend = face * (i.angle * gPushParam.w);
@@ -92,7 +96,6 @@ VsOut vs_grass(VsIn i) {
     o.pos = clip_of(p);
     if (h <= 0.01) o.pos = float4(0.0, 0.0, -1.0, 1.0);      // faded out: behind the near plane
 
-    const float4 rc = clip_of(i.root);
     const float2 ndc = rc.xy / max(rc.w, 1e-3);
     o.root = float4(ndc * float2(0.5, -0.5) + 0.5 + gScreen.xy, rc.w, t);
     o.colour = float4(gColorDark.rgb + gColorRange.rgb * i.blend.x, i.blend.x);
@@ -110,8 +113,13 @@ float4 gGrassHue   : register(c3);       // rgb the grass's hue at brightness 1,
 float4 ps_grass(VsOut i) : COLOR {
     // the ground under the root; a root off screen takes the nearest ground on it (the screen's edge), a root hidden
     // behind something nearer the file's colour (scaled as the scene buffer holds colours: half of what shows)
+    // (four filtered taps 1.5 texels around the root: one texel flickered as the root crossed pixels)
     const float2 uv = clamp(i.root.xy, gScreen.xy, 1.0 - gScreen.xy);
-    float3 ground = tex2Dlod(sScene, float4(uv, 0.0, 0.0)).rgb;
+    const float2 o = gScreen.xy * 3.0;
+    float3 ground = 0.25 * (tex2Dlod(sScene, float4(uv + float2(-o.x, -o.y), 0.0, 0.0)).rgb +
+                            tex2Dlod(sScene, float4(uv + float2(o.x, -o.y), 0.0, 0.0)).rgb +
+                            tex2Dlod(sScene, float4(uv + float2(-o.x, o.y), 0.0, 0.0)).rgb +
+                            tex2Dlod(sScene, float4(uv + float2(o.x, o.y), 0.0, 0.0)).rgb);
     if (all(i.root.xy == uv)) {
         const float4 d = tex2Dlod(sDepth, float4(uv, 0.0, 0.0));
         const float z = dot(d.rga, float3(0.00389099144, 1.51991853e-5, 0.99609381));
