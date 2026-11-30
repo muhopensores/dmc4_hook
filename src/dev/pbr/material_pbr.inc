@@ -6,13 +6,14 @@ R"hlsl(// material_pbr.hlsl: dmc4_hook PbrMaterials, the pixel shader of XfMater
 //   - the inputs below are the stock vertex shader's outputs, by semantic;
 //   - every parameter's register comes from the replaced shader's constant table: the mod defines REG_<name> (b0, c16,
 //     s2, ...) and HAS_<name> for each one it lists, and nothing else may be read;
-//   - the permutation comes in as LIGHTING (1 4SPOT, 2 SH4SPOT, 3 EMITSH4SPOT, 4 THINSH4SPOT), NORMALMAP (0 / 1), LIGHTMAP
-//     (0 NONE, 1 STANDARD, 2 SHADOW, 5 VCOLOR).
+//   - the permutation comes in as LIGHTING (1 4SPOT, 2 SH4SPOT, 3 EMITSH4SPOT, 4 THINSH4SPOT), NORMALMAP (0 / 1, or 3 = the
+//     game's PARALLAX permutations, static models only: a normal map and a height map, see Parallax below), LIGHTMAP (0 NONE,
+//     1 STANDARD, 2 SHADOW, 5 VCOLOR).
 // Settings: PBR_SHADOW (1: the stage shadow is shaded here, see "the stage shadow" below; the Shadows mod binds its maps),
 // PBR_LINEAR (light in linear space, the scene stays gamma), PBR_SIMPLE_SPEC (the 4 point lights get specular),
 // PBR_REFLECT (what reflects: 0 the scene's ambient light, 1 the cube relit to it, 2 the cube as is; see below), PBR_DEBUG
 // (0 off, 1 albedo, 2 normal, 3 roughness, 4 metal, 5 occlusion, 6 diffuse light, 7 specular, 8 sheen, 9 hair strands),
-// PBR_ENERGY, PBR_SHEEN, PBR_HAIR (below).
+// PBR_ENERGY, PBR_SHEEN, PBR_HAIR, PBR_POM_STEPS (below).
 //
 // The material (Albam's PBR mode):
 //   MaskMap = ORM: R occlusion, G roughness (perceptual), B metal, A 1 - sheen (cloth, velvet: 0 = full sheen; DXT1 masks
@@ -25,6 +26,12 @@ R"hlsl(// material_pbr.hlsl: dmc4_hook PbrMaterials, the pixel shader of XfMater
 //     highlights along the strands by up to HAIR_VARIATION); dielectric F0 0.046 is hair's (IOR 1.55). Needs a normal map
 //     (the tangent frame) and not THIN: otherwise a hair material is shaded as plain PBR. See PBR_HAIR below.
 //   gXfEnvMapFactor = the environment cube's last mip (envmap_bias 5): roughness 1 reads it
+//   Parallax (normal map function PARALLAX; the game has those permutations for static models only, and no game file
+//     uses them): AdditionalMap A = height, 1 = the surface as modelled .. 0 = deepest (a DXT1 map, or none, reads 1:
+//     flat). gXfParallaxFactor.xy (the record's parallax_factor x, y) = how far the deepest point lies below the surface,
+//     in UV units along u and v; a negative value where that UV axis runs against the tangent / bitangent (a mirrored
+//     UV). The stock shader shifts the UVs once by height x factor; this one walks the eye ray through the height field
+//     (parallax occlusion mapping, PBR_POM_STEPS).
 // Subsurface scattering = lighting THINSH4SPOT (LIGHTING 4), the game's own "light through thin surfaces" permutation:
 //   gXfLightMapScale (the record's lightmap_factor, the stock THIN colour) = the scatter colour: its largest channel is how
 //     far light spreads past the shadow line (0 none .. 1 far), its hue (half desaturated) the colour of that light, and
@@ -142,6 +149,13 @@ R"hlsl(// material_pbr.hlsl: dmc4_hook PbrMaterials, the pixel shader of XfMater
 #define HAIR_BACKLIGHT 1.0
 #endif
 
+// ---- parallax ----
+// PBR_POM_STEPS: the steps the eye ray takes through the height field at grazing angles (a quarter of them looking
+// straight on); the crossing is then refined between the last two steps. More = fewer stair-steps on deep relief.
+#ifndef PBR_POM_STEPS
+#define PBR_POM_STEPS 24
+#endif
+
 // ---- live tuning ----
 // The PbrMaterials panel's Tuning sliders write the values above into c200 / c201 / c220 every frame and whenever one of
 // these shaders is bound, with c201.w = 1 (no game pixel shader uses a float register above c61, and the engine uploads
@@ -175,6 +189,13 @@ float4 gPbrTune2 : register(c220);     // sheen roughness, sheen tint, sheen str
 #endif
 // hair needs the tangent frame (a normal map); a THIN material (subsurface) isn't hair (hair's TT is its light through)
 #define HAIR_ON (PBR_HAIR && NORMALMAP == 1 && LIGHTING != 4)
+// a tangent frame comes in with a normal map, plain or PARALLAX
+#define TBN (NORMALMAP == 1 || NORMALMAP == 3)
+#if NORMALMAP == 3 && defined(HAS_gXfParallaxFactor) && defined(HAS_XfSamplerAdditionalMap) && defined(HAS_gXfEyePos)
+#define POM_ON 1
+#else
+#define POM_ON 0
+#endif
 
 #define PI 3.14159265
 )hlsl"
@@ -249,6 +270,9 @@ float gXfEnvMapFactor : register(REG_gXfEnvMapFactor);
 #ifdef HAS_gXfLightMapScale
 float3 gXfLightMapScale : register(REG_gXfLightMapScale);
 #endif
+#ifdef HAS_gXfParallaxFactor
+float4 gXfParallaxFactor : register(REG_gXfParallaxFactor);
+#endif
 #ifdef HAS_XfSamplerAlbedoMap
 sampler2D XfSamplerAlbedoMap : register(REG_XfSamplerAlbedoMap);
 #endif
@@ -293,7 +317,7 @@ struct PSIn {
 #if LIGHTMAP == 5
     float3 vcol : COLOR0;       // vertex colour: rgb ambient, r specular occlusion
 #endif
-#if NORMALMAP == 1
+#if TBN
     float3 tan  : TC_N0;
     float3 bin  : TC_N1;
     float3 nrm  : TC_N2;
@@ -672,9 +696,43 @@ float shd_cascade(int c, sampler2D sm, float3 p, float3 L, float turn, float min
 #endif
 )hlsl"
 R"hlsl(
+#if POM_ON
+// ---- parallax occlusion mapping (see Parallax at the top) ----
+// The eye ray I (toward the surface) is walked down from the modelled surface (depth 0) until it is under the height
+// field (depth = 1 - height), then the crossing is placed between the last two steps by their distances to the field.
+// T, B, Ng: the vertex tangent frame. Returns the UV shift for every map. The height is read with the surface's own UV
+// gradients, so its mips still work inside the loop.
+float2 pom_shift(float2 uv, float3 I, float3 T, float3 B, float3 Ng) {
+    const float facing = saturate(-dot(I, Ng));
+    // UV travelled by the time the ray is at full depth; the slope is limited so edge-on views don't smear without end
+    const float2 across = float2(dot(I, T), dot(I, B)) / max(facing, 0.2) * gXfParallaxFactor.xy;
+    const float2 dx = ddx(uv), dy = ddy(uv);
+    const float inc = 1.0 / lerp(PBR_POM_STEPS, PBR_POM_STEPS * 0.25, facing);
+    float depth = 0.0, above = 0.0;
+    float field = 1.0 - tex2Dgrad(XfSamplerAdditionalMap, uv, dx, dy).a;
+    [loop] for (int k = 0; k < PBR_POM_STEPS; ++k) {
+        if (depth >= field) break;
+        above = field - depth;
+        depth += inc;
+        field = 1.0 - tex2Dgrad(XfSamplerAdditionalMap, uv + across * depth, dx, dy).a;
+    }
+    const float below = max(depth - field, 0.0);
+    return across * (depth - inc * saturate(below / max(below + above, 1e-5)));
+}
+#endif
+
 float4 main(PSIn i) : COLOR0 {
     // ---- the material ----
+#if POM_ON
+    const float2 shift = pom_shift(i.uv2, normalize(i.wpos - gXfEyePos), normalize(i.tan), normalize(i.bin), normalize(i.nrm));
+    // the maps at the crossing, with the surface's own UV gradients (the shift jumps at the relief's edges)
+    const float2 uv0 = i.uv0.xy + shift, uv2 = i.uv2 + shift;
+    const float2 dx0 = ddx(i.uv0.xy), dy0 = ddy(i.uv0.xy), dx2 = ddx(i.uv2), dy2 = ddy(i.uv2);
+    const float4 base = tex2Dgrad(XfSamplerAlbedoMap, uv0, dx0, dy0);
+#else
+    const float2 uv2 = i.uv2;
     const float4 base = tex2D(XfSamplerAlbedoMap, i.uv0.xy);
+#endif
 #ifdef HAS_gXfBaseMapScale
     const float4 bms = gXfBaseMapScale;
 #else
@@ -685,7 +743,11 @@ float4 main(PSIn i) : COLOR0 {
     const float tw = i.uv0.w;
 
 #ifdef HAS_XfSamplerMaskMap
+#if POM_ON
+    const float4 orm = tex2Dgrad(XfSamplerMaskMap, uv2, dx2, dy2);
+#else
     const float4 orm = tex2D(XfSamplerMaskMap, i.uv2);
+#endif
 #else
     const float4 orm = float4(1.0, 0.5, 0.0, 1.0);
 #endif
@@ -701,8 +763,12 @@ float4 main(PSIn i) : COLOR0 {
     const float ao = orm.r * lerp(1.0, saturate(i.uv0.w), K_VERTEX_AO);
 
     // the normal, decoded as the stock shader does (DXT5nm: x = (2a - 1)(2r - 1.035), y = 2g - 1.02)
-#if NORMALMAP == 1
+#if TBN
+#if POM_ON
+    const float4 nm = tex2Dgrad(XfSamplerNormalMap, uv2, dx2, dy2);
+#else
     const float4 nm = tex2D(XfSamplerNormalMap, i.uv2);
+#endif
     const float3 t = float3(nm.r, nm.g, nm.a) * 2.0 - float3(1.0352941, 1.0196078, 1.0);
     const float nx = t.z * t.x, ny = t.y;
     const float nz = sqrt(saturate(1.0 - nx * nx - ny * ny));

@@ -439,6 +439,10 @@ set(DEV_SRC
   dev/pbr/PbrMaterials.cpp
   dev/pbr/PbrSpheres.hpp
   dev/pbr/PbrSpheres.cpp
+  dev/pbr/PsSwap.hpp
+  dev/pbr/PsSwap.cpp
+  dev/pbr/VanillaLite.hpp
+  dev/pbr/VanillaLite.cpp
   dev/shadows/Shadows.hpp
   dev/shadows/Shadows.cpp
   dev/shadows/ShadowReceiver.hpp

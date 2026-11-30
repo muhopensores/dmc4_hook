@@ -1,6 +1,7 @@
 #include "PbrMaterials.hpp"
 #include "sdk/TestSwitch.hpp"
 #include "PbrSpheres.hpp"
+#include "VanillaLite.hpp"
 #include "../../ModFramework.hpp"
 #include "../ps_bind.hpp"
 #include "../shader_file.hpp"
@@ -161,6 +162,7 @@ uintptr_t                     jmp_ret_bind_ps = 0;
 // sRender::dispatchCommands is about to bind pixel shader `ps` (a different one from the last): ours gets the Tuning values
 void __stdcall on_bind_ps(IDirect3DDevice9* device, IDirect3DPixelShader9* ps) {
     ps_bind::call(device, ps);              // other mods' shaders (Shadows' receivers)
+    pbr_lite::on_bind(device, ps);          // the vanilla materials' (VanillaLite.cpp)
     const int n = g_bind_count;
     for (int i = 0; i < n; ++i)
         if (g_bind_ours[i] == ps) {
@@ -267,9 +269,11 @@ const uint32_t* standard_info(uintptr_t& tech) {
     return info;
 }
 
+// normal map NONE / STANDARD, or PARALLAX (3: static models only in the game's table; the shader walks the height map,
+// material_pbr.inc "Parallax")
 bool supported(const uint8_t* sel) {
     const uint8_t lightmap = sel[4];
-    return sel[2] <= 1 && (lightmap == 0 || lightmap == 1 || lightmap == 2 || lightmap == 5) && sel[5] == 0;
+    return (sel[2] <= 1 || sel[2] == 3) && (lightmap == 0 || lightmap == 1 || lightmap == 2 || lightmap == 5) && sel[5] == 0;
 }
 
 // Collect the pixel shaders only lit RIM keys use (the others are shared with vanilla permutations: never touched)
@@ -608,7 +612,10 @@ std::optional<std::string> PbrMaterials::on_initialize() {
     return Mod::on_initialize();
 }
 
-void PbrMaterials::on_frame(fmilliseconds& dt) { update(); }
+void PbrMaterials::on_frame(fmilliseconds& dt) {
+    update();
+    pbr_lite::update(g_framework->get_d3d9_device());   // the game's own materials: on or off whatever this mod is
+}
 
 void draw_scene_buffer();   // below: the scene buffer's format (the PC option HDR)
 void draw_cube_filter();    // below: the environment cube's sampler filters
@@ -626,6 +633,7 @@ void PbrMaterials::on_gui_frame(int display) {
         return;
     }
     if (display != DISPLAY_SYSTEM_A) return;
+    pbr_lite::draw_gui();                   // the game's own materials (VanillaLite.cpp)
     ImGui::Checkbox(_("PBR materials"), &mod_enabled);
     ImGui::SameLine();
     help_marker(_("Metal / roughness shading (GGX) for models Albam exports with PBR materials. Their materials use a shader "
@@ -643,8 +651,8 @@ void PbrMaterials::on_gui_frame(int display) {
     else if (st.compiling) ImGui::Text(_("Compiling %d shaders..."), st.targets);
     else ImGui::Text(_("%d of %d shaders replaced, %d permutations left stock"), st.replaced, st.targets, st.unsupported);
     ImGui::SameLine();
-    help_marker(_("Left stock: permutations the PBR shader doesn't cover (detail or parallax normal maps, HDR vertex colour, "
-                  "texture colour lightmaps, multitexture). Albam doesn't export PBR materials with them."));
+    help_marker(_("Left stock: permutations the PBR shader doesn't cover (detail normal maps, HDR vertex colour, texture "
+                  "colour lightmaps, multitexture). Albam doesn't export PBR materials with them."));
 
     if (ImGui::Checkbox(_("Linear lighting"), &linear_light)) request_compile();
     ImGui::SameLine();
@@ -844,6 +852,7 @@ void PbrMaterials::on_config_load(const utility::Config& cfg) {
     tuning.sheen_tint = cfg.get<float>("pbr_sheen_tint").value_or(d.sheen_tint);
     tuning.sheen_strength = cfg.get<float>("pbr_sheen_strength").value_or(d.sheen_strength);
     tuning.hair_backlight = cfg.get<float>("pbr_hair_backlight").value_or(d.hair_backlight);
+    pbr_lite::config_load(cfg);
 }
 
 void PbrMaterials::on_config_save(utility::Config& cfg) {
@@ -864,4 +873,5 @@ void PbrMaterials::on_config_save(utility::Config& cfg) {
     cfg.set<float>("pbr_sheen_tint", tuning.sheen_tint);
     cfg.set<float>("pbr_sheen_strength", tuning.sheen_strength);
     cfg.set<float>("pbr_hair_backlight", tuning.hair_backlight);
+    pbr_lite::config_save(cfg);
 }
