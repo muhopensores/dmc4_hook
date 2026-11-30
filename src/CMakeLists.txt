@@ -468,6 +468,8 @@ set(DEV_SRC
   dev/grass/Grass.hpp
   dev/grass/Grass.cpp
   dev/renderer/RendererSwitch.hpp
+  dev/motion_blur/MotionBlur.hpp
+  dev/motion_blur/MotionBlur.cpp
   dev/renderer/RendererSwitch.cpp
   dev/plugins/PluginHost.hpp
   dev/plugins/PluginHost.cpp

@@ -860,6 +860,9 @@ namespace gui {
                 ImGui::SeparatorText(_("Water"));
                 pmods->on_draw_ui<WaterWakes>(DISPLAY_SYSTEM_A);    // characters ripple interactive water
 
+                ImGui::SeparatorText(_("Motion blur"));
+                pmods->on_draw_ui<MotionBlur>(DISPLAY_SYSTEM_A);    // the game's own motion blur in gameplay
+
                 ImGui::SeparatorText(_("Grass"));
                 pmods->on_draw_ui<Grass>(DISPLAY_SYSTEM_A);         // grass blades from grass files (test)
 
