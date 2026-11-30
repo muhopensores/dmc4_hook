@@ -6,6 +6,9 @@
 #include "dev/netplay/HeapSnapshot.hpp"
 #include "sdk/LocalWorld.hpp"
 #include "sdk/TestSwitch.hpp"
+#ifndef PUBLIC_BUILD
+#include "dev/renderer/RendererSwitch.hpp"
+#endif
 
 #ifndef PUBLIC_BUILD
 #include "mods/MultipleGameInstances.hpp"
@@ -236,6 +239,7 @@ static void WINAPI startup_proc() {
 
     patch_more_memories();
 #ifndef PUBLIC_BUILD
+    renderer_switch::install_early();   // the d3d9.dll the game creates its device with, before its main runs
     if (!test_switch("DMC4_NO_HEAP_WATCH")) {   // test switch (frame-rate checks): no write-watched heaps, no rollback
         heap_snapshot::install_early();   // before the game makes its heaps: rollback netplay saves their pages
     }

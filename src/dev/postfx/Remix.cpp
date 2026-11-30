@@ -6,6 +6,7 @@
 #include "../../sdk/Devil4.hpp"
 #include "../debug_server/Memory.hpp"
 #include "../tonemap/ToneMap.hpp"
+#include "../renderer/RendererSwitch.hpp"
 #include "../../utility/Patch.hpp"
 #include <d3d9.h>
 #include <atomic>
@@ -1736,7 +1737,7 @@ bool ready() {
     if (g_state < 0 && !(g_error == REMIXAPI_ERROR_CODE_NOT_INITIALIZED && g_frames.load() >= g_retry_at)) return false;
     const bool first = g_state == 0;
     g_state = -1;
-    const HMODULE d3d9 = GetModuleHandleA("d3d9.dll");
+    const HMODULE d3d9 = renderer_switch::d3d9_module();   // (a Remix from renderers\remix isn't the module named d3d9.dll first)
     const auto init = d3d9 ? reinterpret_cast<PFN_remixapi_InitializeLibrary>(GetProcAddress(d3d9, "remixapi_InitializeLibrary"))
                            : nullptr;
     if (!init) { g_error = -1; note("no remixapi_InitializeLibrary in d3d9.dll", -1); return false; }
@@ -4110,7 +4111,7 @@ bool loaded() {
     static int cached = -1;
     if (cached < 0) {
         cached = 0;
-        HMODULE d3d9 = GetModuleHandleA("d3d9.dll");
+        HMODULE d3d9 = renderer_switch::d3d9_module();
         // the bridge client and the runtime both export the Remix API's entry point
         if (d3d9 && (GetProcAddress(d3d9, "remixapi_InitializeLibrary") || GetProcAddress(d3d9, "remixapi_initializeLibrary")))
             cached = 1;
@@ -4699,6 +4700,8 @@ void draw_gui() {
 
 void load(const utility::Config& cfg) {
     settings.on = cfg.get<bool>("remix_bridge").value_or(false);
+    // the renderer switch picked this run's d3d9.dll: the bridge is on exactly when it's Remix
+    if (renderer_switch::decided()) settings.on = renderer_switch::running() == renderer_switch::Kind::remix;
     settings.skip_other_scenes = cfg.get<bool>("remix_skip_other_scenes").value_or(true);
     settings.skip_zpass = cfg.get<bool>("remix_skip_zpass").value_or(true);
     settings.skip_filters = cfg.get<bool>("remix_skip_filters").value_or(true);

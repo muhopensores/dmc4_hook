@@ -837,6 +837,10 @@ namespace gui {
 
             if (ImGui::BeginTabItem(_("Graphics"))) {
                 ImGui::BeginChild("GraphicsChild");
+#ifndef PUBLIC_BUILD
+                ImGui::SeparatorText(_("Renderer"));
+                pmods->on_draw_ui<RendererSwitch>(DISPLAY_SYSTEM_A); // vanilla / DXVK / RTX Remix, for the next start
+#endif
 
                 ImGui::SeparatorText(_("Game"));
                 pmods->on_draw_ui<GraphicsSettings>(DISPLAY_SYSTEM_A); // prop / casing fade, shadow / water resolution, bloom, light shafts

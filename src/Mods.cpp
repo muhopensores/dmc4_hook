@@ -226,6 +226,7 @@ Mods::Mods() {
     ADD_MOD(PostFX);         // screen passes DX9 lacks (SE has them): ambient occlusion from the frame's depth
     ADD_MOD(WaterWakes);     // players and enemies ripple interactive water (forces into uInteractiveWater's list)
     ADD_MOD(Grass);          // grass blades from SE-format grass files, drawn after the opaque scene (test)
+    ADD_MOD(RendererSwitch); // vanilla D3D9 / DXVK / RTX Remix for the next start (the d3d9.dll is picked before the game's main)
     ADD_MOD(LightSwitches);  // light switches always on (off lights zeroed): no driver shader compile when effect lights appear
     ADD_MOD(Rooms);          // derived room classes (sdk/RoomClasses): made at startup, test room 900
     ADD_MOD(Plugins);        // plugin DLLs from the game folder's plugins\ (the plugin API, plugin_sdk\include\dmc4_plugin.h)
