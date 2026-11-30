@@ -566,9 +566,14 @@ uintptr_t jmp_ret_tag = 0;
 uintptr_t kTagContinue = 0x8F5EAB;   // dispatchCommands: ++index, back to 0x8F4460 while tags remain
 
 // returns non-zero to skip the tag (the RTX Remix bridge's filtering): the detour then jumps to the loop's continue
+OpaqueCallback g_opaque[4] = {};
+int            g_opaque_count = 0;
+bool           g_opaque_done = false;   // the callbacks ran in this dispatch
+
 int __stdcall on_tag(const uint32_t* list, uint32_t index, uint32_t count) {
     if (index == 0) {
         g_done = false;
+        g_opaque_done = false;
         ++g_diag.dispatches;
         if (g_diag.capture == 3) g_diag.capture = 2;
         if (g_diag.capture == 1) { g_diag.capture = 3; g_diag.nseq = 0; g_diag.count = count; }
@@ -584,6 +589,15 @@ int __stdcall on_tag(const uint32_t* list, uint32_t index, uint32_t count) {
         if (g_diag.nseq == 0 || (g_diag.seq[g_diag.nseq - 1] & 0xFFF) != k) g_diag.seq[g_diag.nseq++] = (index << 12) | k;
     }
     ++g_diag.tags;
+    if (!g_opaque_done && g_opaque_count) {
+        const uint32_t k = list[index * 2 + 1];
+        if (((k >> 24) & 0x1F) == kMainScene && ((k >> 20) & 0xF) >= kPassTransparent) {
+            g_opaque_done = true;
+            const uintptr_t render = *reinterpret_cast<uintptr_t*>(kRenderInstance);
+            if (IDirect3DDevice9* dev = render ? at<IDirect3DDevice9*>(render, kDevice) : nullptr)
+                for (int i = 0; i < g_opaque_count; ++i) g_opaque[i](dev);
+        }
+    }
     if (remix::settings.on) {
         const uintptr_t render = *reinterpret_cast<uintptr_t*>(kRenderInstance);
         if (render && remix::on_tag(at<void*>(render, kDevice), list, index, count)) return 1;
@@ -665,6 +679,10 @@ std::shared_ptr<PickRequest> queue_pick(int x, int y) {
     return req;
 }
 } // namespace
+
+void add_opaque_callback(OpaqueCallback fn) {
+    if (fn && g_opaque_count < 4) g_opaque[g_opaque_count++] = fn;
+}
 
 std::shared_future<DepthSample> request_sample(int x, int y) {
     const std::shared_ptr<PickRequest> req = queue_pick(x, y);

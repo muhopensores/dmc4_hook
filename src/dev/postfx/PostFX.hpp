@@ -5,6 +5,8 @@
 #include <future>
 #include <string>
 
+struct IDirect3DDevice9;
+
 // PostFX: screen passes the DX9 game doesn't have (SE's engine has them as filters: Vibed\RE\filters_se.md). Plan
 // Vibed\PostFX\README.md. Step 1, ambient occlusion: drawn with the device directly, from a hook at the head of
 // sRender::dispatchCommands' tag loop (0x8F4460), before the first main-scene tag of pass 6 (TRANSPARENT) or later, i.e.
@@ -67,6 +69,13 @@ DepthSample sample_world(int x, int y, int timeout_ms = 2000);
 std::shared_future<DepthSample> request_sample(int x, int y);
 // What's selected is sdk/Selection's (shared with the picker, the debug server and the stage editor's lists): PostFX
 // outlines it while settings.highlight.
+
+// Other mods' drawing into the main scene once its opaque passes are done: called on the render thread at the first
+// main-scene tag of pass 6 (TRANSPARENT) or later, before PostFX's own passes and whether they're on or not, with the
+// scene's render target and depth surface bound and the last opaque draw's vertex constants still set (gXfViewProj in
+// c0-c3). The callback puts back whatever device state it changes. At most 4 (Grass).
+using OpaqueCallback = void (*)(IDirect3DDevice9* dev);
+void add_opaque_callback(OpaqueCallback fn);
 
 } // namespace post_fx
 

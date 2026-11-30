@@ -856,6 +856,9 @@ namespace gui {
                 ImGui::SeparatorText(_("Water"));
                 pmods->on_draw_ui<WaterWakes>(DISPLAY_SYSTEM_A);    // characters ripple interactive water
 
+                ImGui::SeparatorText(_("Grass"));
+                pmods->on_draw_ui<Grass>(DISPLAY_SYSTEM_A);         // grass blades from grass files (test)
+
                 ImGui::SeparatorText(_("Tone mapping"));
                 pmods->on_draw_ui<PbrMaterials>(DISPLAY_SYSTEM_B); // the scene buffer's format (the game's HDR option)
                 pmods->on_draw_ui<ToneMap>(DISPLAY_SYSTEM_A);

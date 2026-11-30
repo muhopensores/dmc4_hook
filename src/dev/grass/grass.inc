@@ -1,0 +1,122 @@
+// The grass blades' shaders (Grass.cpp includes them as one string). In the game, Write file puts a copy in
+// nativePC\shader\grass\grass.hlsl, which is then used instead (Reload recompiles it).
+R"hlsl(// grass.hlsl: dmc4_hook Grass (Vibed\Grass\README.md). Blades from SE-format grass files (rGrass, Vibed\RE\grass_se.md),
+// 8 vertices each (vert_no 0-7: 4 rows of 2, root to tip), drawn into the main scene after its opaque passes.
+//
+// The blade: a ribbon of 3 segments along an arc of its height's length, bent by its own lean, the wind (a travelling
+// gust wave along the wind plus a flutter) and the players walking through it (pushed away from each within a radius),
+// tapering to a point. Its colour is the lit ground under its root, read from a copy of the scene taken just before
+// (so the stage's own lighting, shadows, fog and light sets carry over), darker at the root and lighter toward the tip;
+// where the root is off screen or hidden behind something nearer, the file's grass colour stands in.
+
+float4 gViewProj[4] : register(c0);     // the game's gXfViewProj as it uploads it: clip = (dot(p, c0), ..., dot(p, c3))
+float4 gEye         : register(c4);     // xyz the camera (cm), w time (s)
+float4 gWind        : register(c5);     // x, y = the wind's way on the ground (game x, z), z = strength (rad), w = power scale
+float4 gWindWave    : register(c6);     // x wavelength (cm), y speed (cm/s), z flutter (rad), w flutter rate (rad/s)
+float4 gFade        : register(c7);     // x fade begin, y fade end (cm), z height scale, w width scale
+float4 gPush[4]     : register(c8);     // xyz a player's feet (cm), w radius (0 = none)
+float4 gPushParam   : register(c12);    // x strength (rad), y height range (cm), z most bend (rad), w lean scale
+float4 gColorDark   : register(c13);    // the file's grass colour: dark + range x color_blend (sRGB)
+float4 gColorRange  : register(c14);
+float4 gScreen      : register(c15);    // x, y half a texel of the scene copy
+
+struct VsIn {
+    float3 root   : POSITION0;
+    float4 blend  : TEXCOORD0;          // color_blend, lightmap, cos, sin (the blade's facing)
+    float4 vno    : TEXCOORD1;          // vert_no (UBYTE4)
+    float4 wh     : TEXCOORD2;          // width, height (cm), power, ambient_occlusion
+    float  angle  : TEXCOORD3;          // its own lean (rad)
+};
+
+struct VsOut {
+    float4 pos    : POSITION;
+    float4 root   : TEXCOORD0;          // xy the root's place in the scene copy, z its distance ahead (clip w), w t (0 root, 1 tip)
+    float4 colour : TEXCOORD1;          // rgb the file's colour, a color_blend
+};
+
+float4 clip_of(float3 p) {
+    const float4 p4 = float4(p, 1.0);
+    return float4(dot(p4, gViewProj[0]), dot(p4, gViewProj[1]), dot(p4, gViewProj[2]), dot(p4, gViewProj[3]));
+}
+
+VsOut vs_grass(VsIn i) {
+    VsOut o;
+    const float v = floor(i.vno.x + 0.5);
+    const float row = floor(v * 0.5);
+    const float side = v - 2.0 * row;                       // 0 left, 1 right
+    const float t = row / 3.0;
+
+    const float dist = distance(i.root, gEye.xyz);
+    const float fade = saturate((dist - gFade.x) / max(gFade.y - gFade.x, 1.0));
+    const float h = i.wh.y * gFade.z * (1.0 - fade * fade);
+    const float w = i.wh.x * gFade.w * (1.0 + 1.5 * fade);    // wider far away, so thin blades don't break up
+
+    const float2 face = i.blend.zw;
+    float2 bend = face * (i.angle * gPushParam.w);
+    // wind: a gust wave travelling along the wind, and a faster flutter of its own
+    const float2 wdir = gWind.xy;
+    const float phase = (dot(i.root.xz, wdir) - gEye.w * gWindWave.y) * (6.2831853 / max(gWindWave.x, 1.0));
+    const float gust = 0.5 + 0.5 * sin(phase) * sin(phase * 0.37 + 1.3);
+    const float seed = frac(i.root.x * 0.0137 + i.root.z * 0.0291);
+    const float flutter = sin(gEye.w * gWindWave.w + seed * 40.0) * gWindWave.z;
+    bend += wdir * (gWind.z * lerp(1.0, i.wh.z, gWind.w) * (0.25 + 0.75 * gust)) + face * flutter;
+    // the players: pushed away from their feet
+    [unroll] for (int k = 0; k < 4; ++k) {
+        const float3 d = i.root - gPush[k].xyz;
+        const float r = length(d.xz);
+        if (gPush[k].w > 0.0 && r < gPush[k].w && abs(d.y) < gPushParam.y) {
+            const float s = 1.0 - r / gPush[k].w;
+            bend += d.xz / max(r, 1.0) * (gPushParam.x * s * s);
+        }
+    }
+    float a = length(bend);
+    const float2 bdir = a > 1e-4 ? bend / a : face;
+    a = min(a, gPushParam.z);
+    // an arc of length h bent by a in all: along = h (1 - cos(a t)) / a, up = h sin(a t) / a
+    float along, up;
+    if (a < 1e-3) {
+        along = 0.5 * a * t * t * h;
+        up = t * h;
+    } else {
+        along = h * (1.0 - cos(a * t)) / a;
+        up = h * sin(a * t) / a;
+    }
+    const float3 centre = i.root + float3(bdir.x * along, up, bdir.y * along);
+    const float2 across = float2(-face.y, face.x);
+    const float half_w = 0.5 * w * (1.0 - t);
+    const float3 p = centre + float3(across.x, 0.0, across.y) * ((side * 2.0 - 1.0) * half_w);
+    o.pos = clip_of(p);
+    if (h <= 0.01) o.pos = float4(0.0, 0.0, -1.0, 1.0);      // faded out: behind the near plane
+
+    const float4 rc = clip_of(i.root);
+    const float2 ndc = rc.xy / max(rc.w, 1e-3);
+    o.root = float4(ndc * float2(0.5, -0.5) + 0.5 + gScreen.xy, rc.w, t);
+    o.colour = float4(gColorDark.rgb + gColorRange.rgb * i.blend.x, i.blend.x);
+    return o;
+}
+
+sampler2D sScene : register(s0);         // the scene before the grass
+sampler2D sDepth : register(s1);         // the frame's depth texture (sRender +0x1700C, packed: Vibed\RE\depth_texture.md)
+
+float4 gDepthParam : register(c0);       // x P33, y P43, z P34 (the projection), w how much nearer counts as hidden (cm)
+float4 gShade      : register(c1);       // x root, y tip brightness, z the file colour's brightness, w variation
+float4 gTip        : register(c2);       // rgb a tint toward the tip, a its strength
+
+float4 ps_grass(VsOut i) : COLOR {
+    // the ground under the root; a root off screen takes the nearest ground on it (the screen's edge), a root hidden
+    // behind something nearer the file's colour (scaled as the scene buffer holds colours: half of what shows)
+    const float2 uv = clamp(i.root.xy, gScreen.xy, 1.0 - gScreen.xy);
+    float3 ground = tex2Dlod(sScene, float4(uv, 0.0, 0.0)).rgb;
+    if (all(i.root.xy == uv)) {
+        const float4 d = tex2Dlod(sDepth, float4(uv, 0.0, 0.0));
+        const float z = dot(d.rga, float3(0.00389099144, 1.51991853e-5, 0.99609381));
+        const float scene = abs(gDepthParam.y / (z * gDepthParam.z - gDepthParam.x));
+        if (z < 0.99999 && scene < i.root.z - gDepthParam.w) ground = i.colour.rgb * gShade.z;
+    }
+    const float t = i.root.w;
+    float3 c = ground * lerp(gShade.x, gShade.y, t);
+    c *= 1.0 + gShade.w * (i.colour.a - 0.5);
+    c = lerp(c, c * gTip.rgb, gTip.a * t * t);
+    return float4(c, 1.0);
+}
+)hlsl"

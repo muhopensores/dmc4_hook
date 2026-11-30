@@ -465,6 +465,8 @@ set(DEV_SRC
   dev/lights/LightSwitches.cpp
   dev/water/WaterWakes.hpp
   dev/water/WaterWakes.cpp
+  dev/grass/Grass.hpp
+  dev/grass/Grass.cpp
   dev/plugins/PluginHost.hpp
   dev/plugins/PluginHost.cpp
   dev/plugins/PluginGame.hpp
