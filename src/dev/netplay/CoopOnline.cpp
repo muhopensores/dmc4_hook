@@ -2326,7 +2326,7 @@ struct OnlineComponent : NetplayComponent {
     bool auto_started = false;
     int auto_start_character = -1;   // the menu's character from -character; -1: the start picker's
     // The code check (session_check): what differs from each guest's code (the host), or from the host's (a guest).
-    // Index 0 on a guest is the host.
+    // Index 0 on a guest is the host. Shown and logged; the host's Start waits only for every guest's list.
     struct CodeCheck {
         bool known = false;
         std::string seen;                 // the text compared last
@@ -3298,9 +3298,11 @@ struct OnlineComponent : NetplayComponent {
                 list += (list.empty() ? "" : ", ") + s;
             }
             if (!c.differs.empty()) {
-                spdlog::screen(i == 0 ? fmt::format("netplay: your code differs from the host's: {}", list)
-                                      : fmt::format("netplay: {}'s code differs, the stage can't start: {}", who, list),
-                    0xFF4C4CFF);
+                spdlog::screen(i == 0 ? fmt::format("netplay: your code differs from the host's: {}: the games can go out "
+                                                    "of sync (see the lobby)", list)
+                                      : fmt::format("netplay: {}'s code differs: {}: the games can go out of sync (see the "
+                                                    "lobby)", who, list),
+                    0xFF4CB4FF);
             }
         }
     }
@@ -3367,10 +3369,10 @@ struct OnlineComponent : NetplayComponent {
         return true;
     }
 
-    // The host: every guest's code arrived and matches.
-    bool code_ok() const {
+    // The host: every guest's code list arrived and was checked (differences don't hold the start: the lobby shows them).
+    bool code_known() const {
         for (int i = 1; i < num_players && i < lobby::kMaxPlayers; ++i) {
-            if (!code_check[i].known || !code_check[i].differs.empty()) {
+            if (!code_check[i].known) {
                 return false;
             }
         }
@@ -3484,16 +3486,16 @@ struct OnlineComponent : NetplayComponent {
             }
             ImGui::PushTextWrapPos(0.0f);   // the list can be longer than the panel
             if (i == 0) {
-                ImGui::TextColored(ImVec4(1.0f, 0.4f, 0.4f, 1.0f), _("Your code differs from the host's: %s"), list.c_str());
+                ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.3f, 1.0f), _("Your code differs from the host's: %s"), list.c_str());
             } else {
-                ImGui::TextColored(ImVec4(1.0f, 0.4f, 0.4f, 1.0f), _("Player %d's code differs: %s"), i + 1, list.c_str());
+                ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.3f, 1.0f), _("Player %d's code differs: %s"), i + 1, list.c_str());
             }
             ImGui::PopTextWrapPos();
             ImGui::SameLine();
-            gui::help_marker(_("Every machine needs the same game exe, the same dmc4_hook.dll file and the same running "
+            gui::help_marker(_("Every machine should run the same game exe, the same dmc4_hook.dll file and the same running "
                                "plugins, compared by their contents: two builds of one version still differ, so share one "
-                               "build's files. The 4 GB patch of the exe doesn't count. Nothing is sent: the one who differs "
-                               "gets the files themselves"));
+                               "build's files. The 4 GB patch of the exe doesn't count. The stage still starts, but the "
+                               "games can go out of sync wherever the code differs. Nothing is sent: the one who differs gets the files themselves"));
         }
         for (int i = 0; i < num_players && i < lobby::kMaxPlayers; ++i) {
             const FileCheck& f = file_check[i];
@@ -3624,7 +3626,7 @@ struct OnlineComponent : NetplayComponent {
             }
         }
         const bool here_in_menu = mission_menu::in_mission_menu();
-        const bool can_start = lobby::all_connected() && code_ok() && settings_ok() && everyone_ready && here_in_menu;
+        const bool can_start = lobby::all_connected() && code_known() && settings_ok() && everyone_ready && here_in_menu;
         if (!can_start) {
             ImGui::BeginDisabled();
         }
@@ -3641,9 +3643,9 @@ struct OnlineComponent : NetplayComponent {
         if (start_id && !lobby::start_confirmed()) {
             ImGui::SameLine();
             ImGui::TextDisabled(_("(sending)"));
-        } else if (lobby::all_connected() && !code_ok()) {
+        } else if (lobby::all_connected() && !code_known()) {
             ImGui::SameLine();
-            ImGui::TextDisabled(_("(the code check isn't through)"));
+            ImGui::TextDisabled(_("(waiting for everyone's code list)"));
         } else if (lobby::all_connected() && !settings_ok()) {
             ImGui::SameLine();
             ImGui::TextDisabled(_("(sending your settings)"));
@@ -3926,7 +3928,7 @@ struct OnlineComponent : NetplayComponent {
                 host_rules::set_in_force(v);
             }
             if (auto_start_players > 1 && !auto_started && num_players >= auto_start_players && lobby::all_connected() &&
-                code_ok() && settings_ok() && files_known() && mission_menu::in_mission_menu()) {
+                code_known() && settings_ok() && files_known() && mission_menu::in_mission_menu()) {
                 bool all_waiting = true;
                 for (int i = 1; i < num_players; ++i) {
                     all_waiting &= lobby::peer(i).where == lobby::Where::MissionMenu;

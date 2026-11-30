@@ -125,7 +125,7 @@ const std::string& code_text()
                 lines.push_back("plugin " + p.file + " " + file_hash("plugins\\" + p.file));
             }
         }
-        if (test_switch("DMC4_TEST_CODE")) {   // test switch: a plugin only this machine has, for the check's refusal
+        if (test_switch("DMC4_TEST_CODE")) {   // test switch: a plugin only this machine has, for the check's warning
             lines.push_back("plugin test_only_here.dll 00000000");
         }
         std::sort(lines.begin(), lines.end());
