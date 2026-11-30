@@ -381,6 +381,30 @@ void send_blobs()
     }
 }
 
+// Every second: a zero acknowledgement for each long data this machine lacks from a connected sender (the host: its
+// guests; a guest: the host), which has the sender send its version again. A sender's acknowledgement can outlive the
+// receiver's copy: the host forgets a guest's data when it times the guest out, and a guest whose hellos come back puts
+// it in the same slot when it was the last one (the roster then reads the same on the guest): without this the guest
+// keeps the acknowledgements, never sends its code or files again, and the host's Start waits for them for good.
+void ask_missing()
+{
+    if (g_local < 0) {
+        return;
+    }
+    for (int p = 0; p < g_players && p < kMaxPlayers; ++p) {
+        const bool sender = host() ? p != g_local : p == 0;
+        if (!sender || g_address[p].empty() || !g_peers[p].connected) {
+            continue;
+        }
+        for (int k = 0; k < kBlobKinds; ++k) {
+            if (!g_in[p][k].complete) {
+                const BlobAck ask{kMagic, (uint8_t)k, (uint8_t)g_local, 0, 0};
+                net_link::send_message(g_address[p], kBlobAck, &ask, sizeof ask);
+            }
+        }
+    }
+}
+
 void receive(double t)
 {
     net_link::Message m;
@@ -670,6 +694,7 @@ void update(bool session_running)
     if (t - g_last_blob >= kBlobEvery) {
         g_last_blob = t;
         send_blobs();
+        ask_missing();
     }
     if (g_start_sending && t - g_last_start >= kStartEvery) {
         g_last_start = t;

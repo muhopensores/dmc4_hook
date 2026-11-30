@@ -77,7 +77,8 @@ bool all_connected();
 uint32_t build_id();   // this DLL's link time: every machine has to run the same build
 
 // Longer data, as text (online.md "Mods and settings"): each guest sends its own to the host, the host its own to
-// every guest; chunked, and sent again every second until the receiver acknowledges that version (its hash).
+// every guest; chunked, and sent again every second until the receiver acknowledges that version (its hash). A
+// receiver that lacks one acknowledges hash 0 every second, so a sender sends again what the receiver lost.
 enum class Blob : uint8_t {
     Code = 0,       // the code each machine runs (session_check::code_text)
     Settings = 1,   // the host's config map
