@@ -41,6 +41,12 @@ extern float rim_reach;               // how far in from the silhouette it reach
 extern float opacity;                 // the copy's strength before it fades
 extern bool  keep_mask;               // the glow keeps the model's specular masks (detail) instead of an even colour
 extern bool  through_walls;           // the zthrough bit: drawn over what is in front of it
+extern bool  smear;                   // copies streak along the way the player was moving (the game's object motion blur)
+extern bool  streak;                  // a solid glowing streak of the player while his trail is open (PostFX draws it)
+extern float streak_opacity;          // how much the streak covers what is behind it (at its start)
+extern float streak_length;           // frames it takes to fade (to 5 %)
+extern bool  cycle;                   // Sandevistan colours: copies and streak take the hue of when they were left
+extern float cycle_speed;             // turns of the colour wheel per second
 
 extern bool  use_model_paths;         // replacement models for the copies (e.g. pl006_afimg), when they load
 extern char  model_paths[2][4][128];  // per character (0 Dante, 1 Nero): body, head, hair, coat ("" = the player's own)

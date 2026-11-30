@@ -9,6 +9,9 @@
 #include "../sdk/sUnit.hpp"
 #include "../sdk/TestSwitch.hpp"
 #include "../dev/model_ext/ModelExtension.hpp"
+#include "../dev/motion_blur/MotionBlur.hpp"
+#include "../dev/postfx/PostFX.hpp"
+#include "../dev/postfx/Tags.hpp"
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -39,6 +42,12 @@ float rim_reach      = 0.35f;
 float opacity        = 1.0f;
 bool  keep_mask      = false;
 bool  through_walls  = false;
+bool  smear          = true;
+bool  streak         = true;
+float streak_opacity = 0.5f;
+float streak_length  = 8.0f;
+bool  cycle          = false;
+float cycle_speed    = 1.2f;
 
 bool  use_model_paths = false;
 char  model_paths[2][4][128] = {
@@ -50,6 +59,15 @@ char  model_paths[2][4][128] = {
 namespace {
 
 template <class T> inline T& at(uintptr_t base, uintptr_t off) { return *reinterpret_cast<T*>(base + off); }
+constexpr float kSmearFrames = 4.0f;   // the smear's length in frames of the player's movement
+
+// ---- Smear -------------------------------------------------------------------------------------------------------
+// The game's object motion blur (MotionBlur, Vibed\DXVK\README.md "The game's own motion blur"): units with trans
+// mode bit 0x20 are drawn again into its velocity map from their mWmat and mPrevWmat. A copy stands still, so its
+// mPrevWmat is set at each draw to its mWmat moved back by the player's velocity when it was left x kSmearFrames
+// (x its strength, so the streak fades with it), and the blur stretches it along the way he was going.
+constexpr uint32_t kTransMotionBlur = 0x200000;   // cUnit flags bits 16-23 = trans mode; 0x20 = cTrans MOTIONBLUR
+constexpr float    kSmearMax        = 120.0f;     // cm at most
 
 // ---- Game addresses ----------------------------------------------------------------------------------------------
 constexpr uintptr_t kPlayerId       = 0x1494;           // uPlayer::mPlayerID: 0 Dante, 1 Nero
@@ -63,14 +81,27 @@ constexpr uintptr_t kPartModels[3]  = { 0x3270, 0x4340, 0x52C0 };   // uPlayerNe
 constexpr int       kPartJoint[3]   = { 4, 4, 2 };      // the copy's joint each part hangs from
 
 // ---- The glow's textures (rim_glow: the shared black / white, our cube) -------------------------------------------
-rim_glow::Cube g_cube;
+rim_glow::Cube g_cubes[kPoolMax];   // each copy's glow colour (its pool slot's): rim_color, or its hue with the colour cycle
+float g_hue = 0.0f;                  // the colour cycle's hue now (0-1), game thread
+
+void hue_rgb(float h, float out[3]) {
+    for (int i = 0; i < 3; ++i) {
+        const float k = std::fabs(std::fmod(h + (i == 0 ? 0.0f : i == 1 ? 2.0f / 3.0f : 1.0f / 3.0f), 1.0f) * 6.0f - 3.0f);
+        out[i] = std::clamp(k - 1.0f, 0.0f, 1.0f);
+    }
+}
 
 // Render thread (on_frame): the textures once the game's system textures exist, then the cube's colour as it changes.
 void update_textures() {
-    if (rim_glow::update_base()) g_cube.update(rim_color);
+    if (rim_glow::update_base()) g_cubes[0].update(rim_color);   // (the others with the pool, in on_frame)
 }
 
-bool textures_ready() { return rim_glow::base_ready() && g_cube.ready(); }
+bool textures_ready() {
+    if (!rim_glow::base_ready()) return false;
+    for (const rim_glow::Cube& c : g_cubes)
+        if (!c.ready()) return false;
+    return true;
+}
 
 // ---- Replacement models -------------------------------------------------------------------------------------------
 struct Loaded { char path[128]; void* res; };
@@ -132,6 +163,9 @@ struct Clone : CustomUnit<Clone> {
     int pool_index = 0;
     bool active = false;
     float age = 0.0f;
+    float smear_vec[3] = {};        // cm: where the copy "was" a frame ago, back along the player's way (at full strength)
+    float hue = 0.0f;               // the colour cycle's hue when it was left
+    float strength = 0.0f;          // the last apply()'s
 
     explicit Clone(int index) : pool_index(index) {
         for (int i = 0; i < kParts; ++i) {
@@ -201,7 +235,7 @@ struct Clone : CustomUnit<Clone> {
 
     // Plain: alpha blended, no depth write. Glow: additive transparent mode, black albedo, the rim cube (and a white
     // mask), a permutation with the specular term, the fresnel turned into a rim.
-    static void set_look(ModelSlot& s, Look want) {
+    static void set_look(ModelSlot& s, Look want, rim_glow::Cube* cube) {
         if (s.look == want && s.key == setup_key(want)) return;
         restore(s);
         const uDevil4Model* m = s.m;
@@ -218,7 +252,7 @@ struct Clone : CustomUnit<Clone> {
             if (!mat || !rim_glow::is_standard(mat)) continue;
             Saved& v = s.saved[s.saved_num++];
             v = rim_glow::save(mat);
-            rim_glow::put_look(v, want == LOOK_GLOW, &g_cube, keep_mask, through_walls);
+            rim_glow::put_look(v, want == LOOK_GLOW, cube, keep_mask, through_walls);
         }
         s.look = want;
         s.key = setup_key(want);
@@ -246,7 +280,9 @@ struct Clone : CustomUnit<Clone> {
                 m->Render.mPriorityBias = -100;
             }
         }
-        set_look(s, want);
+        set_look(s, want, &g_cubes[pool_index >= 0 && pool_index < kPoolMax ? pool_index : 0]);
+        if (smear) at<uint32_t>((uintptr_t)m, 0x04) |= kTransMotionBlur;
+        else at<uint32_t>((uintptr_t)m, 0x04) &= ~kTransMotionBlur;
         const uint32_t n = std::min(src->mJointNum, m->mJointNum);
         for (uint32_t i = 0; i < n; ++i) m->mpJoint[i].mWmat = src->mpJoint[i].mWmat;
         if (k >= kFixed) {                  // an attachment's copy hangs from nothing: its place as the source's now
@@ -257,8 +293,12 @@ struct Clone : CustomUnit<Clone> {
         return true;
     }
 
-    void activate(uintptr_t pl) {
+    void activate(uintptr_t pl, const float vel[3]) {
         const int character = at<uint32_t>(pl, kPlayerId) == 1 ? 1 : 0;
+        float len = std::sqrt(vel[0] * vel[0] + vel[1] * vel[1] + vel[2] * vel[2]) * kSmearFrames;
+        const float fit = len > kSmearMax ? kSmearMax / len : 1.0f;
+        for (int i = 0; i < 3; ++i) smear_vec[i] = vel[i] * kSmearFrames * fit;
+        hue = g_hue;
         const Look want = (glow && textures_ready()) ? LOOK_GLOW : LOOK_PLAIN;
         auto* body = (uDevil4Model*)pl;
         mPos = body->mPos;
@@ -288,6 +328,7 @@ struct Clone : CustomUnit<Clone> {
 
     // The look's live values (the GUI can change them while copies are out) at `strength` (1 full, 0 gone).
     void apply(float strength) {
+        this->strength = strength;
         const float a = std::clamp(opacity * strength, 0.0f, 1.0f);
         for (int k = 0; k < slot_num; ++k) {
             const ModelSlot& s = slots[k];
@@ -304,6 +345,7 @@ struct Clone : CustomUnit<Clone> {
         const float hold = std::max(hold_frames, 0.0f), fade = std::max(fade_frames, 0.0f);
         if (age >= hold + fade) { hide(); return; }
         apply(age <= hold || fade <= 0.0f ? 1.0f : 1.0f - (age - hold) / fade);
+        if (smear) motion_blur::request_object_pass();
         if (slots[kParts].on) custom_utils::updateWmat(&parts[kParts - 1]);
     }
 
@@ -313,7 +355,14 @@ struct Clone : CustomUnit<Clone> {
         if (!context || !at<uint8_t>(context, 0x1FC)) return;
         for (int k = 0; k < slot_num; ++k) {
             uDevil4Model* m = slots[k].m;
-            if (slots[k].on && m->mpRModel && m->flags.bits.mTransMode) uactor_sdk::render_call(m, trans);
+            if (!slots[k].on || !m->mpRModel || !m->flags.bits.mTransMode) continue;
+            if (smear) {   // where it "was" last frame, for the velocity pass (any pass may read it: set before each)
+                m->mPrevWmat = m->mWmat;
+                m->mPrevWmat.m4.x -= smear_vec[0] * strength;
+                m->mPrevWmat.m4.y -= smear_vec[1] * strength;
+                m->mPrevWmat.m4.z -= smear_vec[2] * strength;
+            }
+            uactor_sdk::render_call(m, trans);
         }
     }
 
@@ -354,6 +403,7 @@ struct Trail {
     uintptr_t player = 0;
     float timer = 0.0f;
     float last_pos[3] = {};
+    float vel[3] = {};          // cm per frame at his last tick (the smear's way)
 };
 Trail g_trails[kPlayers];
 std::atomic<bool> g_trail_request[kPlayers] = {};   // a mod's move asked for this player's trail since his last tick
@@ -396,6 +446,7 @@ void tick(uintptr_t pl) {
         g_active = 0;
         for (int i = 0; i < size; ++i) if (g_pool[i] && g_pool[i]->active) ++g_active;
         if (g_spawn_request.exchange(false)) spawn(pl);
+        g_hue = std::fmod(g_hue + cycle_speed * std::max(at<float>(pl, 0x10), 0.0f) / 60.0f, 1.0f);   // (dt in frames)
     }
 
     // the gates: any one that is on and open leaves copies
@@ -404,6 +455,9 @@ void tick(uintptr_t pl) {
     const float* pos = &at<float>(pl, 0x30);   // uCoord::mPos
     const float d[3] = { pos[0] - t.last_pos[0], pos[1] - t.last_pos[1], pos[2] - t.last_pos[2] };
     const float speed = (t.player == pl && dt > 0.0f) ? std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]) / dt : 0.0f;
+    for (int i = 0; i < 3; ++i) t.vel[i] = (t.player == pl && dt > 0.0f) ? d[i] / dt : 0.0f;
+    float prev[3];
+    std::memcpy(prev, t.last_pos, sizeof prev);
     std::memcpy(t.last_pos, pos, sizeof t.last_pos);
     t.player = pl;
     const float inertia = at<float>(pl, kMoveVel);
@@ -415,13 +469,32 @@ void tick(uintptr_t pl) {
         g_dodging = dodge;
         g_requested = requested;
     }
-    if (!trail) return;
-    t.timer -= dt;
     // the movement gates stay shut while he reels from a hit: a player knocked across the room (another player's combo in
     // co-op) read as fast and left copies where he had been, taking pool copies from the attacker's trail
     const bool hit = at<uint32_t>(pl, kActionNo) == kActionDamage;
     const bool moving = !hit && ((gate_inertia && inertia > trail_speed) || (gate_velocity && speed > velocity_speed));
     const bool open = moving || dodge || requested;
+    // the streak follows the same gates, every frame they're open: the IDs of the models a copy would take (the body, the
+    // parts, what ModelExtension attaches to them and to those; none it hides)
+    if (trail && streak && open) {
+        uint8_t ids[post_fx::streak::kMaxIds];
+        int n = 0;
+        std::vector<uintptr_t> models = { pl };
+        for (uintptr_t off : kPartModels) models.push_back(pl + off);
+        for (size_t o = 0; o < models.size() && models.size() < 32; ++o)
+            for (uintptr_t a : model_extension::attachments_of(models[o]))
+                if (std::find(models.begin(), models.end(), a) == models.end()) models.push_back(a);
+        for (uintptr_t m : models) {
+            if (n >= post_fx::streak::kMaxIds) break;
+            if (model_extension::hidden(m)) continue;
+            if (const uint8_t id = tags::id_of(m)) ids[n++] = id;
+        }
+        post_fx::streak::emit(idx, ids, n, pos, prev);
+    } else {
+        post_fx::streak::emit(idx, nullptr, 0);
+    }
+    if (!trail) return;
+    t.timer -= dt;
     if (open && t.timer <= 0.0f) {
         spawn(pl);
         t.timer = trail_interval;
@@ -459,7 +532,9 @@ bool spawn(uintptr_t pl) {
         if (!pick) return false;
         ++g_reused_busy;
     }
-    pick->activate(pl);
+    const int idx = player_info::index_of(pl);
+    static const float still[3] = {};
+    pick->activate(pl, (idx >= 0 && idx < kPlayers && g_trails[idx].player == pl) ? g_trails[idx].vel : still);
     ++g_spawns;
     return true;
 }
@@ -483,6 +558,13 @@ std::optional<std::string> AfterImage::on_initialize() {
 
 void AfterImage::on_frame(fmilliseconds& dt) {
     update_textures();
+    if (rim_glow::base_ready())    // each copy's glow colour: rim_color, or with the colour cycle its hue
+        for (int i = 0; i < kPoolMax; ++i) {
+            float rgb[3] = { rim_color[0], rim_color[1], rim_color[2] };
+            if (cycle && g_pool[i]) hue_rgb(g_pool[i]->hue, rgb);
+            g_cubes[i].update(rgb);
+        }
+    post_fx::streak::set(trail && streak, streak_opacity, streak_length, rim_color, cycle, g_hue);
 }
 
 void AfterImage::on_gui_frame(int display) {
@@ -561,6 +643,33 @@ void AfterImage::on_gui_frame(int display) {
     ImGui::SameLine();
     help_marker(_("The glow follows the model's shine map, so it shows the clothes' and skin's detail instead of an even "
                   "colour."));
+    ImGui::Checkbox(_("Smear"), &smear);
+    ImGui::SameLine();
+    help_marker(_("Each copy streaks along the way the player was moving when it was left, fading with it (the game's own "
+                  "object motion blur, kept running while copies are out)."));
+    ImGui::Checkbox(_("Streak"), &streak);
+    ImGui::SameLine();
+    help_marker(_("A solid glowing streak of the player, in the glow colour, left behind every frame the trail's gates are "
+                  "open, fading. Worked out on screen from the frame's depth (needs the object IDs, on by default)."));
+    if (streak) {
+        ImGui::Indent();
+        ImGui::SliderFloat(_("Streak opacity"), &streak_opacity, 0.0f, 1.0f, "%.2f");
+        ImGui::SameLine();
+        help_marker(_("How much the streak covers what is behind it where it starts (it fades from there)."));
+        ImGui::SliderFloat(_("Streak length"), &streak_length, 2.0f, 40.0f, "%.0f frames");
+        ImGui::SameLine();
+        help_marker(_("Frames the streak takes to fade."));
+        ImGui::Unindent();
+    }
+    ImGui::Checkbox(_("Colour cycle"), &cycle);
+    ImGui::SameLine();
+    help_marker(_("Sandevistan colours: the glow runs round the colour wheel over time, so each copy, and each part of the "
+                  "streak, keeps the colour of the moment it was left (instead of the glow colour)."));
+    if (cycle) {
+        ImGui::Indent();
+        ImGui::SliderFloat(_("Cycle speed"), &cycle_speed, 0.1f, 4.0f, "%.1f turns / s");
+        ImGui::Unindent();
+    }
     ImGui::Checkbox(_("Draw through walls"), &through_walls);
     ImGui::SameLine();
     help_marker(_("Copies are drawn over whatever stands in front of them."));
@@ -594,6 +703,12 @@ void AfterImage::on_gui_frame(int display) {
 
 void AfterImage::on_config_load(const utility::Config& cfg) {
     trail          = cfg.get<bool>("after_image_trail").value_or(trail);
+    smear          = cfg.get<bool>("after_image_smear").value_or(smear);
+    streak         = cfg.get<bool>("after_image_streak").value_or(streak);
+    cycle          = cfg.get<bool>("after_image_cycle").value_or(cycle);
+    cycle_speed    = std::clamp(cfg.get<float>("after_image_cycle_speed").value_or(cycle_speed), 0.1f, 4.0f);
+    streak_opacity = std::clamp(cfg.get<float>("after_image_streak_opacity").value_or(streak_opacity), 0.0f, 1.0f);
+    streak_length  = cfg.get<float>("after_image_streak_length").value_or(streak_length);
     gate_inertia   = cfg.get<bool>("after_image_gate_inertia").value_or(gate_inertia);
     trail_speed    = cfg.get<float>("after_image_trail_speed").value_or(trail_speed);
     gate_velocity  = cfg.get<bool>("after_image_gate_speed").value_or(gate_velocity);
@@ -623,6 +738,12 @@ void AfterImage::on_config_load(const utility::Config& cfg) {
 
 void AfterImage::on_config_save(utility::Config& cfg) {
     cfg.set<bool>("after_image_trail", trail);
+    cfg.set<bool>("after_image_smear", smear);
+    cfg.set<bool>("after_image_streak", streak);
+    cfg.set<bool>("after_image_cycle", cycle);
+    cfg.set<float>("after_image_cycle_speed", cycle_speed);
+    cfg.set<float>("after_image_streak_opacity", streak_opacity);
+    cfg.set<float>("after_image_streak_length", streak_length);
     cfg.set<bool>("after_image_gate_inertia", gate_inertia);
     cfg.set<float>("after_image_trail_speed", trail_speed);
     cfg.set<bool>("after_image_gate_speed", gate_velocity);

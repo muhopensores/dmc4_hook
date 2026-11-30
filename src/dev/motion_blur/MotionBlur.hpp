@@ -7,6 +7,12 @@
 // from each model's previous world matrix) that only the m02_101s cutscene uses. This keeps one filter of ours alive in
 // gameplay rooms (none while the room or a cutscene has its own) and gives players and enemies the object bit. The values
 // are the filter's own defaults. Findings: Vibed\DXVK\README.md "The game's own motion blur".
+namespace motion_blur {
+// Keeps the filter up with its object pass for the next few frames whatever the switches say (the camera part stays as
+// the user set it): AfterImage's smear asks for it every frame copies are out. Game thread.
+void request_object_pass();
+} // namespace motion_blur
+
 class MotionBlur : public Mod {
 public:
     MotionBlur() = default;

@@ -50,6 +50,17 @@ struct Status {
     int         width = 0, height = 0;
 };
 Status status();
+// AfterImage's streak (its settings and gates are AfterImage's; PostFX draws it): a solid glowing streak of the players
+// while their trail gates are open, from their models' object IDs in the frame's depth, carried with the camera, fading.
+namespace streak {
+// cycle: the Sandevistan look (each part of the streak the hue of when it was laid: hue now, 0-1) instead of rgb
+void set(bool on, float opacity, float length_frames, const float rgb[3], bool cycle = false, float hue = 0.0f);
+// the player's trail is open this tick, with the object IDs of his models (body, parts, ModelExtension attachments; at
+// most kMaxIds), or closed (n = 0). Game thread.
+constexpr int kMaxIds = 8;
+// pos / prev_pos: his position this tick and the last (game cm): the streak fills what his silhouette swept over between
+void emit(int player_index, const uint8_t* ids, int n, const float pos[3] = nullptr, const float prev_pos[3] = nullptr);
+} // namespace streak
 
 // The world point under a pixel, from the frame's depth texture (the object picker's first half; Vibed\PostFX\README.md
 // "Object picker"). x, y are back-buffer pixels. The next frame's post pass (render thread) reads that one depth texel

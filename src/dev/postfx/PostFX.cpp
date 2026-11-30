@@ -9,6 +9,7 @@
 #include "../../ModFramework.hpp"
 #include "../shader_file.hpp"
 #include "../../sdk/Cam.hpp"
+#include "../../sdk/Players.hpp"
 #include <spdlog/spdlog.h>
 #include <d3d9.h>
 #include <algorithm>
@@ -68,6 +69,7 @@ D3DCompileFn compiler() {
 std::mutex             g_mutex;
 std::vector<uint8_t>   g_code_ao, g_code_blur, g_code_outline, g_code_contact, g_code_fxaa, g_code_highlight;   // guarded by g_mutex
 std::vector<uint8_t>   g_code_temporal, g_code_apply;   // guarded by g_mutex
+std::vector<uint8_t>   g_code_echo_update, g_code_echo_apply;   // guarded by g_mutex
 std::string            g_error;                  // guarded by g_mutex
 int                    g_code_generation = 0;    // guarded by g_mutex: bumped by each finished compile
 bool                   g_from_file = false;      // guarded by g_mutex
@@ -116,12 +118,14 @@ void start_compile() {
     std::thread([fn] {
         bool from_file = false;
         const std::string src = read_source(from_file);
-        std::vector<uint8_t> ao, blur, outline, contact, fxaa, highlight, temporal, apply;
+        std::vector<uint8_t> ao, blur, outline, contact, fxaa, highlight, temporal, apply, echo_update, echo_apply;
         std::string error;
         const bool ok = compile_one(fn, src, "ps_ao", ao, error) && compile_one(fn, src, "ps_blur", blur, error) &&
                         compile_one(fn, src, "ps_outline", outline, error) && compile_one(fn, src, "ps_contact", contact, error) &&
                         compile_one(fn, src, "ps_fxaa", fxaa, error) && compile_one(fn, src, "ps_highlight", highlight, error) &&
-                        compile_one(fn, src, "ps_temporal", temporal, error) && compile_one(fn, src, "ps_apply", apply, error);
+                        compile_one(fn, src, "ps_temporal", temporal, error) && compile_one(fn, src, "ps_apply", apply, error) &&
+                        compile_one(fn, src, "ps_echo_update", echo_update, error) &&
+                        compile_one(fn, src, "ps_echo_apply", echo_apply, error);
         {
             std::lock_guard lock(g_mutex);
             g_from_file = from_file;
@@ -135,6 +139,8 @@ void start_compile() {
                 g_code_highlight = std::move(highlight);
                 g_code_temporal = std::move(temporal);
                 g_code_apply = std::move(apply);
+                g_code_echo_update = std::move(echo_update);
+                g_code_echo_apply = std::move(echo_apply);
                 ++g_code_generation;
             }
         }
@@ -153,6 +159,25 @@ IDirect3DPixelShader9* g_ps_fxaa = nullptr;
 IDirect3DPixelShader9* g_ps_highlight = nullptr;
 IDirect3DPixelShader9* g_ps_temporal = nullptr;
 IDirect3DPixelShader9* g_ps_apply = nullptr;
+IDirect3DPixelShader9* g_ps_echo_update = nullptr;
+IDirect3DPixelShader9* g_ps_echo_apply = nullptr;
+// the streak: two echo targets in turn (r strength, g distance, b hue), last frame's view-projection
+IDirect3DTexture9*     g_echo[2] = {};          // D3DPOOL_DEFAULT A16B16G16R16F
+UINT                   g_echo_w = 0, g_echo_h = 0;
+struct StreakSettings {
+    bool on = false;
+    float opacity = 0.5f, length = 8.0f, rgb[3] = { 0.35f, 0.6f, 1.0f };
+    bool cycle = false;
+    float hue = 0.0f;
+};
+StreakSettings         g_streak;                // from AfterImage, every frame (read by the render thread)
+std::mutex             g_streak_mutex;
+uint8_t                g_streak_ids[4][streak::kMaxIds] = {};   // guarded: each player's models' IDs while his trail is open
+float                  g_streak_pos[4][2][3] = {};              // guarded: each player's position now and the tick before
+int                    g_echo_cur = 0;
+bool                   g_echo_valid = false;
+float                  g_echo_prev_vp[16] = {};
+uint32_t               g_echo_frame = 0;
 // temporal AO: the blurred AO, two results (r AO, g distance) used in turn, last frame's view-projection
 IDirect3DTexture9*     g_ao_blur = nullptr;     // D3DPOOL_DEFAULT: released on reset
 IDirect3DTexture9*     g_ao_hist[2] = {};       // D3DPOOL_DEFAULT G16R16F
@@ -207,6 +232,10 @@ template <class T> void release(T*& p) {
 }
 
 void release_device_objects() {
+    release(g_echo[0]);
+    release(g_echo[1]);
+    g_echo_w = g_echo_h = 0;
+    g_echo_valid = false;
     release(g_ao_target);
     release(g_ao_blur);
     release(g_ao_hist[0]);
@@ -222,7 +251,10 @@ void release_device_objects() {
 bool ensure_shaders(IDirect3DDevice9* dev) {
     std::lock_guard lock(g_mutex);
     if (g_code_generation == g_ps_generation) return g_ps_ao && g_ps_blur && g_ps_outline && g_ps_contact && g_ps_fxaa &&
-                                                       g_ps_highlight && g_ps_temporal && g_ps_apply;
+                                                       g_ps_highlight && g_ps_temporal && g_ps_apply && g_ps_echo_update &&
+                                                       g_ps_echo_apply;
+    release(g_ps_echo_update);
+    release(g_ps_echo_apply);
     release(g_ps_temporal);
     release(g_ps_apply);
     release(g_ps_ao);
@@ -233,7 +265,8 @@ bool ensure_shaders(IDirect3DDevice9* dev) {
     release(g_ps_highlight);
     g_ps_generation = g_code_generation;
     if (g_code_ao.empty() || g_code_blur.empty() || g_code_outline.empty() || g_code_contact.empty() ||
-        g_code_fxaa.empty() || g_code_highlight.empty() || g_code_temporal.empty() || g_code_apply.empty())
+        g_code_fxaa.empty() || g_code_highlight.empty() || g_code_temporal.empty() || g_code_apply.empty() ||
+        g_code_echo_update.empty() || g_code_echo_apply.empty())
         return false;
     if (FAILED(dev->CreatePixelShader(reinterpret_cast<const DWORD*>(g_code_ao.data()), &g_ps_ao)) ||
         FAILED(dev->CreatePixelShader(reinterpret_cast<const DWORD*>(g_code_blur.data()), &g_ps_blur)) ||
@@ -242,7 +275,11 @@ bool ensure_shaders(IDirect3DDevice9* dev) {
         FAILED(dev->CreatePixelShader(reinterpret_cast<const DWORD*>(g_code_fxaa.data()), &g_ps_fxaa)) ||
         FAILED(dev->CreatePixelShader(reinterpret_cast<const DWORD*>(g_code_highlight.data()), &g_ps_highlight)) ||
         FAILED(dev->CreatePixelShader(reinterpret_cast<const DWORD*>(g_code_temporal.data()), &g_ps_temporal)) ||
-        FAILED(dev->CreatePixelShader(reinterpret_cast<const DWORD*>(g_code_apply.data()), &g_ps_apply))) {
+        FAILED(dev->CreatePixelShader(reinterpret_cast<const DWORD*>(g_code_apply.data()), &g_ps_apply)) ||
+        FAILED(dev->CreatePixelShader(reinterpret_cast<const DWORD*>(g_code_echo_update.data()), &g_ps_echo_update)) ||
+        FAILED(dev->CreatePixelShader(reinterpret_cast<const DWORD*>(g_code_echo_apply.data()), &g_ps_echo_apply))) {
+        release(g_ps_echo_update);
+        release(g_ps_echo_apply);
         release(g_ps_temporal);
         release(g_ps_apply);
         release(g_ps_ao);
@@ -276,6 +313,23 @@ bool ensure_target(IDirect3DDevice9* dev, UINT w, UINT h) {
     }
     g_ao_w = w;
     g_ao_h = h;
+    return true;
+}
+
+// motion echoes' targets at the depth texture's size
+bool ensure_echo(IDirect3DDevice9* dev, const D3DSURFACE_DESC& d) {
+    if (g_echo[0] && g_echo[1] && g_echo_w == d.Width && g_echo_h == d.Height) return true;
+    release(g_echo[0]);
+    release(g_echo[1]);
+    g_echo_valid = false;
+    if (FAILED(dev->CreateTexture(d.Width, d.Height, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A16B16G16R16F, D3DPOOL_DEFAULT, &g_echo[0], nullptr)) ||
+        FAILED(dev->CreateTexture(d.Width, d.Height, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A16B16G16R16F, D3DPOOL_DEFAULT, &g_echo[1], nullptr))) {
+        release(g_echo[0]);
+        release(g_echo[1]);
+        return false;
+    }
+    g_echo_w = d.Width;
+    g_echo_h = d.Height;
     return true;
 }
 
@@ -439,7 +493,7 @@ void draw_post() {
         D3DSURFACE_DESC pd;
         if (SUCCEEDED(depth->GetLevelDesc(0, &pd))) service_pick(dev, depth, pd, reinterpret_cast<const sCamera*>(camera));
     }
-    if (!(settings.ao || outlines_on() || settings.contact || settings.aa || highlight_on())) return;   // only a pick this frame
+    if (!(settings.ao || outlines_on() || settings.contact || settings.aa || highlight_on() || g_streak.on)) return;   // only a pick this frame
     g_diag.stage = 4;
     if (!ensure_shaders(dev)) return;
     g_diag.stage = 5;
@@ -463,12 +517,13 @@ void draw_post() {
     const float c3[4] = { settings.ao_radius, settings.ao_strength, 0.03f, 4000.0f };  // radius, strength, bias, fade start (cm)
     // temporal AO: this frame's view-projection (the last opaque draw's gXfViewProj, c0-c3, as Grass reads it)
     float vp[16], inv_vp[16];
+    const bool have_vp = SUCCEEDED(dev->GetVertexShaderConstantF(0, vp, 4)) && (vp[12] != 0.0f || vp[13] != 0.0f || vp[14] != 0.0f) &&
+                         invert4(vp, inv_vp);
     const bool temporal = settings.ao && settings.ao_temporal && g_ao_blur && g_ao_hist[0] && g_ao_hist[1] && settings.ao_view != 2 &&
-                          SUCCEEDED(dev->GetVertexShaderConstantF(0, vp, 4)) && (vp[12] != 0.0f || vp[13] != 0.0f || vp[14] != 0.0f) &&
-                          invert4(vp, inv_vp);
+                          have_vp;
     if (!temporal) g_hist_valid = false;
     const float c4[4] = { 6000.0f, 0.08f, static_cast<float>(settings.ao_view),   // fade end (cm), max screen radius (uv), view,
-                          0.0f };   // (the samples don't turn per frame: that flickered with the camera still, 2026-11-30)
+                          temporal ? static_cast<float>(g_ao_frame++ % 16) : 0.0f };   // the frame: the samples turn (temporal)
     // outline: the neighbour offset in px (the width is per 1080 lines), silhouette / crease thresholds from Detail
     const float detail = std::clamp(settings.outline_detail, 0.0f, 1.0f);
     const float c5[4] = { (std::max)(1.0f, settings.outline_width * fh / 1080.0f), 0.05f,
@@ -574,7 +629,8 @@ void draw_post() {
             dev->SetSamplerState(3, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP);
             dev->SetSamplerState(3, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP);
             dev->SetSamplerState(3, D3DSAMP_SRGBTEXTURE, FALSE);
-            const float c20[4] = { g_hist_valid ? 0.2f : 1.0f, 0.04f, 0.0f, 0.0f };   // this frame's weight, distance tolerance
+            // this frame's weight at rest / moving 2 px or more, the distance tolerance
+            const float c20[4] = { g_hist_valid ? 0.05f : 1.0f, 0.04f, 0.25f, 2.0f };
             dev->SetPixelShaderConstantF(12, inv_vp, 4);
             dev->SetPixelShaderConstantF(16, g_prev_vp, 4);
             dev->SetPixelShaderConstantF(20, c20, 1);
@@ -600,6 +656,95 @@ void draw_post() {
         dev->SetPixelShader(g_ps_blur);
         draw_fullscreen(dev, desc.Width, desc.Height);
         }
+    }
+
+    // AfterImage's streak: the models of the players whose trail is open (their object IDs in the depth) kept in the
+    // echo target every frame, carried with the camera and faded, added as a solid glow where it stands in front of what
+    // is there now
+    const StreakSettings streak = g_streak;
+    if (streak.on && have_vp && tags::enabled && ensure_echo(dev, desc)) {
+        // per player: his models' IDs (8 a player, 2 registers) and where his silhouette was last tick relative to now on
+        // screen (his position then and now, both seen with this frame's camera)
+        float ids[4 * streak::kMaxIds] = {};
+        float sweep[4][4] = {};
+        int n = 0;
+        {
+            std::lock_guard lock(g_streak_mutex);
+            auto to_uv = [&](const float p[3], float uv[2]) {
+                const float q[4] = { p[0], p[1] + 100.0f, p[2], 1.0f };   // about his middle
+                float c[4];
+                for (int r = 0; r < 4; ++r) c[r] = q[0] * vp[r * 4] + q[1] * vp[r * 4 + 1] + q[2] * vp[r * 4 + 2] + q[3] * vp[r * 4 + 3];
+                if (c[3] <= 1.0f) return false;
+                uv[0] = c[0] / c[3] * 0.5f + 0.5f;
+                uv[1] = 0.5f - c[1] / c[3] * 0.5f;
+                return true;
+            };
+            for (int i = 0; i < 4; ++i) {
+                bool any = false;
+                for (int k = 0; k < streak::kMaxIds; ++k)
+                    if (g_streak_ids[i][k]) { ids[i * streak::kMaxIds + k] = g_streak_ids[i][k] / 255.0f; any = true; ++n; }
+                if (!any) continue;
+                float now[2], before[2];
+                if (to_uv(g_streak_pos[i][0], now) && to_uv(g_streak_pos[i][1], before)) {
+                    const float dx = before[0] - now[0], dy = before[1] - now[1];
+                    if (dx * dx + dy * dy < 0.09f) { sweep[i][0] = dx; sweep[i][1] = dy; }   // (a warp: no sweep)
+                }
+                sweep[i][2] = 1.0f;
+            }
+        }
+        const float c41[4] = { streak.cycle ? 1.0f : 0.0f, streak.hue, 0.0f, 0.0f };
+        dev->SetPixelShaderConstantF(37, &sweep[0][0], 4);
+        dev->SetPixelShaderConstantF(41, c41, 1);
+        if (g_echo_valid) {
+            const int cur = g_echo_cur, prev = cur ^ 1;
+            const float len = (std::max)(streak.length, 1.0f);
+            const float c22[4] = { std::pow(0.05f, 1.0f / len), 0.0f, 4000.0f, streak.opacity };   // no outline
+            const float c23[4] = { streak.rgb[0], streak.rgb[1], streak.rgb[2], 1.0f };                // all fill
+            const float c28[4] = { n > 0 ? 1.0f : 0.0f, 0, 0, 0 };
+            dev->SetPixelShaderConstantF(29, ids, streak::kMaxIds);
+            dev->SetPixelShaderConstantF(12, inv_vp, 4);
+            dev->SetPixelShaderConstantF(22, c22, 1);
+            dev->SetPixelShaderConstantF(23, c23, 1);
+            dev->SetPixelShaderConstantF(24, g_echo_prev_vp, 4);
+            dev->SetPixelShaderConstantF(28, c28, 1);
+            IDirect3DSurface9* s = nullptr;
+            g_echo[cur]->GetSurfaceLevel(0, &s);
+            dev->SetRenderTarget(0, s);
+            release(s);
+            dev->SetDepthStencilSurface(nullptr);
+            dev->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
+            dev->SetRenderState(D3DRS_COLORWRITEENABLE, 0xF);
+            set_point_clamp(dev, 5, g_echo[prev]);
+            dev->SetPixelShader(g_ps_echo_update);
+            draw_fullscreen(dev, desc.Width, desc.Height);
+
+            dev->SetRenderTarget(0, scene);
+            set_point_clamp(dev, 5, g_echo[cur]);
+            dev->SetRenderState(D3DRS_ALPHABLENDENABLE, TRUE);
+            dev->SetRenderState(D3DRS_BLENDOP, D3DBLENDOP_ADD);
+            dev->SetRenderState(D3DRS_SRCBLEND, D3DBLEND_SRCALPHA);   // the glow colour over the scene at the streak's opacity
+            dev->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA);
+            dev->SetRenderState(D3DRS_COLORWRITEENABLE, D3DCOLORWRITEENABLE_RED | D3DCOLORWRITEENABLE_GREEN | D3DCOLORWRITEENABLE_BLUE);
+            dev->SetPixelShader(g_ps_echo_apply);
+            draw_fullscreen(dev, desc.Width, desc.Height);
+            dev->SetTexture(5, nullptr);
+            // (the passes below multiply: their blend back)
+            dev->SetRenderState(D3DRS_SRCBLEND, D3DBLEND_ZERO);
+            dev->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_SRCCOLOR);
+            g_echo_cur = prev;
+        } else {   // the first frame (or after a reset): no echoes yet
+            for (IDirect3DTexture9* t : g_echo) {
+                IDirect3DSurface9* s = nullptr;
+                t->GetSurfaceLevel(0, &s);
+                dev->ColorFill(s, nullptr, D3DCOLOR_ARGB(0, 0, 0, 0));
+                release(s);
+            }
+        }
+        std::memcpy(g_echo_prev_vp, vp, sizeof vp);   // this frame's view-projection for the next
+        g_echo_valid = true;
+        ++g_echo_frame;
+    } else {
+        g_echo_valid = false;
     }
 
     // 3: ink lines, multiplied onto the scene (part of the cel look: only with cel shading on)
@@ -711,7 +856,8 @@ int __stdcall on_tag(const uint32_t* list, uint32_t index, uint32_t count) {
         const uintptr_t render = *reinterpret_cast<uintptr_t*>(kRenderInstance);
         if (render && remix::on_tag(at<void*>(render, kDevice), list, index, count)) return 1;
     }
-    if (g_done || !(settings.ao || outlines_on() || settings.contact || settings.aa || highlight_on() || g_pick_pending)) return 0;
+    if (g_done || !(settings.ao || outlines_on() || settings.contact || settings.aa || highlight_on() || g_streak.on || g_pick_pending))
+        return 0;
     const uint32_t key = list[index * 2 + 1];
     if (((key >> 24) & 0x1F) == kMainScene) {
         ++g_diag.main_tags;
@@ -845,7 +991,8 @@ std::optional<std::string> PostFX::on_initialize() {
 }
 
 void PostFX::on_frame(fmilliseconds& dt) {
-    if ((settings.ao || outlines_on() || settings.contact || settings.aa) && g_want_compile && !g_compiling) start_compile();
+    if ((settings.ao || outlines_on() || settings.contact || settings.aa || g_streak.on) && g_want_compile && !g_compiling)
+        start_compile();
     // the sun for contact shadows: the stage's shadow light (uShadow mInfiniteLightDir +0x40), straight down without one
     {
         const shadows::Status sh = shadows::status();
@@ -931,14 +1078,14 @@ void PostFX::on_gui_frame(int display) {
     ImGui::SameLine();
     help_marker(_("How dark fully hidden corners get. 0 = off."));
     ImGui::SliderFloat(_("Radius"), &settings.ao_radius, 10.0f, 300.0f, "%.0f cm");
-    ImGui::Checkbox(_("Steady over time"), &settings.ao_temporal);
-    ImGui::SameLine();
-    Mod::help_marker(_("Each frame's occlusion is blended with the last frame's at the same spot (moved with the camera), and the "
-                  "samples turn every frame: smoother shading that doesn't crawl as the camera moves. Where something else "
-                  "was there last frame (a character moving, an edge uncovered) only the new frame counts."));
     ImGui::SameLine();
     help_marker(_("How far away a surface still shades another: small = only tight creases, large = broad shading under "
                   "and around objects."));
+    ImGui::Checkbox(_("Steady over time"), &settings.ao_temporal);
+    ImGui::SameLine();
+    help_marker(_("Each frame's occlusion is blended with the last frame's at the same spot (moved with the camera), and the "
+                  "samples turn every frame: smoother shading that doesn't crawl as the camera moves. Where something else "
+                  "was there last frame (a character moving, an edge uncovered) only the new frame counts."));
     const Status st = status();
     if (!st.hooked)
         ImGui::TextColored(ImVec4(1.0f, 0.4f, 0.4f, 1.0f), _("Not hooked (see the log)."));
@@ -951,6 +1098,30 @@ void PostFX::on_gui_frame(int display) {
                             st.from_file ? _(", from the shader file") : "");
     ImGui::PopID();
     ImGui::Unindent(lineIndent);
+}
+
+void post_fx::streak::set(bool on, float opacity, float length_frames, const float rgb[3], bool cycle, float hue) {
+    StreakSettings s;
+    s.on = on;
+    s.opacity = opacity;
+    s.cycle = cycle;
+    s.hue = hue;
+    s.length = length_frames;
+    std::memcpy(s.rgb, rgb, sizeof s.rgb);
+    g_streak = s;
+    if (on && g_want_compile && !g_compiling) start_compile();
+}
+
+void post_fx::streak::emit(int player_index, const uint8_t* ids, int n, const float pos[3], const float prev_pos[3]) {
+    if (player_index < 0 || player_index > 3) return;
+    std::lock_guard lock(g_streak_mutex);
+    for (int k = 0; k < kMaxIds; ++k) g_streak_ids[player_index][k] = (ids && k < n) ? ids[k] : 0;
+    if (pos && prev_pos) {
+        std::memcpy(g_streak_pos[player_index][0], pos, sizeof(float) * 3);
+        std::memcpy(g_streak_pos[player_index][1], prev_pos, sizeof(float) * 3);
+    } else {
+        std::memset(g_streak_pos[player_index], 0, sizeof g_streak_pos[player_index]);
+    }
 }
 
 static void draw_outline_gui() {

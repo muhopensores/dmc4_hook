@@ -31,7 +31,8 @@ float4 gSel     : register(c10);    // the selected object's ID / 255, line widt
 float4 gSelColor: register(c11);    // the highlight's colour
 float4 gInvVP[4] : register(c12);   // temporal: rows of inverse(this frame's view-projection): world = (dot(clip, r0), ...)
 float4 gPrevVP[4]: register(c16);   // temporal: rows of last frame's view-projection
-float4 gTemporal : register(c20);   // temporal: x this frame's weight (1 = no history), y distance tolerance (fraction)
+float4 gTemporal : register(c20);   // temporal: x this frame's weight at rest (1 = no history), y distance tolerance
+                                    // (fraction), z the weight when moving, w the move (px) that gets it
 sampler2D gHist  : register(s3);    // temporal: last frame's result (r AO, g distance in cm), linear, clamp
 sampler2D gScene : register(s2);    // the scene's copy (linear, clamp; ps_fxaa)
 
@@ -137,7 +138,101 @@ float4 ps_temporal(float2 uv : TEXCOORD0) : COLOR0 {
     if (expect < 1.0 || any(puv != saturate(puv))) return float4(cur, d, 0, 1);
     float2 h = tex2Dlod(gHist, float4(puv, 0, 0)).rg;
     if (abs(h.y - expect) > gTemporal.y * expect) return float4(cur, d, 0, 1);   // another surface was there
-    return float4(lerp(h.x, cur, gTemporal.x), d, 0, 1);
+    // a still pixel settles over many frames (the turning samples average out), a moving one follows faster
+    float moved = length((puv - uv) * gScreen.zw);
+    float weight = gTemporal.x >= 1.0 ? 1.0 : lerp(gTemporal.x, gTemporal.z, saturate(moved / gTemporal.w));
+    return float4(lerp(h.x, cur, weight), d, 0, 1);
+}
+
+// ---- motion echoes: the players' outlines left behind while they move fast, glowing and fading ----
+sampler2D gEcho      : register(s5);   // echoes (r strength, g distance in cm, b hue)
+float4 gEchoParam    : register(c22);  // x fade per frame, y the outline's share, z farthest (cm), w opacity
+float4 gEchoTint     : register(c23);  // rgb the glow's colour, a the fill's share
+float4 gEchoPrevVP[4]: register(c24);  // rows of last frame's view-projection
+float4 gEchoEmit     : register(c28);  // x 1 = this frame leaves an echo
+float4 gEchoIds[8]   : register(c29);  // the players' models' object IDs / 255 (0 = none): player i in 2i, 2i + 1
+float4 gEchoSweep[4] : register(c37);  // per player: xy where his silhouette was last tick relative to now (uv), z 1 = on
+float4 gEchoCycle    : register(c41);  // x 1 = the Sandevistan colours, y the hue now
+
+// player i's model at uv (its ID in the depth's blue byte)
+bool is_player_i(float2 uv, int i) {
+    float id = tex2Dlod(gDepth, float4(uv, 0, 0)).b;
+    if (id < 0.5 / 255.0) return false;
+    float4 t = float4(id, id, id, id);
+    return any(abs(gEchoIds[i * 2] - t) < 0.5 / 255.0) || any(abs(gEchoIds[i * 2 + 1] - t) < 0.5 / 255.0);
+}
+
+float3 hue_rgb(float h) {
+    float3 k = abs(frac(h + float3(0.0, 2.0 / 3.0, 1.0 / 3.0)) * 6.0 - 3.0);
+    return saturate(k - 1.0);
+}
+
+// The point at uv, last frame (through the camera alone): its place on screen and its distance then.
+float2 reproject(float2 uv, float z, out float expect) {
+    float4 clip = float4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, min(z, 0.99999), 1.0);
+    float4 w = float4(dot(clip, gInvVP[0]), dot(clip, gInvVP[1]), dot(clip, gInvVP[2]), dot(clip, gInvVP[3]));
+    w /= w.w;
+    float4 pc = float4(dot(w, gEchoPrevVP[0]), dot(w, gEchoPrevVP[1]), dot(w, gEchoPrevVP[2]), dot(w, gEchoPrevVP[3]));
+    expect = abs(pc.w);
+    return float2(pc.x / pc.w * 0.5 + 0.5, 0.5 - pc.y / pc.w * 0.5);
+}
+
+// The echoes, carried with the camera and faded; while a player's trail is open, every pixel his silhouette swept over
+// since the last tick (it covers uv when moved back toward where it was by s of the way), at the strength of s ago, with
+// the hue of now.
+float4 ps_echo_update(float2 uv : TEXCOORD0) : COLOR0 {
+    float z = raw_depth(uv);
+    float expect;
+    float2 puv = reproject(uv, z, expect);
+    float4 old = all(puv == saturate(puv)) ? tex2Dlod(gEcho, float4(puv, 0, 0)) : float4(0, 0, 0, 0);
+    old.r *= gEchoParam.x;
+    if (gEchoEmit.x < 0.5) return old;
+    float best = 2.0, dist = 0.0;
+    for (int i = 0; i < 4; ++i) {
+        if (gEchoSweep[i].z < 0.5) continue;
+        for (int k = 0; k <= 8; ++k) {
+            float s = k / 8.0;
+            float2 q = uv - gEchoSweep[i].xy * s;      // where the silhouette was s ago, moved forward to now
+            if (any(q != saturate(q))) break;
+            if (is_player_i(q, i)) {
+                if (s < best) { best = s; dist = distance_of(raw_depth(q)); }
+                break;
+            }
+        }
+    }
+    if (best > 1.5 || dist > gEchoParam.z) return old;
+    float strength = pow(gEchoParam.x, best);
+    return strength > old.r ? float4(strength, dist, gEchoCycle.y, 0) : old;
+}
+
+// A glowing outline (where the echo's strength drops off toward a neighbour) and a faint fill, added onto the scene
+// where the echo stands in front of what is there now (not over the player himself).
+float4 ps_echo_apply(float2 uv : TEXCOORD0) : COLOR0 {
+    float4 e = tex2Dlod(gEcho, float4(uv, 0, 0));
+    // softened: the strength averaged over 5 x 5 taps 2 px apart (weights 1 2 3 2 1 each way)
+    float soft = 0, wsum = 0, top = 0, hue = e.b;
+    for (int y = -2; y <= 2; ++y)
+        for (int x = -2; x <= 2; ++x) {
+            float w = (3.0 - abs(x)) * (3.0 - abs(y));
+            float4 t = tex2Dlod(gEcho, float4(uv + float2(x, y) * 2.0 * gScreen.xy, 0, 0));
+            soft += t.r * w;
+            wsum += w;
+            if (t.r > top) { top = t.r; hue = t.b; }       // the soft edge takes its colour from the strongest tap
+        }
+    soft /= wsum;
+    if (soft <= 0.002) return 0;
+    if (e.g <= 0.0) e.g = 1e6;   // (outside the streak itself: the soft edge goes over whatever is there)
+    e.r = soft;
+    float z = raw_depth(uv);
+    float d = z >= 0.99999 ? 1e6 : distance_of(z);
+    if (d < e.g * 1.03 + 10.0) return 0;
+    float2 o = 2.0 * gScreen.xy;
+    float n = min(min(tex2Dlod(gEcho, float4(uv + float2(o.x, 0), 0, 0)).r, tex2Dlod(gEcho, float4(uv - float2(o.x, 0), 0, 0)).r),
+                  min(tex2Dlod(gEcho, float4(uv + float2(0, o.y), 0, 0)).r, tex2Dlod(gEcho, float4(uv - float2(0, o.y), 0, 0)).r));
+    float rim = saturate((e.r - n) * 2.0);
+    float cover = saturate((rim * gEchoParam.y + gEchoTint.a * e.r) * gEchoParam.w);
+    float3 colour = gEchoCycle.x > 0.5 ? hue_rgb(hue) : gEchoTint.rgb;
+    return float4(colour, cover);   // blended over the scene at that opacity
 }
 
 float4 ps_apply(float2 uv : TEXCOORD0) : COLOR0 {

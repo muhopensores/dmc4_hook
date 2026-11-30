@@ -22,6 +22,8 @@ uintptr_t g_dti_filter = 0, g_dti_player = 0, g_dti_enemy = 0;
 uintptr_t g_ours = 0;        // our filter unit
 int       g_wait = 0;        // frames before spawning again (a room just loaded)
 bool      g_tagged = false;  // players / enemies carry our object bit
+int       g_requested = 0;   // frames left of a request for the object pass (request_object_pass)
+uintptr_t g_room = 0;        // the room the filter was made in
 
 bool dti_under(uintptr_t dti, uintptr_t target) {
     for (int i = 0; dti && target && i < 16; ++i) {
@@ -69,10 +71,14 @@ void tag_characters(bool on) {
 
 } // namespace
 
+void motion_blur::request_object_pass() { g_requested = 3; }
+
 std::optional<std::string> MotionBlur::on_initialize() { return Mod::on_initialize(); }
 
 void MotionBlur::on_frame(fmilliseconds&) {
-    const bool want = camera_blur || object_blur;
+    const bool requested = g_requested > 0;
+    if (g_requested > 0) --g_requested;
+    const bool want = camera_blur || object_blur || requested;
     if (!g_dti_filter) {
         if (!want) return;
         g_dti_filter = debug_server::mem::find_dti("uMotionBlurFilter");
@@ -89,10 +95,11 @@ void MotionBlur::on_frame(fmilliseconds&) {
     if (!ours_alive) g_ours = 0;
     sArea* area = devil4_sdk::get_sArea();
     const bool in_room = area && area->aRoomPtr && player_info::count() > 0;
+    const uintptr_t room = area ? reinterpret_cast<uintptr_t>(area->aRoomPtr) : 0;
+    if (room != g_room) { g_room = room; g_wait = 30; }   // a room just loaded: give it a moment
     if (!want || !in_room || other) {
         if (g_ours) flags(g_ours) &= ~kDrawBit;   // (kept: a room change removes it with the room's units)
         if (g_tagged) { tag_characters(false); g_tagged = false; }
-        g_wait = 30;
         return;
     }
     if (!g_ours) {
@@ -102,7 +109,7 @@ void MotionBlur::on_frame(fmilliseconds&) {
     }
     flags(g_ours) |= kDrawBit;
     *reinterpret_cast<uint8_t*>(g_ours + kDisableCamera) = camera_blur ? 0 : 1;
-    *reinterpret_cast<uint8_t*>(g_ours + kStretchBlur) = object_blur ? 1 : 0;
+    *reinterpret_cast<uint8_t*>(g_ours + kStretchBlur) = (object_blur || requested) ? 1 : 0;
     if (object_blur) { tag_characters(true); g_tagged = true; }   // (every frame: enemies keep arriving)
     else if (g_tagged) { tag_characters(false); g_tagged = false; }
 }
