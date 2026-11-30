@@ -5,6 +5,9 @@ R"hlsl(// postfx.hlsl: dmc4_hook PostFX (Vibed\PostFX\README.md). Pixel shaders 
 //   ps_ao       ambient occlusion from the frame's depth texture into an 8-bit target of its own;
 //   ps_contact  contact shadows: a short march toward the sun through the depth, into the same target (times the AO);
 //   ps_blur     a depth-aware 4 x 4 blur of it (the sample patterns repeat every 4 x 4 pixels), multiplied onto the scene;
+//   ps_temporal with "steady over time": the blurred AO blended with last frame's at the same world point (reprojected
+//               through last frame's view-projection; a different distance there = something else was there: not used),
+//               and ps_apply multiplies that onto the scene;
 //   ps_outline  ink lines from the depth (silhouettes and creases), multiplied onto the scene;
 //   ps_fxaa     anti-aliasing (FXAA 3.11's quality algorithm, Lottes 2011) from a copy of the scene, written over it.
 // The depth texture (sRender +0x1700C, Vibed\RE\depth_texture.md) holds clip z / w packed into A (top byte), R and G.
@@ -26,6 +29,10 @@ float4 gContact2: register(c8);     // thickness (cm), darkness, the distance (c
 float4 gAA      : register(c9);     // subpixel softening (0 .. 1), edge threshold, darkest edge threshold, -
 float4 gSel     : register(c10);    // the selected object's ID / 255, line width (px), -, -
 float4 gSelColor: register(c11);    // the highlight's colour
+float4 gInvVP[4] : register(c12);   // temporal: rows of inverse(this frame's view-projection): world = (dot(clip, r0), ...)
+float4 gPrevVP[4]: register(c16);   // temporal: rows of last frame's view-projection
+float4 gTemporal : register(c20);   // temporal: x this frame's weight (1 = no history), y distance tolerance (fraction)
+sampler2D gHist  : register(s3);    // temporal: last frame's result (r AO, g distance in cm), linear, clamp
 sampler2D gScene : register(s2);    // the scene's copy (linear, clamp; ps_fxaa)
 
 static const int kSamples = 16;
@@ -79,7 +86,7 @@ float4 ps_ao(float2 uv : TEXCOORD0, float2 vpos : VPOS) : COLOR0 {
 
     // a 16-point spiral, turned per pixel by a 4 x 4 pattern (the blur averages it out)
     float2 cell = fmod(vpos, 4.0);
-    float turn = (cell.x * 4.0 + cell.y) * (6.2831853 / 16.0) + cell.x * 0.7;
+    float turn = (cell.x * 4.0 + cell.y) * (6.2831853 / 16.0) + cell.x * 0.7 + gAoParam2.w * 2.3999632;   // w: frame (temporal)
     float sum = 0, count = 0;
     for (int i = 0; i < kSamples; ++i) {
         float a = i * 2.3999632 + turn;
@@ -115,6 +122,29 @@ float4 ps_blur(float2 uv : TEXCOORD0) : COLOR0 {
     float ao = sum / wsum;
     return float4(ao, ao, ao, 1);
 }
+)hlsl" R"hlsl(// the blurred AO (gAo) blended with last frame's result at the same world point; out: r AO, g distance (cm)
+float4 ps_temporal(float2 uv : TEXCOORD0) : COLOR0 {
+    float cur = tex2Dlod(gAo, float4(uv, 0, 0)).r;
+    float z = raw_depth(uv);
+    float d = distance_of(z);
+    if (z >= 0.99999 || gTemporal.x >= 1.0) return float4(cur, d, 0, 1);
+    float4 clip = float4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, z, 1.0);
+    float4 w = float4(dot(clip, gInvVP[0]), dot(clip, gInvVP[1]), dot(clip, gInvVP[2]), dot(clip, gInvVP[3]));
+    w /= w.w;
+    float4 pc = float4(dot(w, gPrevVP[0]), dot(w, gPrevVP[1]), dot(w, gPrevVP[2]), dot(w, gPrevVP[3]));
+    float expect = abs(pc.w);                                 // the point's distance ahead last frame
+    float2 puv = float2(pc.x / pc.w * 0.5 + 0.5, 0.5 - pc.y / pc.w * 0.5);
+    if (expect < 1.0 || any(puv != saturate(puv))) return float4(cur, d, 0, 1);
+    float2 h = tex2Dlod(gHist, float4(puv, 0, 0)).rg;
+    if (abs(h.y - expect) > gTemporal.y * expect) return float4(cur, d, 0, 1);   // another surface was there
+    return float4(lerp(h.x, cur, gTemporal.x), d, 0, 1);
+}
+
+float4 ps_apply(float2 uv : TEXCOORD0) : COLOR0 {
+    float ao = tex2Dlod(gAo, float4(uv, 0, 0)).r;
+    return float4(ao, ao, ao, 1);
+}
+
 // Ink lines. w = 1 / distance is linear across the screen on any plane, so its second difference is 0 on flat surfaces and
 // jumps at creases; a neighbour much farther away is a silhouette, and the line goes on the nearer (front) side.
 float4 ps_outline(float2 uv : TEXCOORD0) : COLOR0 {

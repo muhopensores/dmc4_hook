@@ -23,6 +23,7 @@ struct Settings {
     bool  ao = false;
     float ao_strength = 4.0f;     // how dark a fully occluded corner gets
     float ao_radius = 120.0f;     // cm: how far occluders count
+    bool  ao_temporal = true;     // steady over time: blended with last frame's at the same world point (reprojected)
     int   ao_view = 0;            // debug: 0 the picture, 1 the occlusion alone, 2 the depth (distance)
     bool  outline = true;         // part of the cel look: drawn only while cel shading is on (cel::settings.on)
     float outline_width = 1.5f;   // px at 1080 lines (scaled with the screen height)
