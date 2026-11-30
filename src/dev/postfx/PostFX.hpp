@@ -37,6 +37,12 @@ struct Settings {
     bool  aa = false;             // FXAA, last in the pass (after the outlines)
     float aa_softness = 0.75f;    // FXAA's subpixel softening
     bool  highlight = true;       // outline the selected object (sdk/Selection)
+    bool  ssr = true;             // screen-space reflections in the PBR materials (they trace; PostFX binds what they read)
+    float ssr_strength = 1.0f;    // how much of the probe / SH reflection a found hit replaces
+    bool  gi = false;             // bounce light: one bounce of last frame's picture, added before the AO
+    float gi_strength = 1.0f;
+    float gi_radius = 250.0f;     // cm: how far surfaces light each other
+    bool  gi_view = false;        // debug: the bounce alone
     float highlight_color[3] = { 1.0f, 0.55f, 0.1f };
 };
 extern Settings settings;
@@ -84,6 +90,14 @@ DepthSample sample_world(int x, int y, int timeout_ms = 2000);
 std::shared_future<DepthSample> request_sample(int x, int y);
 // What's selected is sdk/Selection's (shared with the picker, the debug server and the stage editor's lists): PostFX
 // outlines it while settings.highlight.
+
+// Screen-space reflections for the PBR materials: PbrMaterials calls this each time one of its shaders is bound (render
+// thread). In the main scene's SOLID .. TRANSPARENT_NZ passes, with last frame's picture captured, it binds the frame's
+// depth texture (s11) and that picture (s12, before the tone map, effects included) and sets c190-c199 (this frame's
+// view-projection, the picture's, on / strength / thickness / reach, the projection's depth terms); otherwise c198.x = 0.
+namespace ssr {
+void on_bind(IDirect3DDevice9* dev);
+}
 
 // Other mods' drawing into the main scene once its opaque passes are done: called on the render thread at the first
 // main-scene tag of pass 6 (TRANSPARENT) or later, before PostFX's own passes and whether they're on or not, with the

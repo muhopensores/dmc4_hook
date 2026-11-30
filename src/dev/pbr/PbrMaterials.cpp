@@ -5,6 +5,7 @@
 #include "../../ModFramework.hpp"
 #include "../ps_bind.hpp"
 #include "../shader_file.hpp"
+#include "../postfx/PostFX.hpp"
 #include <spdlog/spdlog.h>
 #include <d3d9.h>
 #include <algorithm>
@@ -168,6 +169,7 @@ void __stdcall on_bind_ps(IDirect3DDevice9* device, IDirect3DPixelShader9* ps) {
         if (g_bind_ours[i] == ps) {
             device->SetPixelShaderConstantF(kTuneRegister, g_bind_tune, 2);
             device->SetPixelShaderConstantF(kTune2Register, g_bind_tune2, 1);   // other mods' shaders use c210-c223
+            post_fx::ssr::on_bind(device);      // screen-space reflections: depth, last frame's picture, c190-c199
             return;
         }
 }

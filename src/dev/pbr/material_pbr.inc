@@ -721,6 +721,81 @@ float2 pom_shift(float2 uv, float3 I, float3 T, float3 B, float3 Ng) {
 }
 #endif
 
+)hlsl"
+R"hlsl(// ---- screen-space reflections (PostFX binds what they read: post_fx::ssr::on_bind) ----
+#ifndef PBR_SSR
+#define PBR_SSR 1
+#endif
+#if PBR_SSR
+float4 gSsrVP[4]     : register(c190);  // this frame's view-projection (rows: clip = dot(float4(world, 1), row))
+float4 gSsrPrevVP[4] : register(c194);  // the one last frame's picture (s12) was drawn with
+float4 gSsr          : register(c198);  // x 1 = on (main scene, picture ready), y strength, z thickness (cm), w reach (cm)
+float4 gSsrProj      : register(c199);  // P22, P32, P23 of the projection (the depth's decode), the picture's last mip
+sampler2D gSsrDepth  : register(s11);   // the frame's depth texture (clip z packed in A, R, G), point
+sampler2D gSsrScene  : register(s12);   // last frame's picture before the tone map, effects included (linear, mips)
+
+// distance ahead at uv (huge where nothing was drawn)
+float ssr_depth(float2 uv) {
+    const float4 t = tex2Dlod(gSsrDepth, float4(uv, 0, 0));
+    const float z = dot(t.rga, float3(0.00389099144, 1.51991853e-005, 0.99609381));
+    return z >= 0.99999 ? 1e9 : abs(gSsrProj.y / (z * gSsrProj.z - gSsrProj.x));
+}
+float4 ssr_clip(float3 w, float4 r0, float4 r1, float4 r2, float4 r3) {
+    const float4 p = float4(w, 1.0);
+    return float4(dot(p, r0), dot(p, r1), dot(p, r2), dot(p, r3));
+}
+float2 ssr_uv(float4 c) { return float2(c.x / c.w * 0.5 + 0.5, 0.5 - c.y / c.w * 0.5); }
+
+// What lies along R from wpos, as far as the frame's depth shows it: rgb its light (linear, from last frame's picture at
+// that world point, blurrier with roughness), a how sure (0 = not found: the probe / SH reflection stays). The ray is
+// marched on screen in 20 steps that grow along it (perspective-correct depth), a step that ends up behind the depth by
+// less than the thickness is a hit, refined by halving 4 times.
+float4 ssr_trace(float3 wpos, float3 R, float rough, float noise, float ofs) {
+    if (gSsr.x < 0.5 || rough > 0.75) return 0;
+    const float4 c0 = ssr_clip(wpos, gSsrVP[0], gSsrVP[1], gSsrVP[2], gSsrVP[3]);
+    if (c0.w < 1.0) return 0;
+    float reach = gSsr.w;
+    float4 c1 = ssr_clip(wpos + R * reach, gSsrVP[0], gSsrVP[1], gSsrVP[2], gSsrVP[3]);
+    if (c1.w < 1.0) {                                   // toward the camera: stop the ray at its near side
+        const float k = (c0.w - 1.0) / (c0.w - c1.w);
+        reach *= k;
+        c1 = lerp(c0, c1, k);
+    }
+    const float2 uv0 = ssr_uv(c0), uv1 = ssr_uv(c1);
+    const float iw0 = 1.0 / c0.w, iw1 = 1.0 / c1.w;
+    const float bias = 1.0 + c0.w * 0.003;              // off the surface itself: depth precision
+    float before = 0.0, hit = -1.0;
+    [loop] for (int k = 1; k <= 20; ++k) {
+        const float f = (k - 1.0 + noise) / 20.0;
+        const float t = f * f;
+        const float2 uv = lerp(uv0, uv1, t);
+        if (any(uv != saturate(uv))) break;
+        const float d_ray = 1.0 / lerp(iw0, iw1, t);
+        const float behind = d_ray - ssr_depth(uv);
+        if (behind > bias && behind < gSsr.z + d_ray * 0.02) { hit = t; break; }
+        if (behind <= bias) before = t;
+    }
+    if (hit < 0.0) return 0;
+    float a = before, b = hit;
+    [unroll] for (int r = 0; r < 4; ++r) {
+        const float m = 0.5 * (a + b);
+        const float d_ray = 1.0 / lerp(iw0, iw1, m);
+        if (d_ray - ssr_depth(lerp(uv0, uv1, m)) > bias) b = m; else a = m;
+    }
+    // the world point there (screen fraction b -> ray fraction), seen with the camera of last frame's picture
+    const float s = b * iw1 / lerp(iw0, iw1, b);
+    const float4 pc = ssr_clip(wpos + R * (reach * s), gSsrPrevVP[0], gSsrPrevVP[1], gSsrPrevVP[2], gSsrPrevVP[3]);
+    if (pc.w <= 1.0) return 0;
+    const float2 puv = ssr_uv(pc);
+    if (any(puv != saturate(puv))) return 0;
+    const float2 edge = saturate(min(puv, 1.0 - puv) * 12.0);      // fade in from the picture's borders
+    float sure = edge.x * edge.y * saturate((1.0 - s) * 5.0) * saturate((0.75 - rough) / 0.3);
+    const float3 c = tex2Dlod(gSsrScene, float4(puv, 0, min(rough * 8.0, gSsrProj.w))).rgb;
+    return float4(to_lin(max((c - ofs) * 2.0, 0.0)), sure);
+}
+#endif
+)hlsl"
+R"hlsl(
 float4 main(PSIn i) : COLOR0 {
     // ---- the material ----
 #if POM_ON
@@ -976,6 +1051,22 @@ R"hlsl(
     }
 #endif
     const float so = spec_occlusion(s.nv, ao, rough_aa) * spec_occ;
+#if PBR_SSR
+#ifdef HAS_gXfLDR2Offset
+    const float ssr_ofs = gXfLDR2Offset;
+#else
+    const float ssr_ofs = 0.0;
+#endif
+#if PBR_SHADOW
+    const float ssr_noise = frac(52.9829189 * frac(dot(i.vpos, float2(0.06711056, 0.00583715))));
+#else
+    const float ssr_noise = 0.5;
+#endif
+    float4 ssr = ssr_trace(i.wpos, R, rough_aa, ssr_noise, ssr_ofs);
+#if HAIR_ON
+    if (s.hair > 0.5) ssr = 0;
+#endif
+#endif
     float3 refl = 0;
     float3 sheen_rad = 0;       // the surroundings' light for the sheen: from R, at the sheen's roughness
 #ifdef HAS_XfSamplerEnvironmentMap
@@ -1022,6 +1113,10 @@ R"hlsl(
 #endif
     }
 
+#if PBR_SSR
+    // what the ray found on screen replaces the probe / SH reflection where it's sure
+    refl = lerp(refl, ssr.rgb * envf * (abs(knobs.w) * so), ssr.a * saturate(gSsr.y));
+#endif
     // the specular's multiple scattering, and the sheen over the layers below
     refl *= s.ms * s.base;
 #if HAIR_ON

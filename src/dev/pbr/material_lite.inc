@@ -164,6 +164,7 @@ sampler2D XfSamplerAdditionalMap : register(REG_XfSamplerAdditionalMap);
 struct PSIn {
     float4 uv0  : TEXCOORD0;    // xy albedo UV, z blend factor (output alpha), w direct-light occlusion (tangent.w)
     float3 wpos : TEXCOORD1;
+    float2 vpos : VPOS;         // the pixel's screen position (the reflections' per-pixel offset)
     float2 uv2  : TEXCOORD2;    // normal / mask / additional map UV
 #if LIGHTMAP == 1 || LIGHTMAP == 2
     float2 uv3  : TEXCOORD3;    // lightmap / shadow map UV
@@ -277,6 +278,77 @@ float3 ramp(float v) {
     v = saturate(v);
     return saturate(1.5 - abs(4.0 * v - float3(3.0, 2.0, 1.0))) * 0.18;
 }
+)hlsl"
+R"hlsl(
+)hlsl"
+R"hlsl(// ---- screen-space reflections on cube-reflecting materials (PostFX binds what they read: post_fx::ssr::on_bind; the
+// same trace as material_pbr.inc's, returning the picture's gamma-space colour, the space this shader lights in) ----
+#ifndef LITE_SSR
+#define LITE_SSR 1
+#endif
+#if LITE_SSR
+float4 gSsrVP[4]     : register(c190);  // this frame's view-projection (rows: clip = dot(float4(world, 1), row))
+float4 gSsrPrevVP[4] : register(c194);  // the one last frame's picture (s12) was drawn with
+float4 gSsr          : register(c198);  // x 1 = on (main scene, picture ready), y strength, z thickness (cm), w reach (cm)
+float4 gSsrProj      : register(c199);  // P22, P32, P23 of the projection (the depth's decode), the picture's last mip
+sampler2D gSsrDepth  : register(s11);   // the frame's depth texture (clip z packed in A, R, G), point
+sampler2D gSsrScene  : register(s12);   // last frame's picture before the tone map, effects included (linear, mips)
+
+float ssr_depth(float2 uv) {
+    const float4 t = tex2Dlod(gSsrDepth, float4(uv, 0, 0));
+    const float z = dot(t.rga, float3(0.00389099144, 1.51991853e-005, 0.99609381));
+    return z >= 0.99999 ? 1e9 : abs(gSsrProj.y / (z * gSsrProj.z - gSsrProj.x));
+}
+float4 ssr_clip(float3 w, float4 r0, float4 r1, float4 r2, float4 r3) {
+    const float4 p = float4(w, 1.0);
+    return float4(dot(p, r0), dot(p, r1), dot(p, r2), dot(p, r3));
+}
+float2 ssr_uv(float4 c) { return float2(c.x / c.w * 0.5 + 0.5, 0.5 - c.y / c.w * 0.5); }
+
+// rgb the colour along R (gamma, the scene's units), a how sure (0 = not found: the cube stays)
+float4 ssr_trace(float3 wpos, float3 R, float rough, float noise, float ofs) {
+    if (gSsr.x < 0.5 || rough > 0.75) return 0;
+    const float4 c0 = ssr_clip(wpos, gSsrVP[0], gSsrVP[1], gSsrVP[2], gSsrVP[3]);
+    if (c0.w < 1.0) return 0;
+    float reach = gSsr.w;
+    float4 c1 = ssr_clip(wpos + R * reach, gSsrVP[0], gSsrVP[1], gSsrVP[2], gSsrVP[3]);
+    if (c1.w < 1.0) {
+        const float k = (c0.w - 1.0) / (c0.w - c1.w);
+        reach *= k;
+        c1 = lerp(c0, c1, k);
+    }
+    const float2 uv0 = ssr_uv(c0), uv1 = ssr_uv(c1);
+    const float iw0 = 1.0 / c0.w, iw1 = 1.0 / c1.w;
+    const float bias = 1.0 + c0.w * 0.003;
+    float before = 0.0, hit = -1.0;
+    [loop] for (int k = 1; k <= 20; ++k) {
+        const float f = (k - 1.0 + noise) / 20.0;
+        const float t = f * f;
+        const float2 uv = lerp(uv0, uv1, t);
+        if (any(uv != saturate(uv))) break;
+        const float d_ray = 1.0 / lerp(iw0, iw1, t);
+        const float behind = d_ray - ssr_depth(uv);
+        if (behind > bias && behind < gSsr.z + d_ray * 0.02) { hit = t; break; }
+        if (behind <= bias) before = t;
+    }
+    if (hit < 0.0) return 0;
+    float a = before, b = hit;
+    [unroll] for (int r = 0; r < 4; ++r) {
+        const float m = 0.5 * (a + b);
+        const float d_ray = 1.0 / lerp(iw0, iw1, m);
+        if (d_ray - ssr_depth(lerp(uv0, uv1, m)) > bias) b = m; else a = m;
+    }
+    const float s = b * iw1 / lerp(iw0, iw1, b);
+    const float4 pc = ssr_clip(wpos + R * (reach * s), gSsrPrevVP[0], gSsrPrevVP[1], gSsrPrevVP[2], gSsrPrevVP[3]);
+    if (pc.w <= 1.0) return 0;
+    const float2 puv = ssr_uv(pc);
+    if (any(puv != saturate(puv))) return 0;
+    const float2 edge = saturate(min(puv, 1.0 - puv) * 12.0);
+    const float sure = edge.x * edge.y * saturate((1.0 - s) * 5.0) * saturate((0.75 - rough) / 0.3);
+    const float3 c = tex2Dlod(gSsrScene, float4(puv, 0, min(rough * 8.0, gSsrProj.w))).rgb;
+    return float4(max((c - ofs) * 2.0, 0.0), sure);
+}
+#endif
 )hlsl"
 R"hlsl(
 float4 main(PSIn i) : COLOR0 {
@@ -406,7 +478,14 @@ float4 main(PSIn i) : COLOR0 {
     // ---- specular ----
     const float3 R = I - 2.0 * ni * N;
     const float4 cube = texCUBElod(XfSamplerEnvironmentMap, float4(R, gXfEnvMapFactor));
-    const float3 env = cube.rgb / max(cube.a, 1.0 / 255.0) * knobs.w;
+    float3 env = cube.rgb / max(cube.a, 1.0 / 255.0) * knobs.w;
+#if LITE_SSR
+    if (knobs.w > 0.0) {    // a material with a cube reflection: what's on screen in its place, where the ray finds it
+        const float4 ssr = ssr_trace(i.wpos, R, sqrt(s.a), frac(52.9829189 * frac(dot(i.vpos, float2(0.06711056, 0.00583715)))),
+                                     gXfLDR2Offset);
+        env = lerp(env, ssr.rgb * knobs.w, ssr.a * saturate(gSsr.y));
+    }
+#endif
 #if LITE_STOCK
     float3 col = light * albedo + (env + o.spec) * mask * (wf * spec_occ);
 #else

@@ -435,4 +435,111 @@ float4 ps_highlight(float2 uv : TEXCOORD0) : COLOR0 {
     else if (around > 0) a = 1.0;
     return float4(gSelColor.rgb, a);
 }
+)hlsl" R"hlsl(// ---- bounce light (GI): one bounce of last frame's picture ----
+sampler2D gPrevScene : register(s6);   // last frame's picture before the tone map (linear, mips when there are)
+sampler2D gGiCur     : register(s7);   // the gathered light (ps_gi_temporal) / the steadied result (ps_gi_apply); point
+float4 gGiPrevVP[4]  : register(c160); // rows of the view-projection last frame's picture was drawn with
+float4 gGi           : register(c164); // radius (cm), strength, view (1 = the bounce alone), the frame (0-15)
+
+// the scene's "LDR x 2" gamma values to linear and back
+float3 scene_lin(float3 v) { return pow(max(v * 2.0, 0.0), 2.2); }
+float3 scene_out(float3 c) { return pow(max(c, 0.0), 1.0 / 2.2) * 0.5; }
+
+// the world point under uv at stored depth z (this frame's camera)
+float3 world_at(float2 uv, float z) {
+    float4 clip = float4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, z, 1.0);
+    float4 w = float4(dot(clip, gInvVP[0]), dot(clip, gInvVP[1]), dot(clip, gInvVP[2]), dot(clip, gInvVP[3]));
+    return w.xyz / w.w;
+}
+// where last frame's picture shows a world point
+float2 gi_uv_then(float3 w) {
+    float4 p = float4(w, 1.0);
+    float4 pc = float4(dot(p, gGiPrevVP[0]), dot(p, gGiPrevVP[1]), dot(p, gGiPrevVP[2]), dot(p, gGiPrevVP[3]));
+    if (pc.w <= 1.0) return float2(-1.0, -1.0);
+    return float2(pc.x / pc.w * 0.5 + 0.5, 0.5 - pc.y / pc.w * 0.5);
+}
+// interleaved gradient noise (Jimenez 2014): a per-pixel turn the temporal blend averages out
+float ign(float2 vpos) { return frac(52.9829189 * frac(dot(vpos, float2(0.06711056, 0.00583715)))); }
+
+// The light arriving from the surfaces in a disc around the pixel (its radius in the world): each sample's colour as last
+// frame's picture shows that world point, by how squarely it lies above the pixel's surface, fading with distance.
+// Samples on the pixel's own plane don't count (they don't face it). Out: rgb linear.
+float4 ps_gi(float2 uv : TEXCOORD0, float2 vpos : VPOS) : COLOR0 {
+    float z = raw_depth(uv);
+    if (z >= 0.99999) return 0;
+    float3 p = position(uv, z);
+    float3 n = normal_at(uv, p);
+    float radius = gGi.x;
+    float2 r_uv = radius * 0.5 * abs(gProj.xy) / p.z;
+    float k = min(1.0, 0.25 / max(r_uv.x, r_uv.y));          // near the camera the disc would cover the screen
+    r_uv *= k;
+    radius *= k;
+    float turn = ign(vpos) * 6.2831853 + gGi.w * 2.3999632;
+    float3 sum = 0;
+    [loop] for (int i = 0; i < 12; ++i) {
+        float a = i * 2.3999632 + turn;
+        float s = sqrt((i + 0.5) / 12.0);
+        float2 t = uv + float2(cos(a), sin(a)) * s * r_uv * float2(1, -1);
+        if (any(t != saturate(t))) continue;
+        float zt = raw_depth(t);
+        if (zt >= 0.99999) continue;                          // the sky: the game's own ambient covers it
+        float3 v = position(t, zt) - p;
+        float dd = dot(v, v);
+        float c = dot(n, v) * rsqrt(dd + 1e-4);
+        if (c <= 0.05) continue;
+        float2 puv = gi_uv_then(world_at(t, zt));
+        if (any(puv != saturate(puv))) continue;
+        float3 L = scene_lin(tex2Dlod(gPrevScene, float4(puv, 0, 1.0)).rgb);
+        sum += L * c * saturate(1.0 - dd / (radius * radius));
+    }
+    return float4(sum * (2.0 / 12.0), 1.0);
+}
+
+// the gathered light blended with last frame's result at the same world point (as ps_temporal); out: rgb, a distance (cm)
+float4 ps_gi_temporal(float2 uv : TEXCOORD0) : COLOR0 {
+    float3 cur = tex2Dlod(gGiCur, float4(uv, 0, 0)).rgb;
+    float z = raw_depth(uv);
+    float d = distance_of(z);
+    if (z >= 0.99999 || gTemporal.x >= 1.0) return float4(cur, d);
+    float4 clip = float4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, z, 1.0);
+    float4 w = float4(dot(clip, gInvVP[0]), dot(clip, gInvVP[1]), dot(clip, gInvVP[2]), dot(clip, gInvVP[3]));
+    w /= w.w;
+    float4 pc = float4(dot(w, gPrevVP[0]), dot(w, gPrevVP[1]), dot(w, gPrevVP[2]), dot(w, gPrevVP[3]));
+    float expect = abs(pc.w);
+    float2 puv = float2(pc.x / pc.w * 0.5 + 0.5, 0.5 - pc.y / pc.w * 0.5);
+    if (expect < 1.0 || any(puv != saturate(puv))) return float4(cur, d);
+    float4 h = tex2Dlod(gHist, float4(puv, 0, 0));
+    if (abs(h.a - expect) > gTemporal.y * expect) return float4(cur, d);
+    float moved = length((puv - uv) * gScreen.zw);
+    float weight = lerp(gTemporal.x, gTemporal.z, saturate(moved / gTemporal.w));
+    return float4(lerp(h.rgb, cur, weight), d);
+}
+
+// The steadied bounce, softened over 3 x 3 taps 2 px apart on the same surface, times the surface's colour (guessed from
+// how it shows now: its hue at half brightness, darker where it shows darker than half the light arriving: a dark
+// material, or shade), added to the scene in linear light. Relative, so it holds at any exposure (night rooms are dim in
+// the buffer and brightened by the tone map).
+float4 ps_gi_apply(float2 uv : TEXCOORD0) : COLOR0 {
+    float3 v = tex2Dlod(gScene, float4(uv, 0, 0)).rgb;
+    float z = raw_depth(uv);
+    if (z >= 0.99999) return float4(v, 1);
+    float dc = distance_of(z);
+    float3 sum = 0;
+    float wsum = 0;
+    for (int y = -1; y <= 1; ++y)
+        for (int x = -1; x <= 1; ++x) {
+            float2 t = uv + float2(x, y) * 2.0 * gScreen.xy;
+            float ds = distance_of(raw_depth(t));
+            float w = 1.0 / (0.001 + abs(ds - dc) / dc * 50.0);
+            sum += tex2Dlod(gGiCur, float4(t, 0, 0)).rgb * w;
+            wsum += w;
+        }
+    float3 bounce = sum / wsum * gGi.y;
+    if (gGi.z > 0.5) return float4(scene_out(bounce * 0.5), 1);
+    float3 lin = scene_lin(v);
+    const float3 luma = float3(0.2126, 0.7152, 0.0722);
+    float l = dot(lin, luma);
+    float3 albedo = saturate(0.5 * lin / max(l, max(0.5 * dot(bounce, luma), 1e-4)));
+    return float4(scene_out(lin + bounce * albedo), 1);
+}
 )hlsl"

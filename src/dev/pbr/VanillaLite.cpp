@@ -3,6 +3,7 @@
 #include "sdk/TestSwitch.hpp"
 #include "../../mod.hpp"
 #include "../shader_file.hpp"
+#include "../postfx/PostFX.hpp"
 #include <spdlog/spdlog.h>
 #include <d3d9.h>
 #include <algorithm>
@@ -41,11 +42,17 @@ void variant_defines(const uint8_t sel[6], ps_swap::Defines& out) {
     out.emplace_back("LIGHTMAP", std::to_string(sel[4]));
 }
 
-int g_view_compiled = 0;
+int  g_view_compiled = 0;
+bool g_stock_compiled = false;
+
+// the stock specular: the "stock" debug view, or only the reflections asked for (PostFX's screen-space reflections on the
+// game's cube-reflecting materials, with "Modern highlights" off: the game's look but for the cube)
+bool stock_build() { return view == 3 || !enabled; }
 
 void setting_defines(ps_swap::Defines& out) {
     g_view_compiled = view;
-    out.emplace_back("LITE_STOCK", view == 3 ? "1" : "0");
+    g_stock_compiled = stock_build();
+    out.emplace_back("LITE_STOCK", g_stock_compiled ? "1" : "0");
     out.emplace_back("LITE_DEBUG", view == 1 ? "1" : view == 2 ? "2" : "0");
 }
 
@@ -69,7 +76,7 @@ void update(IDirect3DDevice9* device) {
         spdlog::info("[PbrLite] enabled (bool) at {:p}, view (int) at {:p}, tuning (8 floats) at {:p}", (void*)&enabled,
                      (void*)&view, (void*)&tuning);
     }
-    if (view != g_view_compiled) g_set.request_compile();       // changed some other way than the panel
+    if (view != g_view_compiled || stock_build() != g_stock_compiled) g_set.request_compile();   // (changed elsewhere)
     if (enabled && device) {
         const float tune[4 * kTuneCount] = {
             tuning.gain, std::clamp(tuning.fresnel, 0.0f, 1.0f), tuning.ambient, tuning.point,
@@ -79,12 +86,15 @@ void update(IDirect3DDevice9* device) {
         device->SetPixelShaderConstantF(kTuneRegister, tune, kTuneCount);
         std::memcpy(g_bind_tune, tune, sizeof(tune));
     }
-    g_set.update(device, enabled);
+    g_set.update(device, enabled || post_fx::settings.ssr);   // (reflections alone: the stock build)
 }
 
 // Constants written once a frame don't reach the game's draws (PbrMaterials, 2026-11-14): set them where ours is bound
 void on_bind(IDirect3DDevice9* device, IDirect3DPixelShader9* ps) {
-    if (g_set.is_ours(ps)) device->SetPixelShaderConstantF(kTuneRegister, g_bind_tune, kTuneCount);
+    if (g_set.is_ours(ps)) {
+        device->SetPixelShaderConstantF(kTuneRegister, g_bind_tune, kTuneCount);
+        post_fx::ssr::on_bind(device);      // screen-space reflections: depth, last frame's picture, c190-c199
+    }
 }
 
 void draw_gui() {

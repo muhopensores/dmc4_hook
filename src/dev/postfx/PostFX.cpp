@@ -70,6 +70,7 @@ std::mutex             g_mutex;
 std::vector<uint8_t>   g_code_ao, g_code_blur, g_code_outline, g_code_contact, g_code_fxaa, g_code_highlight;   // guarded by g_mutex
 std::vector<uint8_t>   g_code_temporal, g_code_apply;   // guarded by g_mutex
 std::vector<uint8_t>   g_code_echo_update, g_code_echo_apply;   // guarded by g_mutex
+std::vector<uint8_t>   g_code_gi, g_code_gi_temporal, g_code_gi_apply;   // guarded by g_mutex
 std::string            g_error;                  // guarded by g_mutex
 int                    g_code_generation = 0;    // guarded by g_mutex: bumped by each finished compile
 bool                   g_from_file = false;      // guarded by g_mutex
@@ -119,13 +120,16 @@ void start_compile() {
         bool from_file = false;
         const std::string src = read_source(from_file);
         std::vector<uint8_t> ao, blur, outline, contact, fxaa, highlight, temporal, apply, echo_update, echo_apply;
+        std::vector<uint8_t> gi, gi_temporal, gi_apply;
         std::string error;
         const bool ok = compile_one(fn, src, "ps_ao", ao, error) && compile_one(fn, src, "ps_blur", blur, error) &&
                         compile_one(fn, src, "ps_outline", outline, error) && compile_one(fn, src, "ps_contact", contact, error) &&
                         compile_one(fn, src, "ps_fxaa", fxaa, error) && compile_one(fn, src, "ps_highlight", highlight, error) &&
                         compile_one(fn, src, "ps_temporal", temporal, error) && compile_one(fn, src, "ps_apply", apply, error) &&
                         compile_one(fn, src, "ps_echo_update", echo_update, error) &&
-                        compile_one(fn, src, "ps_echo_apply", echo_apply, error);
+                        compile_one(fn, src, "ps_echo_apply", echo_apply, error) && compile_one(fn, src, "ps_gi", gi, error) &&
+                        compile_one(fn, src, "ps_gi_temporal", gi_temporal, error) &&
+                        compile_one(fn, src, "ps_gi_apply", gi_apply, error);
         {
             std::lock_guard lock(g_mutex);
             g_from_file = from_file;
@@ -141,6 +145,9 @@ void start_compile() {
                 g_code_apply = std::move(apply);
                 g_code_echo_update = std::move(echo_update);
                 g_code_echo_apply = std::move(echo_apply);
+                g_code_gi = std::move(gi);
+                g_code_gi_temporal = std::move(gi_temporal);
+                g_code_gi_apply = std::move(gi_apply);
                 ++g_code_generation;
             }
         }
@@ -161,6 +168,9 @@ IDirect3DPixelShader9* g_ps_temporal = nullptr;
 IDirect3DPixelShader9* g_ps_apply = nullptr;
 IDirect3DPixelShader9* g_ps_echo_update = nullptr;
 IDirect3DPixelShader9* g_ps_echo_apply = nullptr;
+IDirect3DPixelShader9* g_ps_gi = nullptr;
+IDirect3DPixelShader9* g_ps_gi_temporal = nullptr;
+IDirect3DPixelShader9* g_ps_gi_apply = nullptr;
 // the streak: two echo targets in turn (r strength, g distance, b hue), last frame's view-projection
 IDirect3DTexture9*     g_echo[2] = {};          // D3DPOOL_DEFAULT A16B16G16R16F
 UINT                   g_echo_w = 0, g_echo_h = 0;
@@ -194,6 +204,30 @@ int                    g_ps_generation = 0;
 IDirect3DTexture9*     g_ao_target = nullptr;   // D3DPOOL_DEFAULT: released on reset
 UINT                   g_ao_w = 0, g_ao_h = 0;
 IDirect3DStateBlock9*  g_state = nullptr;       // released on reset
+// last frame's picture before the tone map (effects included): what the PBR materials' reflections and GI see. Captured
+// at the main scene's first FILTER tag; the view-projection is this frame's main-scene one (read at its first SOLID tag).
+IDirect3DTexture9*     g_prev_scene = nullptr;  // D3DPOOL_DEFAULT, mips made by the device when it can
+UINT                   g_prev_w = 0, g_prev_h = 0;
+D3DFORMAT              g_prev_fmt = D3DFMT_UNKNOWN;
+int                    g_prev_levels = 1;
+bool                   g_prev_valid = false;
+float                  g_prev_scene_vp[16] = {};   // the view-projection it was drawn with
+float                  g_solid_vp[16] = {};        // this frame's main-scene view-projection
+bool                   g_solid_vp_ok = false;
+bool                   g_solid_seen = false;       // this dispatch reached the main scene's solid passes
+bool                   g_ssr_window = false;       // main scene, SOLID .. TRANSPARENT_NZ: the PBR materials may trace
+bool                   g_captured = false;         // this dispatch's picture was copied
+bool                   g_vp_fresh = false;         // g_solid_vp is this frame's
+bool                   g_vp_final = false;         // ... read where the opaque passes end
+float                  g_proj3[3] = {};            // P22, P32, P23 (the PBR shader's depth decode)
+// GI: this frame's gathered light, two steadied results in turn (rgb, distance in cm), last frame's view-projection
+IDirect3DTexture9*     g_gi_target = nullptr;   // D3DPOOL_DEFAULT A16B16G16R16F
+IDirect3DTexture9*     g_gi_hist[2] = {};
+UINT                   g_gi_w = 0, g_gi_h = 0;
+int                    g_gi_cur = 0;
+bool                   g_gi_valid = false;
+float                  g_gi_prev_vp[16] = {};
+uint32_t               g_gi_frame = 0;
 
 // the object picker's depth sample (sample_world)
 struct PickRequest {
@@ -233,6 +267,21 @@ template <class T> void release(T*& p) {
 }
 
 void release_device_objects() {
+    // (the reflections' textures may still be bound to s11 / s12: the device holds a reference, which a Reset refuses)
+    if (const uintptr_t render = *reinterpret_cast<uintptr_t*>(kRenderInstance))
+        if (IDirect3DDevice9* dev = at<IDirect3DDevice9*>(render, kDevice)) {
+            dev->SetTexture(11, nullptr);
+            dev->SetTexture(12, nullptr);
+        }
+    g_ssr_window = false;
+    release(g_prev_scene);
+    g_prev_valid = false;
+    g_prev_w = g_prev_h = 0;
+    release(g_gi_target);
+    release(g_gi_hist[0]);
+    release(g_gi_hist[1]);
+    g_gi_valid = false;
+    g_gi_w = g_gi_h = 0;
     release(g_echo[0]);
     release(g_echo[1]);
     g_echo_w = g_echo_h = 0;
@@ -249,49 +298,35 @@ void release_device_objects() {
     g_ao_w = g_ao_h = 0;
 }
 
+struct PsSlot {
+    IDirect3DPixelShader9** ps;
+    std::vector<uint8_t>*   code;
+};
+const PsSlot kPs[] = {
+    { &g_ps_ao, &g_code_ao }, { &g_ps_blur, &g_code_blur }, { &g_ps_outline, &g_code_outline },
+    { &g_ps_contact, &g_code_contact }, { &g_ps_fxaa, &g_code_fxaa }, { &g_ps_highlight, &g_code_highlight },
+    { &g_ps_temporal, &g_code_temporal }, { &g_ps_apply, &g_code_apply }, { &g_ps_echo_update, &g_code_echo_update },
+    { &g_ps_echo_apply, &g_code_echo_apply }, { &g_ps_gi, &g_code_gi }, { &g_ps_gi_temporal, &g_code_gi_temporal },
+    { &g_ps_gi_apply, &g_code_gi_apply },
+};
+
 bool ensure_shaders(IDirect3DDevice9* dev) {
     std::lock_guard lock(g_mutex);
-    if (g_code_generation == g_ps_generation) return g_ps_ao && g_ps_blur && g_ps_outline && g_ps_contact && g_ps_fxaa &&
-                                                       g_ps_highlight && g_ps_temporal && g_ps_apply && g_ps_echo_update &&
-                                                       g_ps_echo_apply;
-    release(g_ps_echo_update);
-    release(g_ps_echo_apply);
-    release(g_ps_temporal);
-    release(g_ps_apply);
-    release(g_ps_ao);
-    release(g_ps_blur);
-    release(g_ps_outline);
-    release(g_ps_contact);
-    release(g_ps_fxaa);
-    release(g_ps_highlight);
-    g_ps_generation = g_code_generation;
-    if (g_code_ao.empty() || g_code_blur.empty() || g_code_outline.empty() || g_code_contact.empty() ||
-        g_code_fxaa.empty() || g_code_highlight.empty() || g_code_temporal.empty() || g_code_apply.empty() ||
-        g_code_echo_update.empty() || g_code_echo_apply.empty())
-        return false;
-    if (FAILED(dev->CreatePixelShader(reinterpret_cast<const DWORD*>(g_code_ao.data()), &g_ps_ao)) ||
-        FAILED(dev->CreatePixelShader(reinterpret_cast<const DWORD*>(g_code_blur.data()), &g_ps_blur)) ||
-        FAILED(dev->CreatePixelShader(reinterpret_cast<const DWORD*>(g_code_outline.data()), &g_ps_outline)) ||
-        FAILED(dev->CreatePixelShader(reinterpret_cast<const DWORD*>(g_code_contact.data()), &g_ps_contact)) ||
-        FAILED(dev->CreatePixelShader(reinterpret_cast<const DWORD*>(g_code_fxaa.data()), &g_ps_fxaa)) ||
-        FAILED(dev->CreatePixelShader(reinterpret_cast<const DWORD*>(g_code_highlight.data()), &g_ps_highlight)) ||
-        FAILED(dev->CreatePixelShader(reinterpret_cast<const DWORD*>(g_code_temporal.data()), &g_ps_temporal)) ||
-        FAILED(dev->CreatePixelShader(reinterpret_cast<const DWORD*>(g_code_apply.data()), &g_ps_apply)) ||
-        FAILED(dev->CreatePixelShader(reinterpret_cast<const DWORD*>(g_code_echo_update.data()), &g_ps_echo_update)) ||
-        FAILED(dev->CreatePixelShader(reinterpret_cast<const DWORD*>(g_code_echo_apply.data()), &g_ps_echo_apply))) {
-        release(g_ps_echo_update);
-        release(g_ps_echo_apply);
-        release(g_ps_temporal);
-        release(g_ps_apply);
-        release(g_ps_ao);
-        release(g_ps_blur);
-        release(g_ps_outline);
-        release(g_ps_contact);
-        release(g_ps_fxaa);
-        release(g_ps_highlight);
-        g_error = "CreatePixelShader failed";
-        return false;
+    if (g_code_generation == g_ps_generation) {
+        for (const PsSlot& s : kPs)
+            if (!*s.ps) return false;
+        return true;
     }
+    for (const PsSlot& s : kPs) release(*s.ps);
+    g_ps_generation = g_code_generation;
+    for (const PsSlot& s : kPs)
+        if (s.code->empty()) return false;
+    for (const PsSlot& s : kPs)
+        if (FAILED(dev->CreatePixelShader(reinterpret_cast<const DWORD*>(s.code->data()), s.ps))) {
+            for (const PsSlot& t : kPs) release(*t.ps);
+            g_error = "CreatePixelShader failed";
+            return false;
+        }
     return true;
 }
 
@@ -332,6 +367,76 @@ bool ensure_echo(IDirect3DDevice9* dev, const D3DSURFACE_DESC& d) {
     g_echo_w = d.Width;
     g_echo_h = d.Height;
     return true;
+}
+
+// GI's targets at the depth texture's size
+bool ensure_gi(IDirect3DDevice9* dev, UINT w, UINT h) {
+    if (g_gi_target && g_gi_hist[0] && g_gi_hist[1] && g_gi_w == w && g_gi_h == h) return true;
+    release(g_gi_target);
+    release(g_gi_hist[0]);
+    release(g_gi_hist[1]);
+    g_gi_valid = false;
+    if (FAILED(dev->CreateTexture(w, h, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A16B16G16R16F, D3DPOOL_DEFAULT, &g_gi_target, nullptr)) ||
+        FAILED(dev->CreateTexture(w, h, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A16B16G16R16F, D3DPOOL_DEFAULT, &g_gi_hist[0], nullptr)) ||
+        FAILED(dev->CreateTexture(w, h, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A16B16G16R16F, D3DPOOL_DEFAULT, &g_gi_hist[1], nullptr))) {
+        release(g_gi_target);
+        release(g_gi_hist[0]);
+        release(g_gi_hist[1]);
+        return false;
+    }
+    g_gi_w = w;
+    g_gi_h = h;
+    return true;
+}
+
+// last frame's picture: the scene's size and format, with a mip chain when the device makes one (rough reflections)
+bool ensure_prev(IDirect3DDevice9* dev, const D3DSURFACE_DESC& d) {
+    if (g_prev_scene && g_prev_w == d.Width && g_prev_h == d.Height && g_prev_fmt == d.Format) return true;
+    release(g_prev_scene);
+    g_prev_valid = false;
+    g_prev_levels = 1;
+    const HRESULT hr = dev->CreateTexture(d.Width, d.Height, 0, D3DUSAGE_RENDERTARGET | D3DUSAGE_AUTOGENMIPMAP, d.Format,
+                                          D3DPOOL_DEFAULT, &g_prev_scene, nullptr);
+    if (hr == D3D_OK) {
+        for (UINT s = (std::max)(d.Width, d.Height); s > 1; s >>= 1) ++g_prev_levels;
+    } else {
+        release(g_prev_scene);
+        if (FAILED(dev->CreateTexture(d.Width, d.Height, 1, D3DUSAGE_RENDERTARGET, d.Format, D3DPOOL_DEFAULT, &g_prev_scene,
+                                      nullptr)))
+            return false;
+    }
+    g_prev_w = d.Width;
+    g_prev_h = d.Height;
+    g_prev_fmt = d.Format;
+    return true;
+}
+
+// the bound render target (the scene, at the main scene's first FILTER tag) into last frame's picture
+void capture_scene(IDirect3DDevice9* dev) {
+    IDirect3DSurface9* rt = nullptr;
+    IDirect3DSurface9* dst = nullptr;
+    D3DSURFACE_DESC d{};
+    g_prev_valid = false;
+    if (SUCCEEDED(dev->GetRenderTarget(0, &rt)) && SUCCEEDED(rt->GetDesc(&d)) && ensure_prev(dev, d) &&
+        SUCCEEDED(g_prev_scene->GetSurfaceLevel(0, &dst)) &&
+        SUCCEEDED(dev->StretchRect(rt, nullptr, dst, nullptr, D3DTEXF_NONE))) {
+        if (g_prev_levels > 1) g_prev_scene->GenerateMipSubLevels();
+        std::memcpy(g_prev_scene_vp, g_solid_vp, sizeof g_solid_vp);
+        g_prev_valid = g_solid_vp_ok && g_vp_fresh;
+    }
+    release(dst);
+    release(rt);
+}
+
+void set_linear_clamp(IDirect3DDevice9* dev, DWORD stage, IDirect3DTexture9* tex, bool mips) {
+    dev->SetTexture(stage, tex);
+    dev->SetSamplerState(stage, D3DSAMP_MINFILTER, D3DTEXF_LINEAR);
+    dev->SetSamplerState(stage, D3DSAMP_MAGFILTER, D3DTEXF_LINEAR);
+    dev->SetSamplerState(stage, D3DSAMP_MIPFILTER, mips ? D3DTEXF_LINEAR : D3DTEXF_NONE);
+    dev->SetSamplerState(stage, D3DSAMP_MAXMIPLEVEL, 0);
+    dev->SetSamplerState(stage, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP);
+    dev->SetSamplerState(stage, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP);
+    dev->SetSamplerState(stage, D3DSAMP_SRGBTEXTURE, FALSE);
 }
 
 // a texture to copy the scene into (its size and format), for FXAA
@@ -494,7 +599,8 @@ void draw_post() {
         D3DSURFACE_DESC pd;
         if (SUCCEEDED(depth->GetLevelDesc(0, &pd))) service_pick(dev, depth, pd, reinterpret_cast<const sCamera*>(camera));
     }
-    if (!(settings.ao || outlines_on() || settings.contact || settings.aa || highlight_on() || g_streak.on)) return;   // only a pick this frame
+    if (!(settings.ao || outlines_on() || settings.contact || settings.aa || highlight_on() || g_streak.on || settings.gi))
+        return;   // only a pick this frame
     g_diag.stage = 4;
     if (!ensure_shaders(dev)) return;
     g_diag.stage = 5;
@@ -576,6 +682,62 @@ void draw_post() {
     dev->SetPixelShaderConstantF(8, c8, 1);
     dev->SetPixelShaderConstantF(9, c9, 1);
     set_point_clamp(dev, 0, depth);
+
+    // GI: one bounce of last frame's picture from the surfaces around each pixel, steadied over frames, added to the scene
+    // (from a copy of it) before the AO darkens it
+    const bool gi = settings.gi && g_prev_valid && g_prev_scene && have_vp && ensure_gi(dev, desc.Width, desc.Height);
+    if (!gi) g_gi_valid = false;
+    if (gi) {
+        IDirect3DSurface9* s = nullptr;
+        const float c164[4] = { settings.gi_radius, settings.gi_strength, settings.gi_view ? 1.0f : 0.0f,
+                                static_cast<float>(g_gi_frame++ % 16) };
+        dev->SetPixelShaderConstantF(12, inv_vp, 4);
+        dev->SetPixelShaderConstantF(160, g_prev_scene_vp, 4);
+        dev->SetPixelShaderConstantF(164, c164, 1);
+        dev->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
+        dev->SetRenderState(D3DRS_COLORWRITEENABLE, 0xF);
+        dev->SetDepthStencilSurface(nullptr);
+        // 1: gathered
+        g_gi_target->GetSurfaceLevel(0, &s);
+        dev->SetRenderTarget(0, s);
+        release(s);
+        set_linear_clamp(dev, 6, g_prev_scene, g_prev_levels > 1);
+        dev->SetPixelShader(g_ps_gi);
+        draw_fullscreen(dev, desc.Width, desc.Height);
+        // 2: blended with last frame's at the same world point
+        const int cur = g_gi_cur, prev = cur ^ 1;
+        g_gi_hist[cur]->GetSurfaceLevel(0, &s);
+        dev->SetRenderTarget(0, s);
+        release(s);
+        set_point_clamp(dev, 7, g_gi_target);
+        set_linear_clamp(dev, 3, g_gi_hist[prev], false);
+        const float c20[4] = { g_gi_valid ? 0.08f : 1.0f, 0.04f, 0.3f, 2.0f };
+        dev->SetPixelShaderConstantF(16, g_gi_prev_vp, 4);
+        dev->SetPixelShaderConstantF(20, c20, 1);
+        dev->SetPixelShader(g_ps_gi_temporal);
+        draw_fullscreen(dev, desc.Width, desc.Height);
+        dev->SetTexture(3, nullptr);
+        // 3: added to the scene
+        D3DSURFACE_DESC sd;
+        IDirect3DSurface9* copy = nullptr;
+        if (SUCCEEDED(scene->GetDesc(&sd)) && ensure_scene_copy(dev, sd) && SUCCEEDED(g_scene_copy->GetSurfaceLevel(0, &copy)) &&
+            SUCCEEDED(dev->StretchRect(scene, nullptr, copy, nullptr, D3DTEXF_NONE))) {
+            dev->SetRenderTarget(0, scene);
+            set_point_clamp(dev, 2, g_scene_copy);
+            set_point_clamp(dev, 7, g_gi_hist[cur]);
+            dev->SetRenderState(D3DRS_COLORWRITEENABLE, D3DCOLORWRITEENABLE_RED | D3DCOLORWRITEENABLE_GREEN | D3DCOLORWRITEENABLE_BLUE);
+            dev->SetPixelShader(g_ps_gi_apply);
+            draw_fullscreen(dev, sd.Width, sd.Height);
+            dev->SetTexture(2, nullptr);
+        }
+        release(copy);
+        dev->SetTexture(6, nullptr);
+        dev->SetTexture(7, nullptr);
+        dev->SetRenderTarget(0, scene);
+        std::memcpy(g_gi_prev_vp, vp, sizeof vp);
+        g_gi_cur = prev;
+        g_gi_valid = true;
+    }
 
     // the passes below multiply onto the scene (dest x src; the scene's alpha kept)
     dev->SetRenderState(D3DRS_BLENDOP, D3DBLENDOP_ADD);
@@ -870,6 +1032,56 @@ int __stdcall on_tag(const uint32_t* list, uint32_t index, uint32_t count) {
         if (g_diag.capture == 3) g_diag.capture = 2;
         if (g_diag.capture == 1) { g_diag.capture = 3; g_diag.nseq = 0; g_diag.count = count; }
         tags::on_dispatch_start();
+        g_solid_seen = false;
+        g_captured = false;
+    }
+    // reflections and GI: the main scene's view-projection at its first solid tag (the vertex constants still hold its
+    // depth pass's), the window the PBR materials trace in, and last frame's picture at its first FILTER tag
+    {
+        const uint32_t k = list[index * 2 + 1];
+        const uint32_t sub = (k >> 24) & 0x1F, pass = (k >> 20) & 0xF;
+        const bool main_scene = sub == kMainScene;
+        const uintptr_t render = *reinterpret_cast<uintptr_t*>(kRenderInstance);
+        IDirect3DDevice9* dev = render ? at<IDirect3DDevice9*>(render, kDevice) : nullptr;
+        const bool want = (settings.ssr || settings.gi) && !remix::settings.on && dev;
+        if (g_ssr_window && (index == 0 || !main_scene || pass >= 9)) {
+            g_ssr_window = false;
+            if (dev) {
+                const float off[4] = {};
+                dev->SetPixelShaderConstantF(198, off, 1);
+                dev->SetTexture(11, nullptr);
+                dev->SetTexture(12, nullptr);
+            }
+        }
+        // The view-projection: the vertex constants c0-c3 once a main-scene solid draw has set them (at its first tag they
+        // still hold the depth pass's, which isn't the view-projection: the second tag on), and again where the opaque
+        // passes end (what the streak and temporal AO read). Until then the PBR materials trace with last frame's.
+        const bool solid_range = want && main_scene && pass >= 2 && pass < 9;
+        if (solid_range && g_solid_seen && (!g_vp_fresh || (pass >= 6 && !g_vp_final))) {
+            float m[16];
+            if (SUCCEEDED(dev->GetVertexShaderConstantF(0, m, 4)) && (m[12] != 0.0f || m[13] != 0.0f || m[14] != 0.0f)) {
+                std::memcpy(g_solid_vp, m, sizeof m);
+                g_solid_vp_ok = g_vp_fresh = true;
+                g_vp_final = pass >= 6;
+                if (settings.ssr) dev->SetPixelShaderConstantF(190, g_solid_vp, 4);   // (a PBR shader may be bound already)
+            }
+        }
+        if (solid_range && !g_solid_seen) {
+            g_solid_seen = true;
+            g_ssr_window = true;
+            g_vp_fresh = g_vp_final = false;
+            if (const uintptr_t camera = *reinterpret_cast<uintptr_t*>(kCameraInstance)) {
+                const MtMatrix& P = reinterpret_cast<const sCamera*>(camera)->viewports[0].mProjMat;
+                g_proj3[0] = P.m3.z;
+                g_proj3[1] = P.m4.z;
+                g_proj3[2] = P.m3.w;
+            }
+        }
+        if (want && main_scene && pass >= 9 && !g_captured) {
+            g_captured = true;
+            capture_scene(dev);
+        }
+        if (!want) g_prev_valid = false;
     }
     // object IDs: before each depth-pass command (any view), c220 = the ID of the model that made it
     if (tags::enabled) {
@@ -897,7 +1109,8 @@ int __stdcall on_tag(const uint32_t* list, uint32_t index, uint32_t count) {
         const uintptr_t render = *reinterpret_cast<uintptr_t*>(kRenderInstance);
         if (render && remix::on_tag(at<void*>(render, kDevice), list, index, count)) return 1;
     }
-    if (g_done || !(settings.ao || outlines_on() || settings.contact || settings.aa || highlight_on() || g_streak.on || g_pick_pending))
+    if (g_done || !(settings.ao || outlines_on() || settings.contact || settings.aa || highlight_on() || g_streak.on || g_pick_pending ||
+                    settings.gi))
         return 0;
     const uint32_t key = list[index * 2 + 1];
     if (((key >> 24) & 0x1F) == kMainScene) {
@@ -1032,7 +1245,8 @@ std::optional<std::string> PostFX::on_initialize() {
 }
 
 void PostFX::on_frame(fmilliseconds& dt) {
-    if ((settings.ao || outlines_on() || settings.contact || settings.aa || g_streak.on) && g_want_compile && !g_compiling)
+    if ((settings.ao || outlines_on() || settings.contact || settings.aa || g_streak.on || settings.gi) && g_want_compile &&
+        !g_compiling)
         start_compile();
     // the sun for contact shadows: the stage's shadow light (uShadow mInfiniteLightDir +0x40), straight down without one
     {
@@ -1052,6 +1266,7 @@ void PostFX::on_frame(fmilliseconds& dt) {
 void PostFX::on_reset() { release_device_objects(); remix::on_reset(); }
 
 static void draw_outline_gui();
+static void draw_gi_gui();
 
 static void draw_contact_gui() {
     ImGui::Checkbox(_("Contact shadows"), &settings.contact);
@@ -1107,6 +1322,7 @@ void PostFX::on_gui_frame(int display) {
     tex_filter::draw_gui();
     remix::draw_gui();
     draw_contact_gui();
+    draw_gi_gui();
     ImGui::Checkbox(_("Ambient occlusion"), &settings.ao);
     ImGui::SameLine();
     help_marker(_("Darkens creases, corners and the ground around characters, where light from the surroundings can't "
@@ -1139,6 +1355,60 @@ void PostFX::on_gui_frame(int display) {
                             st.from_file ? _(", from the shader file") : "");
     ImGui::PopID();
     ImGui::Unindent(lineIndent);
+}
+
+void post_fx::ssr::on_bind(IDirect3DDevice9* dev) {
+    float c198[4] = {};
+    if (g_ssr_window && settings.ssr && g_prev_valid && g_solid_vp_ok && g_prev_scene) {
+        const uintptr_t render = *reinterpret_cast<uintptr_t*>(kRenderInstance);
+        const uintptr_t depth_obj = render ? at<uintptr_t>(render, kDepthTexture) : 0;
+        IDirect3DTexture9* depth = depth_obj ? at<IDirect3DTexture9*>(depth_obj, kTexD3D) : nullptr;
+        if (depth && g_proj3[1] != 0.0f) {
+            set_point_clamp(dev, 11, depth);
+            set_linear_clamp(dev, 12, g_prev_scene, g_prev_levels > 1);
+            dev->SetPixelShaderConstantF(190, g_solid_vp, 4);
+            dev->SetPixelShaderConstantF(194, g_prev_scene_vp, 4);
+            const float c199[4] = { g_proj3[0], g_proj3[1], g_proj3[2], static_cast<float>((std::min)(g_prev_levels - 1, 6)) };
+            dev->SetPixelShaderConstantF(199, c199, 1);
+            c198[0] = 1.0f;
+            c198[1] = settings.ssr_strength;
+            c198[2] = 40.0f;      // cm: how far behind the depth a step still counts as a hit
+            c198[3] = 2500.0f;    // cm: the ray's reach
+        }
+    }
+    dev->SetPixelShaderConstantF(198, c198, 1);
+}
+
+static void draw_gi_gui() {
+    ImGui::Checkbox(_("Screen-space reflections"), &settings.ssr);
+    ImGui::SameLine();
+    Mod::help_marker(_("PBR materials reflect what's on screen (the stage, characters, effects) instead of only the blurry "
+                       "surroundings: each pixel follows its reflection through the frame's depth and takes the colour from "
+                       "the last frame. Where the ray finds nothing on screen, the material's usual reflection stays."));
+    if (settings.ssr) {
+        ImGui::Indent(Mod::lineIndent);
+        ImGui::PushID("PostFX_SSR");
+        ImGui::SliderFloat(_("Strength"), &settings.ssr_strength, 0.0f, 1.0f, "%.2f");
+        ImGui::SameLine();
+        Mod::help_marker(_("How much a found reflection replaces the material's usual one."));
+        ImGui::PopID();
+        ImGui::Unindent(Mod::lineIndent);
+    }
+    ImGui::Checkbox(_("Bounce light (GI)"), &settings.gi);
+    ImGui::SameLine();
+    Mod::help_marker(_("Surfaces light each other with their own colour: a lit floor brightens a character's underside, a red "
+                       "wall tints what's beside it, fire and glows light their surroundings. Gathered from the last frame's "
+                       "picture around each pixel and steadied over frames; only what's on screen counts."));
+    if (!settings.gi) return;
+    ImGui::Indent(Mod::lineIndent);
+    ImGui::PushID("PostFX_GI");
+    ImGui::SliderFloat(_("Strength"), &settings.gi_strength, 0.0f, 3.0f, "%.2f");
+    ImGui::SliderFloat(_("Radius"), &settings.gi_radius, 50.0f, 600.0f, "%.0f cm");
+    ImGui::SameLine();
+    Mod::help_marker(_("How far apart surfaces still light each other."));
+    ImGui::Checkbox(_("Show the bounce alone"), &settings.gi_view);
+    ImGui::PopID();
+    ImGui::Unindent(Mod::lineIndent);
 }
 
 void post_fx::streak::set(bool on, float opacity, float length_frames, const float rgb[3], bool cycle, float hue) {
@@ -1208,6 +1478,11 @@ void PostFX::on_config_load(const utility::Config& cfg) {
     tex_filter::load(cfg);
     remix::load(cfg);
     settings.contact = cfg.get<bool>("postfx_contact").value_or(d.contact);
+    settings.ssr = cfg.get<bool>("postfx_ssr").value_or(d.ssr);
+    settings.ssr_strength = std::clamp(cfg.get<float>("postfx_ssr_strength").value_or(d.ssr_strength), 0.0f, 1.0f);
+    settings.gi = cfg.get<bool>("postfx_gi").value_or(d.gi);
+    settings.gi_strength = std::clamp(cfg.get<float>("postfx_gi_strength").value_or(d.gi_strength), 0.0f, 3.0f);
+    settings.gi_radius = std::clamp(cfg.get<float>("postfx_gi_radius").value_or(d.gi_radius), 50.0f, 600.0f);
     settings.aa = cfg.get<bool>("postfx_aa").value_or(d.aa);
     settings.highlight = cfg.get<bool>("postfx_highlight").value_or(d.highlight);
     settings.aa_softness = std::clamp(cfg.get<float>("postfx_aa_softness").value_or(d.aa_softness), 0.0f, 1.0f);
@@ -1223,8 +1498,10 @@ void PostFX::on_config_load(const utility::Config& cfg) {
     settings.outline_color[2] = std::clamp(cfg.get<float>("postfx_outline_b").value_or(d.outline_color[2]), 0.0f, 1.0f);
     cfg_settings = settings;
     if (test_switch("DMC4_NO_GFX")) {   // test runs (netplay soak, frame-rate checks): the passes off, the cfg keeps its values
-        settings.ao = settings.contact = settings.aa = settings.outline = false;
+        settings.ao = settings.contact = settings.aa = settings.outline = settings.ssr = settings.gi = false;
     }
+    if (test_switch("DMC4_GI")) settings.gi = true;            // test runs: bounce light on (the cfg keeps its value)
+    if (test_switch("DMC4_GI_VIEW")) settings.gi = settings.gi_view = true;
 }
 
 void PostFX::on_config_save(utility::Config& cfg) {
@@ -1234,7 +1511,10 @@ void PostFX::on_config_save(utility::Config& cfg) {
         saved.contact = cfg_settings.contact;
         saved.aa = cfg_settings.aa;
         saved.outline = cfg_settings.outline;
+        saved.ssr = cfg_settings.ssr;
+        saved.gi = cfg_settings.gi;
     }
+    if (test_switch("DMC4_GI") || test_switch("DMC4_GI_VIEW")) { saved.gi = cfg_settings.gi; saved.gi_view = false; }
     cfg.set<bool>("postfx_ao", saved.ao);
     cfg.set<float>("postfx_ao_strength", saved.ao_strength);
     cfg.set<float>("postfx_ao_radius", saved.ao_radius);
@@ -1243,6 +1523,11 @@ void PostFX::on_config_save(utility::Config& cfg) {
     tex_filter::save(cfg);
     remix::save(cfg);
     cfg.set<bool>("postfx_contact", saved.contact);
+    cfg.set<bool>("postfx_ssr", saved.ssr);
+    cfg.set<float>("postfx_ssr_strength", saved.ssr_strength);
+    cfg.set<bool>("postfx_gi", saved.gi);
+    cfg.set<float>("postfx_gi_strength", saved.gi_strength);
+    cfg.set<float>("postfx_gi_radius", saved.gi_radius);
     cfg.set<bool>("postfx_aa", saved.aa);
     cfg.set<bool>("postfx_highlight", saved.highlight);
     cfg.set<float>("postfx_aa_softness", saved.aa_softness);

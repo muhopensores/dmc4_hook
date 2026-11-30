@@ -508,7 +508,8 @@ void tick(uintptr_t pl) {
         }
         post_fx::streak::emit(idx, ids, n, pos, prev, joints, nj);
     } else {
-        post_fx::streak::emit(idx, nullptr, 0);
+        // nothing new, but his place still: what's left of the streak keeps moving with the camera while it fades
+        post_fx::streak::emit(idx, nullptr, 0, pos, prev);
     }
     if (!trail) return;
     t.timer -= dt;
