@@ -16,6 +16,8 @@ bool        g_decided = false;
 HMODULE     g_module = nullptr;
 std::string g_note;          // what install_early did, logged once the log is up
 Kind        g_chosen = Kind::vanilla;   // the menu's choice (for the next start)
+Kind        g_wanted = Kind::vanilla;   // the choice this start was made with
+bool        g_fell_back = false;        // the wanted renderer couldn't be loaded: vanilla instead
 
 std::wstring game_dir() {
     wchar_t path[MAX_PATH] = {};
@@ -71,6 +73,7 @@ void install_early() {
         utility::Config cfg(config_file::name());
         g_chosen = parse(cfg.get("renderer").value_or("vanilla"));
     }
+    g_wanted = g_chosen;
     // a d3d9.dll in the game folder was loaded with the game: it decides (DXVK or Remix installed the old way)
     if (same_folder(module_path(imported), dir)) {
         g_running = exports_remix(imported) ? Kind::remix : Kind::dxvk;   // (no other d3d9.dll is installed that way)
@@ -87,6 +90,7 @@ void install_early() {
     const std::wstring path = dir + L"renderers\\" + (g_chosen == Kind::dxvk ? L"dxvk" : L"remix") + L"\\d3d9.dll";
     if (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) {
         g_note = std::string("renderers\\") + name(g_chosen) + "\\d3d9.dll isn't there: vanilla instead";
+        g_fell_back = true;
         return;
     }
     // (startup_proc runs from the game's entry point, outside the loader lock: loading a DLL is fine here)
@@ -95,6 +99,7 @@ void install_early() {
     if (!create || !write_import(kImportDirect3DCreate9, create)) {
         g_note = std::string("renderers\\") + name(g_chosen) + "\\d3d9.dll didn't load (error " + std::to_string(GetLastError()) +
                  "): vanilla instead";
+        g_fell_back = true;
         return;
     }
     write_import(kImportPerfGetStatus, GetProcAddress(m, "D3DPERF_GetStatus"));
@@ -111,24 +116,57 @@ bool decided() { return g_decided; }
 
 using namespace renderer_switch;
 
+namespace {
+// renderers\<kind>\d3d9.dll is in the game folder (vanilla always is)
+bool installed(Kind k) {
+    if (k == Kind::vanilla) return true;
+    const std::wstring path = game_dir() + L"renderers\\" + (k == Kind::dxvk ? L"dxvk" : L"remix") + L"\\d3d9.dll";
+    return GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES;
+}
+const ImVec4 kWarn(1.0f, 0.75f, 0.2f, 1.0f);
+} // namespace
+
 std::optional<std::string> RendererSwitch::on_initialize() {
-    spdlog::info("Renderer: {}", g_note);
+    if (g_fell_back || !g_decided) spdlog::warn("Renderer: {}", g_note);
+    else spdlog::info("Renderer: {}", g_note);
     return Mod::on_initialize();
 }
 
 void RendererSwitch::on_gui_frame(int) {
-    const char* labels[] = { _("Vanilla (Direct3D 9)"), _("DXVK (Vulkan)"), _("RTX Remix") };
+    // (what's installed: looked up every 2 s, not every frame)
+    static bool have[3] = { true, true, true };
+    static DWORD checked = 0;
+    if (checked == 0 || GetTickCount() - checked > 2000) {
+        checked = GetTickCount();
+        for (int k = 0; k < 3; ++k) have[k] = installed(static_cast<Kind>(k));
+    }
+    const std::string labels[3] = {
+        _("Vanilla (Direct3D 9)"),
+        std::string(_("DXVK (Vulkan)")) + (have[1] ? "" : _(" - not installed")),
+        std::string(_("RTX Remix")) + (have[2] ? "" : _(" - not installed")),
+    };
+    const char* items[3] = { labels[0].c_str(), labels[1].c_str(), labels[2].c_str() };
     int choice = static_cast<int>(g_chosen);
     ImGui::SetNextItemWidth(sameLineItemWidth);
-    if (ImGui::Combo(_("Renderer"), &choice, labels, 3)) g_chosen = static_cast<Kind>(choice);
+    if (ImGui::Combo(_("Renderer"), &choice, items, 3)) g_chosen = static_cast<Kind>(choice);
     ImGui::SameLine();
     help_marker(_("Which d3d9.dll the game draws with. Vanilla is the system's; DXVK and RTX Remix are loaded from the game "
-                  "folder's renderers\\dxvk and renderers\\remix (each holding that renderer's d3d9.dll). The game sets up "
-                  "its renderer once at startup, so a change applies from the next start. A d3d9.dll left in the game folder "
-                  "itself is loaded by Windows before the hook and wins: move it into renderers\\ to choose."));
+                  "folder's renderers\\dxvk and renderers\\remix (each holding that renderer's 32-bit d3d9.dll). The game sets "
+                  "up its renderer once at startup, so a change applies from the next start. A d3d9.dll left in the game "
+                  "folder itself is loaded by Windows before the hook and wins: move it into renderers\\ to choose."));
     ImGui::Indent(lineIndent);
     ImGui::TextDisabled(_("Running: %s"), g_note.c_str());
-    if (g_decided && g_chosen != g_running) ImGui::TextDisabled(_("Restart the game to switch."));
+    if (!g_decided)
+        ImGui::TextColored(kWarn, "%s", _("A d3d9.dll in the game folder decides the renderer: move it into renderers\\ to "
+                                         "choose here."));
+    else if (g_fell_back)
+        ImGui::TextColored(kWarn, _("%s was chosen but couldn't be loaded: the game runs on vanilla Direct3D 9."),
+                           g_wanted == Kind::dxvk ? "DXVK" : "RTX Remix");
+    if (!have[static_cast<int>(g_chosen)])
+        ImGui::TextColored(kWarn, _("renderers\\%s\\d3d9.dll isn't there: put that renderer's 32-bit d3d9.dll there, or the "
+                                    "game starts on vanilla."), name(g_chosen));
+    else if (g_decided && g_chosen != g_running)
+        ImGui::TextDisabled(_("Restart the game to switch."));
     ImGui::Unindent(lineIndent);
 }
 
