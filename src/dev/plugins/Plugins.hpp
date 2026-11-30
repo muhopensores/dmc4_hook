@@ -17,6 +17,8 @@ public:
     static bool mod_enabled;   // load plugins at start
 
     std::optional<std::string> on_initialize() override;
+    void on_frame(fmilliseconds& dt) override;   // api->render's on_device / on_present (the Present hook)
+    void on_reset() override;                     // api->render's on_reset
     void on_gui_frame(int display) override;
     void on_config_load(const utility::Config& cfg) override;
     void on_config_save(utility::Config& cfg) override;

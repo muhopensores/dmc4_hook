@@ -6,6 +6,7 @@
 #include "PluginMenus.hpp"
 #include "PluginUnits.hpp"
 #include "PluginThink.hpp"
+#include "PluginRender.hpp"
 #include "../../../plugin_sdk/include/dmc4_plugin.h"
 #include "../../mod.hpp"
 #include "imgui/imgui_internal.h"
@@ -317,6 +318,7 @@ const dmc4_api g_api = {
     api_unpatch,
     menus_api(),
     units_api(),
+    render_api(),
 };
 
 // ---- loading ----
@@ -453,6 +455,11 @@ void load_all(const char* folder, const utility::Config& cfg) {
     for (auto& up : g_plugins)
         if (up->enabled) load(*up);
     spdlog::info("Plugins: {} plugin DLL(s) in {}", g_plugins.size(), g_folder);
+}
+
+bool running(const dmc4_plugin* self) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    return self && self->state == State::Running;
 }
 
 bool run_guarded(dmc4_plugin* self, dmc4_callback fn, void* user, const char* what) {

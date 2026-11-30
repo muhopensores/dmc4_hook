@@ -43,7 +43,7 @@ extern "C" {
 #endif
 
 #define DMC4_PLUGIN_ABI 1          /* breaking changes: a plugin built for another ABI isn't loaded */
-#define DMC4_PLUGIN_API_VERSION 8 /* additions: functions appended to dmc4_api (and to the tables it points to) */
+#define DMC4_PLUGIN_API_VERSION 9 /* additions: functions appended to dmc4_api (and to the tables it points to) */
 
 #define DMC4_PLUGIN_EXPORT DMC4_EXTERN_C __declspec(dllexport)
 #define DMC4_PLUGIN_ABI_EXPORT() DMC4_PLUGIN_EXPORT uint32_t dmc4_plugin_abi(void) { return DMC4_PLUGIN_ABI; }
@@ -273,6 +273,43 @@ typedef struct dmc4_rooms_api {
     int (*check_script)(const char* text, char* error, uint32_t error_size);
 } dmc4_rooms_api;
 
+/* ---- rendering (api->render, version 9): the D3D9 device and points in the frame to draw at ----
+ *
+ * Render callbacks run on the thread that draws (not the game thread: don't touch game state there) and get the
+ * IDirect3DDevice9* as `device`. They must leave the device as they found it (render targets, shaders, states,
+ * textures, constants: a state block is the easy way). Resources in D3DPOOL_DEFAULT must be released in on_reset and
+ * made again afterwards (lazily, in the next callback). The game may run on DXVK (Vulkan) instead of Microsoft's D3D9:
+ * QueryInterface the device for DXVK's ID3D9VkInteropDevice to find out.
+ *   - on_device: once, at the first frame drawn after it is added (the device exists by then).
+ *   - on_reset: before the device resets (window mode / size changes).
+ *   - on_opaque: the main scene's opaque passes are done, nothing transparent or 2D drawn yet; the scene's render target
+ *     and depth surface are bound (dmc4_hook's own passes such as grass and ambient occlusion run here too).
+ *   - on_present: the frame is complete, before dmc4_hook's menu and Present. */
+typedef void (*dmc4_render_callback)(void* user, void* device);
+
+typedef struct dmc4_render_api {
+    /* the IDirect3DDevice9*, NULL before the window exists */
+    void* (*device)(void);
+    /* render callbacks (above); each returns an id > 0, 0 on failure */
+    int (*on_device)(dmc4_plugin* self, dmc4_render_callback fn, void* user);
+    int (*on_reset)(dmc4_plugin* self, dmc4_render_callback fn, void* user);
+    int (*on_opaque)(dmc4_plugin* self, dmc4_render_callback fn, void* user);
+    int (*on_present)(dmc4_plugin* self, dmc4_render_callback fn, void* user);
+    void (*remove)(dmc4_plugin* self, int id);
+    /* the frame's depth texture (an IDirect3DTexture9*, A8R8G8B8: depth z = r x 0.00389099144 + g x 1.51991853e-5 +
+     * a x 0.99609381 of the bytes / 255; b = the drawing model's object ID), NULL when there's none. Valid in on_opaque
+     * and on_present. */
+    void* (*depth_texture)(void);
+    /* the view-projection the main scene was drawn with this frame (the game's gXfViewProj as uploaded: 16 floats,
+     * clip = (dot(p, row0), dot(p, row1), dot(p, row2), dot(p, row3)) for p = (x, y, z, 1) in game cm). 1 = filled,
+     * 0 = not known yet this frame. Use it from on_opaque or on_present: the game's camera (below) is already the
+     * next frame's by then. */
+    int (*view_proj)(float out[16]);
+    /* the main view's camera as sCamera holds it (view and projection, D3D row-vector matrices, 16 floats each; the
+     * next frame's while the drawing thread draws this one). 1 = filled. */
+    int (*camera)(float view[16], float proj[16]);
+} dmc4_render_api;
+
 /* ---- the hook's mods (api->mods, version 5): read their settings, hold one for a while ----
  *
  * Mods are named as in the debug server's mods list (their class names: "InfDT", "HealthSettings", ...) and a setting
@@ -480,6 +517,11 @@ typedef struct dmc4_api {
 
     /* stage units from any room's files: load and spawn them anywhere (dmc4_units_api above) */
     const dmc4_units_api* units;
+
+    /* ---- version 9 ---- */
+
+    /* rendering: the D3D9 device, callbacks in the frame, its depth and matrices (dmc4_render_api above) */
+    const dmc4_render_api* render;
 } dmc4_api;
 
 #ifdef __cplusplus

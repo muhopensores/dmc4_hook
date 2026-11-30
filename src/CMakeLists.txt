@@ -483,6 +483,8 @@ set(DEV_SRC
   dev/plugins/PluginUnits.cpp
   dev/plugins/PluginThink.hpp
   dev/plugins/PluginThink.cpp
+  dev/plugins/PluginRender.hpp
+  dev/plugins/PluginRender.cpp
   dev/plugins/Plugins.hpp
   dev/plugins/Plugins.cpp
   dev/rooms/Rooms.hpp

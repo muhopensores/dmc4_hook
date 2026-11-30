@@ -1,5 +1,7 @@
 #include "Plugins.hpp"
 #include "PluginHost.hpp"
+#include "PluginRender.hpp"
+#include "../../ModFramework.hpp"
 #include "../../sdk/FrameHooks.hpp"
 #include <spdlog/spdlog.h>
 #include <shellapi.h>
@@ -23,8 +25,13 @@ std::optional<std::string> Plugins::on_initialize() {
         spdlog::error("Plugins: no frame hook; plugins' frame callbacks won't run");
         return "Failed to init Plugins (frame hook)";
     }
+    plugins::render_install();   // api->render's on_opaque, from PostFX's opaque callback
     return Mod::on_initialize();
 }
+
+void Plugins::on_frame(fmilliseconds& dt) { plugins::render_present(g_framework->get_d3d9_device()); }
+
+void Plugins::on_reset() { plugins::render_reset(); }
 
 void Plugins::on_gui_frame(int display) {
     if (display != DISPLAY_SYSTEM_A) return;

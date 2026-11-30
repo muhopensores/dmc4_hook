@@ -26,6 +26,7 @@ void save_config(utility::Config& cfg);
 // For api functions that call back into a plugin (players->run_as): fn(user) with crash isolation. A crash stops `self`
 // (its callbacks go, the reason is logged with `what`) and returns false.
 bool run_guarded(dmc4_plugin* self, dmc4_callback fn, void* user, const char* what);
+bool running(const dmc4_plugin* self);   // loaded and not stopped
 
 // For the api tables in other files: a line in the plugin's log (as api->log), and its DLL's file name.
 void plugin_log(dmc4_plugin* self, int level, const std::string& text);

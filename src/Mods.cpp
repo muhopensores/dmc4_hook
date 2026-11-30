@@ -227,9 +227,9 @@ Mods::Mods() {
     ADD_MOD(WaterWakes);     // players and enemies ripple interactive water (forces into uInteractiveWater's list)
     ADD_MOD(Grass);          // grass blades from SE-format grass files, drawn after the opaque scene (test)
     ADD_MOD(LightSwitches);  // light switches always on (off lights zeroed): no driver shader compile when effect lights appear
-    ADD_MOD(DebugServer);    // the MCP / debug server (off by default): tools talk to the running game
     ADD_MOD(Rooms);          // derived room classes (sdk/RoomClasses): made at startup, test room 900
     ADD_MOD(Plugins);        // plugin DLLs from the game folder's plugins\ (the plugin API, plugin_sdk\include\dmc4_plugin.h)
+    ADD_MOD(DebugServer);    // the MCP / debug server (off by default): tools talk to the running game (after Plugins: screenshots include on_present)
     // TEMP()
     ADD_MOD(DeterministicSimulation);
     ADD_MOD(CoopOnline);
