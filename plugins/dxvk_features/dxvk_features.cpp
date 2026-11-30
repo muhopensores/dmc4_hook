@@ -9,6 +9,7 @@
 // Low latency isn't here: DXVK has it built in (dxvk.conf, dxvk.latencySleep = True).
 #include "dmc4_plugin.h"
 #include "vk_bridge.hpp"
+#include "motion.hpp"
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -20,6 +21,7 @@ static vk_bridge::Image  test_image;
 static bool              test_on = false;
 static bool              test_logged = false;
 static unsigned          frame_no = 0;
+static bool              motion_on = false;   // nothing reads the velocity yet: only for its self-test
 
 static void log(int level, const char* text) { api->log(self, level, text); }
 
@@ -33,7 +35,15 @@ static void on_device(void*, void* device) {
     log(DMC4_LOG_INFO, "DXVK: Vulkan bridge ready (DXVK's device and queue)");
 }
 
-static void on_reset(void*, void*) { test_image.release(); }   // (a D3DPOOL_DEFAULT texture)
+static void on_reset(void*, void*) {   // (D3DPOOL_DEFAULT textures)
+    test_image.release();
+    motion::reset();
+}
+
+static void on_opaque(void*, void*) {
+    float vp[16];
+    if (motion_on && api->render->view_proj(vp)) motion::set_view_proj(vp);
+}
 
 static void hsv(float h, float out[3]) {
     const float k[3] = { 5.0f, 3.0f, 1.0f };
@@ -78,8 +88,9 @@ static void draw_textured(IDirect3DDevice9* dev, IDirect3DTexture9* tex, float x
 }
 
 static void on_present(void*, void* device) {
-    if (!test_on || !bridge.ready()) return;
     auto* dev = static_cast<IDirect3DDevice9*>(device);
+    if (motion_on) motion::update(dev, static_cast<IDirect3DTexture9*>(api->render->depth_texture()));
+    if (!test_on || !bridge.ready()) return;
     if (!test_image.texture &&
         !bridge.create_image(64, 64, D3DFMT_A8R8G8B8, VK_IMAGE_USAGE_TRANSFER_DST_BIT, test_image)) {
         log(DMC4_LOG_ERROR, "bridge test: CreateImage failed");
@@ -126,6 +137,11 @@ DMC4_PLUGIN_EXPORT int dmc4_plugin_init(const dmc4_api* a, dmc4_plugin* s, dmc4_
     }
     const char* t = std::getenv("DMC4_DXVK_BRIDGE_TEST");
     test_on = t && *t && *t != '0';
+    const char* m = std::getenv("DMC4_DXVK_MV_TEST");
+    motion_on = m && *m && *m != '0';
+    motion::set_log([](int level, const char* text) { log(level, text); });
+    motion::set_test(motion_on);
+    api->render->on_opaque(self, on_opaque, nullptr);
     api->render->on_device(self, on_device, nullptr);
     api->render->on_reset(self, on_reset, nullptr);
     api->render->on_present(self, on_present, nullptr);

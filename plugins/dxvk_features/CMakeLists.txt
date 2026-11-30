@@ -2,6 +2,8 @@
 add_library(dxvk_features SHARED
   dxvk_features.cpp
   vk_bridge.cpp
+  motion.cpp
+  motion.hpp
   vk_bridge.hpp
   dxvk_interop.h)
 target_include_directories(dxvk_features PRIVATE
