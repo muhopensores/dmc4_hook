@@ -186,6 +186,7 @@ uint8_t                g_streak_ids[4][streak::kMaxIds] = {};   // guarded: each
 float                  g_streak_pos[4][2][3] = {};              // guarded: each player's position now and the tick before
 float                  g_streak_joints[4][streak::kMaxJoints][4] = {};   // guarded: joints (xyz, w 1 = used)
 int                    g_echo_cur = 0;
+int                    g_echo_idle = 1000;      // frames since a player last emitted
 bool                   g_echo_valid = false;
 float                  g_echo_prev_vp[16] = {};
 uint32_t               g_echo_frame = 0;
@@ -241,6 +242,7 @@ std::atomic<bool>            g_pick_pending{ false };
 IDirect3DTexture9*           g_pick_rt = nullptr;  // 1 x 1, D3DPOOL_DEFAULT: released on reset
 IDirect3DSurface9*           g_pick_sys = nullptr; // 1 x 1 system memory copy
 bool                   g_done = false;          // AO drawn in this dispatch
+bool                   g_prof_main = false, g_prof_post = false, g_prof_filter = false;   // the GPU profiler's phase marks
 
 // Diagnostics, found in memory by their magic (the debug server's read; tests without the panel)
 struct Diag {
@@ -266,7 +268,123 @@ template <class T> void release(T*& p) {
     if (p) { p->Release(); p = nullptr; }
 }
 
+// ---- GPU profiler (test switch DMC4_GPU_PROFILE) ----
+// Timestamp queries at the dispatch's phases and around each PostFX pass; a mark closes the section named after it. Read
+// kRing frames later without waiting (a frame not ready by then is dropped); the averages go to the log every 2 s.
+namespace prof {
+constexpr int kMarks = 24, kRing = 4;
+struct Frame {
+    IDirect3DQuery9* disjoint = nullptr;
+    IDirect3DQuery9* freq = nullptr;
+    IDirect3DQuery9* ts[kMarks] = {};
+    const char*      name[kMarks] = {};
+    int              n = 0;
+    bool             open = false, pending = false;
+};
+Frame g_ring[kRing];
+int   g_cur = -1;
+int   g_state = 0;      // 0 not looked yet, 1 on, -1 off (no switch, or the device can't time)
+struct Acc {
+    const char* name;
+    double      ms;
+    int         frames;
+};
+std::vector<Acc> g_acc;
+double g_total = 0.0;
+int    g_frames = 0, g_dropped = 0;
+DWORD  g_last_log = 0;
+
+bool on() {
+    if (g_state == 0) g_state = test_switch("DMC4_GPU_PROFILE") ? 1 : -1;
+    return g_state > 0;
+}
+
+void release_all() {
+    for (Frame& f : g_ring) {
+        release(f.disjoint);
+        release(f.freq);
+        for (IDirect3DQuery9*& q : f.ts) release(q);
+        f.n = 0;
+        f.open = f.pending = false;
+    }
+    g_cur = -1;
+}
+
+bool collect(Frame& f) {
+    BOOL disjoint = TRUE;
+    UINT64 freq = 0, ts[kMarks] = {};
+    if (f.disjoint->GetData(&disjoint, sizeof disjoint, 0) != S_OK || f.freq->GetData(&freq, sizeof freq, 0) != S_OK)
+        return false;
+    for (int i = 0; i < f.n; ++i)
+        if (f.ts[i]->GetData(&ts[i], sizeof ts[i], 0) != S_OK) return false;
+    if (disjoint || freq == 0 || f.n < 2) return true;
+    for (int i = 1; i < f.n; ++i) {
+        const double ms = static_cast<double>(ts[i] - ts[i - 1]) * 1000.0 / static_cast<double>(freq);
+        auto it = std::find_if(g_acc.begin(), g_acc.end(), [&](const Acc& a) { return std::strcmp(a.name, f.name[i]) == 0; });
+        if (it == g_acc.end()) g_acc.push_back({ f.name[i], ms, 1 });
+        else { it->ms += ms; ++it->frames; }
+    }
+    g_total += static_cast<double>(ts[f.n - 1] - ts[0]) * 1000.0 / static_cast<double>(freq);
+    ++g_frames;
+    return true;
+}
+
+bool make(IDirect3DDevice9* dev, D3DQUERYTYPE type, IDirect3DQuery9*& q) {
+    if (!q && FAILED(dev->CreateQuery(type, &q))) {
+        spdlog::warn("PostFX GPU profile: the device can't make timestamp queries");
+        g_state = -1;
+        return false;
+    }
+    return true;
+}
+
+void mark(IDirect3DDevice9* dev, const char* name) {
+    if (g_state <= 0 || g_cur < 0 || !dev) return;
+    Frame& f = g_ring[g_cur];
+    if (!f.open || f.n >= kMarks || !make(dev, D3DQUERYTYPE_TIMESTAMP, f.ts[f.n])) return;
+    f.ts[f.n]->Issue(D3DISSUE_END);
+    f.name[f.n++] = name;
+}
+
+void end(IDirect3DDevice9* dev, const char* last);
+
+void begin(IDirect3DDevice9* dev) {
+    if (!on() || !dev) return;
+    if (g_cur >= 0 && g_ring[g_cur].open) end(dev, "screen+idle");   // (no SCREEN pass: ends at the next frame)
+    g_cur = (g_cur + 1) % kRing;
+    Frame& f = g_ring[g_cur];
+    if (f.pending && !collect(f)) ++g_dropped;
+    f.pending = false;
+    if (!make(dev, D3DQUERYTYPE_TIMESTAMPDISJOINT, f.disjoint) || !make(dev, D3DQUERYTYPE_TIMESTAMPFREQ, f.freq)) return;
+    f.n = 0;
+    f.open = true;
+    f.disjoint->Issue(D3DISSUE_BEGIN);
+    mark(dev, "start");
+    if (GetTickCount() - g_last_log > 2000 && g_frames > 0) {
+        g_last_log = GetTickCount();
+        std::string s;
+        for (const Acc& a : g_acc) s += fmt::format("{} {:.3f}, ", a.name, a.ms / a.frames);
+        spdlog::info("GPU ms (mean of {} frames, {} dropped): {}total {:.3f}", g_frames, g_dropped, s, g_total / g_frames);
+        g_acc.clear();
+        g_total = 0.0;
+        g_frames = g_dropped = 0;
+    }
+}
+
+void end(IDirect3DDevice9* dev, const char* last) {
+    if (g_state <= 0 || g_cur < 0) return;
+    Frame& f = g_ring[g_cur];
+    if (!f.open) return;
+    mark(dev, last);
+    f.freq->Issue(D3DISSUE_END);
+    f.disjoint->Issue(D3DISSUE_END);
+    f.open = false;
+    f.pending = true;
+}
+} // namespace prof
+
 void release_device_objects() {
+    prof::release_all();
     // (the reflections' textures may still be bound to s11 / s12: the device holds a reference, which a Reset refuses)
     if (const uintptr_t render = *reinterpret_cast<uintptr_t*>(kRenderInstance))
         if (IDirect3DDevice9* dev = at<IDirect3DDevice9*>(render, kDevice)) {
@@ -337,7 +455,8 @@ bool ensure_target(IDirect3DDevice9* dev, UINT w, UINT h) {
     release(g_ao_hist[0]);
     release(g_ao_hist[1]);
     g_hist_valid = false;
-    if (FAILED(dev->CreateTexture(w, h, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT, &g_ao_target, nullptr)))
+    if (FAILED(dev->CreateTexture((w + 1) / 2, (h + 1) / 2, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT,
+                                  &g_ao_target, nullptr)))   // (half resolution: the blur upsamples it)
         return false;
     // temporal AO's targets (without them it stays off)
     if (FAILED(dev->CreateTexture(w, h, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT, &g_ao_blur, nullptr)) ||
@@ -395,14 +514,15 @@ bool ensure_prev(IDirect3DDevice9* dev, const D3DSURFACE_DESC& d) {
     release(g_prev_scene);
     g_prev_valid = false;
     g_prev_levels = 1;
-    const HRESULT hr = dev->CreateTexture(d.Width, d.Height, 0, D3DUSAGE_RENDERTARGET | D3DUSAGE_AUTOGENMIPMAP, d.Format,
-                                          D3DPOOL_DEFAULT, &g_prev_scene, nullptr);
+    // half resolution (reflections and GI read it blurred: the mip by roughness, GI's mip 1)
+    const UINT w = (std::max)(d.Width / 2, 1u), h = (std::max)(d.Height / 2, 1u);
+    const HRESULT hr = dev->CreateTexture(w, h, 0, D3DUSAGE_RENDERTARGET | D3DUSAGE_AUTOGENMIPMAP, d.Format, D3DPOOL_DEFAULT,
+                                          &g_prev_scene, nullptr);
     if (hr == D3D_OK) {
-        for (UINT s = (std::max)(d.Width, d.Height); s > 1; s >>= 1) ++g_prev_levels;
+        for (UINT s = (std::max)(w, h); s > 1; s >>= 1) ++g_prev_levels;
     } else {
         release(g_prev_scene);
-        if (FAILED(dev->CreateTexture(d.Width, d.Height, 1, D3DUSAGE_RENDERTARGET, d.Format, D3DPOOL_DEFAULT, &g_prev_scene,
-                                      nullptr)))
+        if (FAILED(dev->CreateTexture(w, h, 1, D3DUSAGE_RENDERTARGET, d.Format, D3DPOOL_DEFAULT, &g_prev_scene, nullptr)))
             return false;
     }
     g_prev_w = d.Width;
@@ -419,7 +539,7 @@ void capture_scene(IDirect3DDevice9* dev) {
     g_prev_valid = false;
     if (SUCCEEDED(dev->GetRenderTarget(0, &rt)) && SUCCEEDED(rt->GetDesc(&d)) && ensure_prev(dev, d) &&
         SUCCEEDED(g_prev_scene->GetSurfaceLevel(0, &dst)) &&
-        SUCCEEDED(dev->StretchRect(rt, nullptr, dst, nullptr, D3DTEXF_NONE))) {
+        SUCCEEDED(dev->StretchRect(rt, nullptr, dst, nullptr, D3DTEXF_LINEAR))) {
         if (g_prev_levels > 1) g_prev_scene->GenerateMipSubLevels();
         std::memcpy(g_prev_scene_vp, g_solid_vp, sizeof g_solid_vp);
         g_prev_valid = g_solid_vp_ok && g_vp_fresh;
@@ -651,6 +771,7 @@ void draw_post() {
     const float c8[4] = { 25.0f, settings.contact_darkness, 3000.0f, 0.0f };   // thickness (cm), darkness, gone at (cm)
     const float c9[4] = { settings.aa_softness, 0.125f, 0.0312f, 0.0f };          // FXAA: subpixel, edge thresholds
 
+    prof::mark(dev, "pfx setup");
     g_state->Capture();
     IDirect3DSurface9* scene = nullptr;
     IDirect3DSurface9* scene_depth = nullptr;
@@ -681,11 +802,14 @@ void draw_post() {
     dev->SetPixelShaderConstantF(7, c7, 1);
     dev->SetPixelShaderConstantF(8, c8, 1);
     dev->SetPixelShaderConstantF(9, c9, 1);
+    const float c21[4] = { 2.0f, 0.5f, 0.0f, 0.0f };   // the AO / GI targets are at half resolution
+    dev->SetPixelShaderConstantF(21, c21, 1);
+    const UINT half_w = (desc.Width + 1) / 2, half_h = (desc.Height + 1) / 2;
     set_point_clamp(dev, 0, depth);
 
     // GI: one bounce of last frame's picture from the surfaces around each pixel, steadied over frames, added to the scene
     // (from a copy of it) before the AO darkens it
-    const bool gi = settings.gi && g_prev_valid && g_prev_scene && have_vp && ensure_gi(dev, desc.Width, desc.Height);
+    const bool gi = settings.gi && g_prev_valid && g_prev_scene && have_vp && ensure_gi(dev, half_w, half_h);
     if (!gi) g_gi_valid = false;
     if (gi) {
         IDirect3DSurface9* s = nullptr;
@@ -703,7 +827,7 @@ void draw_post() {
         release(s);
         set_linear_clamp(dev, 6, g_prev_scene, g_prev_levels > 1);
         dev->SetPixelShader(g_ps_gi);
-        draw_fullscreen(dev, desc.Width, desc.Height);
+        draw_fullscreen(dev, half_w, half_h);
         // 2: blended with last frame's at the same world point
         const int cur = g_gi_cur, prev = cur ^ 1;
         g_gi_hist[cur]->GetSurfaceLevel(0, &s);
@@ -715,7 +839,7 @@ void draw_post() {
         dev->SetPixelShaderConstantF(16, g_gi_prev_vp, 4);
         dev->SetPixelShaderConstantF(20, c20, 1);
         dev->SetPixelShader(g_ps_gi_temporal);
-        draw_fullscreen(dev, desc.Width, desc.Height);
+        draw_fullscreen(dev, half_w, half_h);
         dev->SetTexture(3, nullptr);
         // 3: added to the scene
         D3DSURFACE_DESC sd;
@@ -739,6 +863,7 @@ void draw_post() {
         g_gi_valid = true;
     }
 
+    prof::mark(dev, "pfx gi");
     // the passes below multiply onto the scene (dest x src; the scene's alpha kept)
     dev->SetRenderState(D3DRS_BLENDOP, D3DBLENDOP_ADD);
     dev->SetRenderState(D3DRS_SRCBLEND, D3DBLEND_ZERO);
@@ -751,12 +876,12 @@ void draw_post() {
         if (settings.ao) {
             dev->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
             dev->SetPixelShader(g_ps_ao);
-            draw_fullscreen(dev, desc.Width, desc.Height);
+            draw_fullscreen(dev, half_w, half_h);
         }
         if (settings.contact) {
             dev->SetRenderState(D3DRS_ALPHABLENDENABLE, settings.ao ? TRUE : FALSE);
             dev->SetPixelShader(g_ps_contact);
-            draw_fullscreen(dev, desc.Width, desc.Height);
+            draw_fullscreen(dev, half_w, half_h);
         }
 
         if (g_diag.capture == 5) {
@@ -821,11 +946,20 @@ void draw_post() {
         }
     }
 
+    prof::mark(dev, "pfx ao+contact");
     // AfterImage's streak: the models of the players whose trail is open (their object IDs in the depth) kept in the
     // echo target every frame, carried with the camera and faded, added as a solid glow where it stands in front of what
     // is there now
     const StreakSettings streak = g_streak;
-    if (streak.on && have_vp && tags::enabled && ensure_echo(dev, desc)) {
+    bool emitting = false;
+    {
+        std::lock_guard lock(g_streak_mutex);
+        for (const auto& player : g_streak_ids) emitting = emitting || player[0] != 0;
+    }
+    g_echo_idle = emitting ? 0 : g_echo_idle + 1;
+    // an echo fades by 0.05 ^ (1 / length) a frame and counts until 0.002: gone after about 2.1 x length frames
+    const bool streak_live = g_echo_idle <= static_cast<int>(2.2f * (std::max)(streak.length, 1.0f)) + 2;
+    if (streak.on && streak_live && have_vp && tags::enabled && ensure_echo(dev, desc)) {
         // per player: his models' IDs (8 a player, 2 registers) and where his silhouette was last tick relative to now on
         // screen (his position then and now, both seen with this frame's camera)
         float ids[4 * streak::kMaxIds] = {};
@@ -947,6 +1081,7 @@ void draw_post() {
         g_echo_valid = false;
     }
 
+    prof::mark(dev, "pfx streak");
     // 3: ink lines, multiplied onto the scene (part of the cel look: only with cel shading on)
     if (outlines_on()) {
         dev->SetRenderTarget(0, scene);
@@ -957,6 +1092,7 @@ void draw_post() {
         draw_fullscreen(dev, desc.Width, desc.Height);
     }
 
+    prof::mark(dev, "pfx outlines");
     // the selected object's outline (its ID in the depth texture's blue byte), alpha blended
     const uint8_t sel_id = settings.highlight ? tags::id_of(selection::unit()) : 0;
     if (sel_id) {
@@ -974,6 +1110,7 @@ void draw_post() {
         draw_fullscreen(dev, desc.Width, desc.Height);
     }
 
+    prof::mark(dev, "pfx highlight");
     // anti-aliasing, last: the scene (with everything above) copied out, FXAA'd back over it
     if (settings.aa) {
         D3DSURFACE_DESC sd;
@@ -999,6 +1136,7 @@ void draw_post() {
         release(copy);
     }
 
+    prof::mark(dev, "pfx fxaa");
     // back as the game had it (SetRenderTarget resets the viewport, so the state block goes last)
     dev->SetTexture(1, nullptr);
     dev->SetRenderTarget(0, scene);
@@ -1034,6 +1172,19 @@ int __stdcall on_tag(const uint32_t* list, uint32_t index, uint32_t count) {
         tags::on_dispatch_start();
         g_solid_seen = false;
         g_captured = false;
+        g_prof_main = g_prof_post = g_prof_filter = false;
+        if (const uintptr_t render = *reinterpret_cast<uintptr_t*>(kRenderInstance)) prof::begin(at<IDirect3DDevice9*>(render, kDevice));
+    }
+    if (prof::g_state > 0) {
+        const uint32_t k = list[index * 2 + 1];
+        const bool main_scene = ((k >> 24) & 0x1F) == kMainScene;
+        const uint32_t pass = (k >> 20) & 0xF;
+        const uintptr_t render = *reinterpret_cast<uintptr_t*>(kRenderInstance);
+        IDirect3DDevice9* dev = render ? at<IDirect3DDevice9*>(render, kDevice) : nullptr;
+        if (main_scene && pass >= 1 && !g_prof_main) { g_prof_main = true; prof::mark(dev, "sub-scenes"); }
+        if (main_scene && pass >= kPassTransparent && !g_prof_post) { g_prof_post = true; prof::mark(dev, "main opaque"); }
+        if (main_scene && pass >= 9 && !g_prof_filter) { g_prof_filter = true; prof::mark(dev, "transparent+effects"); }
+        if (main_scene && pass >= 10) prof::end(dev, "tonemap (filters)");   // (the HUD after it isn't timed)
     }
     // reflections and GI: the main scene's view-projection at its first solid tag (the vertex constants still hold its
     // depth pass's), the window the PBR materials trace in, and last frame's picture at its first FILTER tag
@@ -1101,8 +1252,10 @@ int __stdcall on_tag(const uint32_t* list, uint32_t index, uint32_t count) {
         if (((k >> 24) & 0x1F) == kMainScene && ((k >> 20) & 0xF) >= kPassTransparent) {
             g_opaque_done = true;
             const uintptr_t render = *reinterpret_cast<uintptr_t*>(kRenderInstance);
-            if (IDirect3DDevice9* dev = render ? at<IDirect3DDevice9*>(render, kDevice) : nullptr)
+            if (IDirect3DDevice9* dev = render ? at<IDirect3DDevice9*>(render, kDevice) : nullptr) {
                 for (int i = 0; i < g_opaque_count; ++i) g_opaque[i](dev);
+                prof::mark(dev, "grass (opaque callbacks)");
+            }
         }
     }
     if (remix::settings.on) {

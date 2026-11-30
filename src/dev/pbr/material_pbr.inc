@@ -765,8 +765,11 @@ float4 ssr_trace(float3 wpos, float3 R, float rough, float noise, float ofs) {
     const float iw0 = 1.0 / c0.w, iw1 = 1.0 / c1.w;
     const float bias = 1.0 + c0.w * 0.003;              // off the surface itself: depth precision
     float before = 0.0, hit = -1.0;
+    // 20 steps for sharp reflections, down to 10 for rough ones (read from a blurred mip: a near miss doesn't show)
+    const float steps = floor(lerp(20.0, 10.0, saturate((rough - 0.3) / 0.3)));
     [loop] for (int k = 1; k <= 20; ++k) {
-        const float f = (k - 1.0 + noise) / 20.0;
+        if (k > steps) break;
+        const float f = (k - 1.0 + noise) / steps;
         const float t = f * f;
         const float2 uv = lerp(uv0, uv1, t);
         if (any(uv != saturate(uv))) break;
@@ -1062,7 +1065,9 @@ R"hlsl(
 #else
     const float ssr_noise = 0.5;
 #endif
-    float4 ssr = ssr_trace(i.wpos, R, rough_aa, ssr_noise, ssr_ofs);
+    // (not traced where the reflection is too faint to see: under 1 % of the light it reflects)
+    float4 ssr = max(envf.r, max(envf.g, envf.b)) * abs(knobs.w) * so > 0.01 ? ssr_trace(i.wpos, R, rough_aa, ssr_noise, ssr_ofs)
+                                                                             : float4(0, 0, 0, 0);
 #if HAIR_ON
     if (s.hair > 0.5) ssr = 0;
 #endif

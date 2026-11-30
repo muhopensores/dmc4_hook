@@ -31,6 +31,8 @@ float4 gSel     : register(c10);    // the selected object's ID / 255, line widt
 float4 gSelColor: register(c11);    // the highlight's colour
 float4 gInvVP[4] : register(c12);   // temporal: rows of inverse(this frame's view-projection): world = (dot(clip, r0), ...)
 float4 gPrevVP[4]: register(c16);   // temporal: rows of last frame's view-projection
+float4 gHalf     : register(c21);   // x the AO / GI targets' texel in full-resolution pixels (2: half resolution), y the
+                                    // shift (px) that puts a half-resolution pixel on a full-resolution texel's centre
 float4 gTemporal : register(c20);   // temporal: x this frame's weight at rest (1 = no history), y distance tolerance
                                     // (fraction), z the weight when moving, w the move (px) that gets it
 sampler2D gHist  : register(s3);    // temporal: last frame's result (r AO, g distance in cm), linear, clamp
@@ -71,6 +73,7 @@ float2 uv_of(float3 q) {
 }
 
 float4 ps_ao(float2 uv : TEXCOORD0, float2 vpos : VPOS) : COLOR0 {
+    uv -= gHalf.y * gScreen.xy;   // (a half-resolution pixel's centre is a texel border: the depth reads would flip)
     float z = raw_depth(uv);
     if (z >= 0.99999) return 1;                              // nothing drawn here (sky)
     float3 p = position(uv, z);
@@ -113,7 +116,7 @@ float4 ps_blur(float2 uv : TEXCOORD0) : COLOR0 {
     float sum = 0, wsum = 0;
     for (int y = -2; y < 2; ++y) {
         for (int x = -2; x < 2; ++x) {
-            float2 t = uv + float2(x, y) * gScreen.xy;          // 4 x 4 texels: the pattern's whole cell
+            float2 t = uv + float2(x, y) * gHalf.x * gScreen.xy;   // 4 x 4 AO texels: the pattern's whole cell
             float ds = distance_of(raw_depth(t));
             float w = 1.0 / (0.001 + abs(ds - dc) / dc * 50.0);   // samples on another surface count little
             sum += tex2Dlod(gAo, float4(t, 0, 0)).r * w;
@@ -322,6 +325,7 @@ float bayer4(float2 vpos) {
 // into the AO target and blurred with it (ps_blur), not straight onto the scene: 2026-11-23, "prone to bugging out and
 // shimmering".
 float4 ps_contact(float2 uv : TEXCOORD0, float2 vpos : VPOS) : COLOR0 {
+    uv -= gHalf.y * gScreen.xy;
     float z = raw_depth(uv);
     if (z >= 0.99999) return 1;
     float3 p = position(uv, z);
@@ -465,6 +469,7 @@ float ign(float2 vpos) { return frac(52.9829189 * frac(dot(vpos, float2(0.067110
 // frame's picture shows that world point, by how squarely it lies above the pixel's surface, fading with distance.
 // Samples on the pixel's own plane don't count (they don't face it). Out: rgb linear.
 float4 ps_gi(float2 uv : TEXCOORD0, float2 vpos : VPOS) : COLOR0 {
+    uv -= gHalf.y * gScreen.xy;
     float z = raw_depth(uv);
     if (z >= 0.99999) return 0;
     float3 p = position(uv, z);
@@ -497,6 +502,7 @@ float4 ps_gi(float2 uv : TEXCOORD0, float2 vpos : VPOS) : COLOR0 {
 
 // the gathered light blended with last frame's result at the same world point (as ps_temporal); out: rgb, a distance (cm)
 float4 ps_gi_temporal(float2 uv : TEXCOORD0) : COLOR0 {
+    uv -= gHalf.y * gScreen.xy;
     float3 cur = tex2Dlod(gGiCur, float4(uv, 0, 0)).rgb;
     float z = raw_depth(uv);
     float d = distance_of(z);

@@ -321,8 +321,11 @@ float4 ssr_trace(float3 wpos, float3 R, float rough, float noise, float ofs) {
     const float iw0 = 1.0 / c0.w, iw1 = 1.0 / c1.w;
     const float bias = 1.0 + c0.w * 0.003;
     float before = 0.0, hit = -1.0;
+    // 20 steps for sharp reflections, down to 10 for rough ones (read from a blurred mip: a near miss doesn't show)
+    const float steps = floor(lerp(20.0, 10.0, saturate((rough - 0.3) / 0.3)));
     [loop] for (int k = 1; k <= 20; ++k) {
-        const float f = (k - 1.0 + noise) / 20.0;
+        if (k > steps) break;
+        const float f = (k - 1.0 + noise) / steps;
         const float t = f * f;
         const float2 uv = lerp(uv0, uv1, t);
         if (any(uv != saturate(uv))) break;
@@ -480,7 +483,9 @@ float4 main(PSIn i) : COLOR0 {
     const float4 cube = texCUBElod(XfSamplerEnvironmentMap, float4(R, gXfEnvMapFactor));
     float3 env = cube.rgb / max(cube.a, 1.0 / 255.0) * knobs.w;
 #if LITE_SSR
-    if (knobs.w > 0.0) {    // a material with a cube reflection: what's on screen in its place, where the ray finds it
+    // a material with a cube reflection: what's on screen in its place, where the ray finds it (not traced where the
+    // reflection is too faint to see: its weight, the cube's share of the final colour, under 1 %)
+    if (knobs.w * max(mask.r, max(mask.g, mask.b)) * wf * spec_occ > 0.01) {
         const float4 ssr = ssr_trace(i.wpos, R, sqrt(s.a), frac(52.9829189 * frac(dot(i.vpos, float2(0.06711056, 0.00583715)))),
                                      gXfLDR2Offset);
         env = lerp(env, ssr.rgb * knobs.w, ssr.a * saturate(gSsr.y));
