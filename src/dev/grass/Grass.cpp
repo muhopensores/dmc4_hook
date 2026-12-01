@@ -9,6 +9,7 @@
 #include "../../sdk/sUnit.hpp"
 #include "../../sdk/cUnit.hpp"
 #include "../../sdk/AttackShapes.hpp"
+#include "../../sdk/FrameHooks.hpp"
 #include "../debug_server/Memory.hpp"
 #include "sdk/TestSwitch.hpp"
 #include <spdlog/spdlog.h>
@@ -363,6 +364,7 @@ constexpr char  kFxBurst[] = "effect\\efl\\grass\\grass_burst";
 std::unordered_map<int64_t, uint16_t> g_cells;   // the room's grass (game thread)
 std::unordered_map<uintptr_t, uint32_t> g_cut_fx;   // attacker -> frame of its last cut effect
 bool g_fx_cut = false, g_fx_burst = false;       // the loose .efl files exist (looked at on a room change)
+std::string g_fx_override;                       // test switch DMC4_GRASS_FX=<efl path>: both spawn that instead
 uint32_t g_cut_count = 0, g_fx_count = 0;        // test log
 
 bool has_grass(float x, float z) {
@@ -370,14 +372,32 @@ bool has_grass(float x, float z) {
     return it != g_cells.end() && it->second >= 3;
 }
 
-// a placed effect (owner player 1, so it outlives the attacker), turned yaw rad about up
+// placed effects (owner player 1, so they outlive the attacker), turned yaw rad about up. Queued here and made at
+// FRAME_END (sdk/FrameHooks, the game thread after every unit moved): made from on_frame (the Present hook) they
+// crashed the game at the first cut, with a vanilla effect too
+struct FxRequest { std::string path; float pos[4]; float quat[4]; };
+std::mutex             g_fx_mutex;
+std::vector<FxRequest> g_fx_queue;   // guarded
+
 void spawn_fx(const char* path, float x, float y, float z, float yaw) {
-    const uintptr_t owner = player_info::player(0);
-    if (!owner) return;
-    float pos[4] = { x, y, z, 1.0f };
-    float quat[4] = { 0.0f, std::sin(0.5f * yaw), 0.0f, std::cos(0.5f * yaw) };
-    devil4_sdk::effect_generator(const_cast<char*>(path), reinterpret_cast<void*>(owner), 0x14, 0xFFFFFFFF, 0xFFFFFFFF, true, pos, quat);
+    FxRequest r{ g_fx_override.empty() ? std::string(path) : g_fx_override, { x, y, z, 1.0f },
+                 { 0.0f, std::sin(0.5f * yaw), 0.0f, std::cos(0.5f * yaw) } };
+    if (press_log()) spdlog::info("Grass: effect {} at {:.0f} {:.0f} {:.0f}, yaw {:.2f}", r.path, x, y, z, yaw);
+    std::lock_guard lock(g_fx_mutex);
+    if (g_fx_queue.size() < 16) g_fx_queue.push_back(std::move(r));
     ++g_fx_count;
+}
+
+void make_fx(void*) {   // FRAME_END
+    std::vector<FxRequest> q;
+    {
+        std::lock_guard lock(g_fx_mutex);
+        q.swap(g_fx_queue);
+    }
+    const uintptr_t owner = player_info::player(0);
+    if (!owner || !Grass::mod_enabled) return;
+    for (FxRequest& r : q)
+        devil4_sdk::effect_generator(r.path.data(), reinterpret_cast<void*>(owner), 0x14, 0xFFFFFFFF, 0xFFFFFFFF, true, r.pos, r.quat);
 }
 
 struct Fall { float y = 0.0f, vy = 0.0f; uint32_t seen = 0; };
@@ -1248,6 +1268,8 @@ void draw(IDirect3DDevice9* dev) {
 
 std::optional<std::string> Grass::on_initialize() {
     post_fx::add_opaque_callback(&draw);
+    if (frame_hooks::install()) frame_hooks::add(frame_hooks::FRAME_END, &make_fx, nullptr, "Grass");
+    else spdlog::warn("Grass: no FRAME_END hook: cut grass effects are off");
     return Mod::on_initialize();
 }
 
@@ -1266,6 +1288,10 @@ void Grass::on_frame(fmilliseconds& dt) {
             std::error_code ec;
             g_fx_cut = std::filesystem::exists(std::string("nativePC\\") + kFxCut + ".efl", ec);
             g_fx_burst = std::filesystem::exists(std::string("nativePC\\") + kFxBurst + ".efl", ec);
+            if (const char* fx = test_switch("DMC4_GRASS_FX")) {
+                g_fx_override = fx;
+                g_fx_cut = g_fx_burst = true;
+            }
         }
         g_room = room_no;
         std::shared_ptr<GrassFile> f = room_no >= 0 ? load_file(room_no) : std::make_shared<GrassFile>();
@@ -1337,6 +1363,15 @@ void Grass::on_frame(fmilliseconds& dt) {
         }
     }
     if (g_tune.press) gather_press(actors);
+    // test switch DMC4_GRASS_FX_TEST: the cut effect 1.5 m along +x of player 1 (turned so it throws along game +x) and the burst 1.5 m
+    // along -x, in turn every 60 frames, so a camera can watch them alone
+    static const bool fx_test = test_switch("DMC4_GRASS_FX_TEST") != nullptr;
+    static uint32_t fx_test_frame = 0;
+    if (fx_test && !actors.empty() && ++fx_test_frame % 60 == 0) {
+        const float* p = reinterpret_cast<const float*>(actors[0].first + 0x30);
+        if ((fx_test_frame / 60) % 2) spawn_fx(kFxCut, p[0] + 150.0f, p[1], p[2], 1.5707963f);   // turned to fly along +x
+        else spawn_fx(kFxBurst, p[0] - 150.0f, p[1], p[2], 0.0f);
+    }
     std::lock_guard lock(g_push_mutex);
     std::memcpy(g_push, push, sizeof push);
     g_push_count = count;
