@@ -160,7 +160,8 @@ float4 gEchoCycle    : register(c41);  // x 1 = the Sandevistan colours, y the h
 float4 gEchoVP[4]    : register(c42);  // rows of this frame's view-projection
 float4 gEchoInvPrevVP[4] : register(c46);  // rows of inverse(last frame's view-projection)
 float4 gEchoBody[4]  : register(c50);  // per player: xyz his feet now (game cm), w 1 = known
-float4 gEchoJoints[96] : register(c56);  // per player 24: xyz a joint of his (game cm), w 1 = used
+sampler2D gEchoJoints : register(s4);  // 24 x 4, point: player i's joint k at texel (k, i), xyz (game cm), w 1 = used
+float4 gEchoArea[4]  : register(c152); // per player: the box (uv: x0 y0 x1 y1) his joints' reach covers now (none: empty)
 float4 gEchoShift    : register(c54);  // xy where the trail was on screen last frame relative to now (uv), z its change
                                        // in distance (cm): the whole trail moves as one piece with the camera
 
@@ -198,9 +199,10 @@ bool is_player_i(float2 uv, int i) {
     // recorded this frame can match an older frame's command range and come back with his ID: girders glowed)
     if (gEchoBody[i].w < 0.5) return false;
     float3 w = point_now(uv, distance_of(raw_depth(uv)));
-    // within 45 cm of one of his joints (a girder beside him isn't, whatever its ID byte says)
+    // within 45 cm of one of his joints (a girder beside him isn't, whatever its ID byte says). (From a texture: ps_3_0
+    // has no computed constant index, and fxc emulated one with ~48 compare-selects a read.)
     [loop] for (int k = 0; k < 24; ++k) {
-        float4 j = gEchoJoints[i * 24 + k];
+        float4 j = tex2Dlod(gEchoJoints, float4((k + 0.5) / 24.0, (i + 0.5) / 4.0, 0, 0));
         if (j.w < 0.5) break;
         float3 d = w - j.xyz;
         if (dot(d, d) < 45.0 * 45.0) return true;
@@ -236,13 +238,21 @@ float4 ps_echo_update(float2 uv : TEXCOORD0) : COLOR0 {
     float best = 2.0, dist = 0.0;
     [unroll] for (int i = 0; i < 4; ++i) {
         if (gEchoSweep[i].z < 0.5) continue;
+        // only the steps whose point lies in his box (on screen): the part of 0..1 where uv - sweep x s is inside it
+        float2 sw = gEchoSweep[i].xy;
+        sw = abs(sw) < 1e-6 ? 1e-6 : sw;
+        float2 t0 = (uv - gEchoArea[i].zw) / sw, t1 = (uv - gEchoArea[i].xy) / sw;
+        float2 lo = min(t0, t1), hi = max(t0, t1);
+        float k0 = ceil(max(max(lo.x, lo.y), 0.0) * 8.0), k1 = floor(min(min(hi.x, hi.y), 1.0) * 8.0);
         [loop] for (int k = 0; k <= 8; ++k) {
-            float s = k / 8.0;
-            float2 q = uv - gEchoSweep[i].xy * s;      // where the silhouette was s ago, moved forward to now
-            if (any(q != saturate(q))) break;
-            if (is_player_i(q, i)) {
-                if (s < best) { best = s; dist = distance_of(raw_depth(q)); }
-                break;
+            if (k > k1) break;
+            if (k >= k0) {
+                float s = k / 8.0;
+                float2 q = uv - gEchoSweep[i].xy * s;      // where the silhouette was s ago, moved forward to now
+                if (is_player_i(q, i)) {
+                    if (s < best) { best = s; dist = distance_of(raw_depth(q)); }
+                    break;
+                }
             }
         }
     }

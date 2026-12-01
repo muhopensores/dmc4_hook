@@ -173,6 +173,7 @@ IDirect3DPixelShader9* g_ps_gi_temporal = nullptr;
 IDirect3DPixelShader9* g_ps_gi_apply = nullptr;
 // the streak: two echo targets in turn (r strength, g distance, b hue), last frame's view-projection
 IDirect3DTexture9*     g_echo[2] = {};          // D3DPOOL_DEFAULT A16B16G16R16F
+IDirect3DTexture9*     g_echo_joints = nullptr; // the players' joints, 24 x 4 A32B32G32R32F, dynamic (the shaders' s4)
 UINT                   g_echo_w = 0, g_echo_h = 0;
 struct StreakSettings {
     bool on = false;
@@ -187,6 +188,11 @@ float                  g_streak_pos[4][2][3] = {};              // guarded: each
 float                  g_streak_joints[4][streak::kMaxJoints][4] = {};   // guarded: joints (xyz, w 1 = used)
 int                    g_echo_cur = 0;
 int                    g_echo_idle = 1000;      // frames since a player last emitted
+// where the echoes can be: each frame's new echoes' box (uv), carried with the trail and dropped once faded out; and the
+// pixels each target's last update covered (a target is zero outside them)
+struct EchoBox { float x0, y0, x1, y1; int age; };
+std::vector<EchoBox>   g_echo_boxes;
+RECT                   g_echo_written[2] = {};
 bool                   g_echo_valid = false;
 float                  g_echo_prev_vp[16] = {};
 uint32_t               g_echo_frame = 0;
@@ -288,9 +294,10 @@ struct Acc {
     const char* name;
     double      ms;
     int         frames;
+    double      max;
 };
 std::vector<Acc> g_acc;
-double g_total = 0.0;
+double g_total = 0.0, g_total_max = 0.0;
 int    g_frames = 0, g_dropped = 0;
 DWORD  g_last_log = 0;
 
@@ -321,10 +328,12 @@ bool collect(Frame& f) {
     for (int i = 1; i < f.n; ++i) {
         const double ms = static_cast<double>(ts[i] - ts[i - 1]) * 1000.0 / static_cast<double>(freq);
         auto it = std::find_if(g_acc.begin(), g_acc.end(), [&](const Acc& a) { return std::strcmp(a.name, f.name[i]) == 0; });
-        if (it == g_acc.end()) g_acc.push_back({ f.name[i], ms, 1 });
-        else { it->ms += ms; ++it->frames; }
+        if (it == g_acc.end()) g_acc.push_back({ f.name[i], ms, 1, ms });
+        else { it->ms += ms; ++it->frames; it->max = (std::max)(it->max, ms); }
     }
-    g_total += static_cast<double>(ts[f.n - 1] - ts[0]) * 1000.0 / static_cast<double>(freq);
+    const double total = static_cast<double>(ts[f.n - 1] - ts[0]) * 1000.0 / static_cast<double>(freq);
+    g_total += total;
+    g_total_max = (std::max)(g_total_max, total);
     ++g_frames;
     return true;
 }
@@ -363,8 +372,10 @@ void begin(IDirect3DDevice9* dev) {
     if (GetTickCount() - g_last_log > 2000 && g_frames > 0) {
         g_last_log = GetTickCount();
         std::string s;
-        for (const Acc& a : g_acc) s += fmt::format("{} {:.3f}, ", a.name, a.ms / a.frames);
-        spdlog::info("GPU ms (mean of {} frames, {} dropped): {}total {:.3f}", g_frames, g_dropped, s, g_total / g_frames);
+        for (const Acc& a : g_acc) s += fmt::format("{} {:.3f} (max {:.2f}), ", a.name, a.ms / a.frames, a.max);
+        spdlog::info("GPU ms (mean of {} frames, {} dropped): {}total {:.3f} (max {:.2f})", g_frames, g_dropped, s,
+                     g_total / g_frames, g_total_max);
+        g_total_max = 0.0;
         g_acc.clear();
         g_total = 0.0;
         g_frames = g_dropped = 0;
@@ -402,6 +413,7 @@ void release_device_objects() {
     g_gi_w = g_gi_h = 0;
     release(g_echo[0]);
     release(g_echo[1]);
+    release(g_echo_joints);
     g_echo_w = g_echo_h = 0;
     g_echo_valid = false;
     release(g_ao_target);
@@ -473,6 +485,9 @@ bool ensure_target(IDirect3DDevice9* dev, UINT w, UINT h) {
 
 // motion echoes' targets at the depth texture's size
 bool ensure_echo(IDirect3DDevice9* dev, const D3DSURFACE_DESC& d) {
+    if (!g_echo_joints && FAILED(dev->CreateTexture(streak::kMaxJoints, 4, 1, D3DUSAGE_DYNAMIC, D3DFMT_A32B32G32R32F,
+                                                     D3DPOOL_DEFAULT, &g_echo_joints, nullptr)))
+        return false;
     if (g_echo[0] && g_echo[1] && g_echo_w == d.Width && g_echo_h == d.Height) return true;
     release(g_echo[0]);
     release(g_echo[1]);
@@ -1007,10 +1022,14 @@ void draw_post() {
         dev->SetPixelShaderConstantF(42, vp, 4);
         dev->SetPixelShaderConstantF(46, inv_prev, 4);
         dev->SetPixelShaderConstantF(50, &body[0][0], 4);
-        {
+        D3DLOCKED_RECT lr;
+        if (SUCCEEDED(g_echo_joints->LockRect(0, &lr, nullptr, D3DLOCK_DISCARD))) {
             std::lock_guard lock(g_streak_mutex);
-            dev->SetPixelShaderConstantF(56, &g_streak_joints[0][0][0], 4 * streak::kMaxJoints);   // c56 - c151
+            for (int i = 0; i < 4; ++i)
+                std::memcpy(static_cast<uint8_t*>(lr.pBits) + i * lr.Pitch, g_streak_joints[i], sizeof g_streak_joints[i]);
+            g_echo_joints->UnlockRect(0);
         }
+        set_point_clamp(dev, 4, g_echo_joints);
         // the trail's move on screen: player 1's place last tick (about his middle) seen with last frame's camera and
         // with this one's
         float shift[4] = {};
@@ -1029,9 +1048,79 @@ void draw_post() {
             }
         }
         dev->SetPixelShaderConstantF(54, shift, 1);
+        const float len = (std::max)(streak.length, 1.0f);
+        // last frames' boxes move with the trail (an echo at p shows at p - shift) and go once faded out (0.05 ^ (age /
+        // length) under the 0.002 the update clears at)
+        const int life = static_cast<int>(std::ceil(2.08f * len)) + 2;
+        for (EchoBox& b : g_echo_boxes) {
+            b.x0 -= shift[0]; b.x1 -= shift[0];
+            b.y0 -= shift[1]; b.y1 -= shift[1];
+            ++b.age;
+        }
+        g_echo_boxes.erase(std::remove_if(g_echo_boxes.begin(), g_echo_boxes.end(), [&](const EchoBox& b) {
+                               return b.age > life || b.x1 < 0.0f || b.y1 < 0.0f || b.x0 > 1.0f || b.y0 > 1.0f; }),
+                           g_echo_boxes.end());
+        // this frame's: per emitting player, his joints padded by the 45 cm a pixel may be from one (and some), joined with
+        // the same box moved to where his silhouette was last tick (the update sweeps between them)
+        float area[4][4];   // (per player, his box alone: the update's sweep looks only there)
+        for (auto& a : area) { a[0] = a[1] = 2.0f; a[2] = a[3] = -1.0f; }
+        if (n > 0) {
+            std::lock_guard lock(g_streak_mutex);
+            const float su = 25.0f * std::sqrt(vp[0] * vp[0] + vp[1] * vp[1] + vp[2] * vp[2]);   // 50 cm on screen x depth
+            const float sv = 25.0f * std::sqrt(vp[4] * vp[4] + vp[5] * vp[5] + vp[6] * vp[6]);
+            for (int i = 0; i < 4; ++i) {
+                if (sweep[i][2] < 0.5f) continue;
+                EchoBox b = { 2.0f, 2.0f, -1.0f, -1.0f, 0 };
+                for (int k = 0; k < streak::kMaxJoints; ++k) {
+                    const float* j = g_streak_joints[i][k];
+                    if (j[3] < 0.5f) break;
+                    float c[4];
+                    for (int r = 0; r < 4; ++r) c[r] = j[0] * vp[r * 4] + j[1] * vp[r * 4 + 1] + j[2] * vp[r * 4 + 2] + vp[r * 4 + 3];
+                    if (c[3] <= 60.0f) { b = { -1.0f, -1.0f, 2.0f, 2.0f, 0 }; break; }   // at the camera: anywhere
+                    const float u = c[0] / c[3] * 0.5f + 0.5f, v = 0.5f - c[1] / c[3] * 0.5f;
+                    const float pu = su / c[3], pv = sv / c[3];
+                    b.x0 = (std::min)(b.x0, u - pu); b.x1 = (std::max)(b.x1, u + pu);
+                    b.y0 = (std::min)(b.y0, v - pv); b.y1 = (std::max)(b.y1, v + pv);
+                }
+                if (b.x1 < b.x0) continue;
+                area[i][0] = (std::max)(b.x0, 0.0f); area[i][1] = (std::max)(b.y0, 0.0f);   // (on screen: the sweep
+                area[i][2] = (std::min)(b.x1, 1.0f); area[i][3] = (std::min)(b.y1, 1.0f);   // stops at its edge)
+                b.x0 = (std::min)(b.x0, b.x0 + sweep[i][0]); b.x1 = (std::max)(b.x1, b.x1 + sweep[i][0]);
+                b.y0 = (std::min)(b.y0, b.y0 + sweep[i][1]); b.y1 = (std::max)(b.y1, b.y1 + sweep[i][1]);
+                if (b.x1 >= 0.0f && b.y1 >= 0.0f && b.x0 <= 1.0f && b.y0 <= 1.0f) g_echo_boxes.push_back(b);
+            }
+        }
+        dev->SetPixelShaderConstantF(152, &area[0][0], 4);
+        // their union in pixels (a few more round the edges)
+        RECT box = { 0, 0, 0, 0 };
+        if (!g_echo_boxes.empty()) {
+            float x0 = 2.0f, y0 = 2.0f, x1 = -1.0f, y1 = -1.0f;
+            for (const EchoBox& b : g_echo_boxes) {
+                x0 = (std::min)(x0, b.x0); y0 = (std::min)(y0, b.y0);
+                x1 = (std::max)(x1, b.x1); y1 = (std::max)(y1, b.y1);
+            }
+            const float W = static_cast<float>(desc.Width), H = static_cast<float>(desc.Height);
+            box.left = static_cast<LONG>(std::clamp(std::floor(x0 * W) - 2.0f, 0.0f, W));
+            box.top = static_cast<LONG>(std::clamp(std::floor(y0 * H) - 2.0f, 0.0f, H));
+            box.right = static_cast<LONG>(std::clamp(std::ceil(x1 * W) + 2.0f, 0.0f, W));
+            box.bottom = static_cast<LONG>(std::clamp(std::ceil(y1 * H) + 2.0f, 0.0f, H));
+        }
+        auto empty = [](const RECT& r) { return r.right <= r.left || r.bottom <= r.top; };
         if (g_echo_valid) {
             const int cur = g_echo_cur, prev = cur ^ 1;
-            const float len = (std::max)(streak.length, 1.0f);
+            // the update covers this frame's box and what the target held from two frames ago (cleared there); the
+            // apply this frame's box and the soft edge round it (the 5 x 5 taps 2 px apart and the rim's 2 px)
+            RECT upd = box;
+            if (empty(upd)) upd = g_echo_written[cur];
+            else if (!empty(g_echo_written[cur])) {
+                upd.left = (std::min)(upd.left, g_echo_written[cur].left);
+                upd.top = (std::min)(upd.top, g_echo_written[cur].top);
+                upd.right = (std::max)(upd.right, g_echo_written[cur].right);
+                upd.bottom = (std::max)(upd.bottom, g_echo_written[cur].bottom);
+            }
+            g_echo_written[cur] = box;
+            RECT app = { (std::max)(box.left - 8L, 0L), (std::max)(box.top - 8L, 0L),
+                         (std::min)(box.right + 8L, static_cast<LONG>(desc.Width)), (std::min)(box.bottom + 8L, static_cast<LONG>(desc.Height)) };
             const float c22[4] = { std::pow(0.05f, 1.0f / len), 0.0f, 4000.0f, streak.opacity };   // no outline
             const float c23[4] = { streak.rgb[0], streak.rgb[1], streak.rgb[2], 1.0f };                // all fill
             const float c28[4] = { n > 0 ? 1.0f : 0.0f, 0, 0, 0 };
@@ -1050,8 +1139,13 @@ void draw_post() {
             dev->SetRenderState(D3DRS_COLORWRITEENABLE, 0xF);
             set_point_clamp(dev, 5, g_echo[prev]);
             dev->SetPixelShader(g_ps_echo_update);
-            draw_fullscreen(dev, desc.Width, desc.Height);
+            dev->SetRenderState(D3DRS_SCISSORTESTENABLE, TRUE);
+            if (!empty(upd)) {
+                dev->SetScissorRect(&upd);
+                draw_fullscreen(dev, desc.Width, desc.Height);
+            }
 
+            prof::mark(dev, "pfx streak update");
             dev->SetRenderTarget(0, scene);
             set_point_clamp(dev, 5, g_echo[cur]);
             dev->SetRenderState(D3DRS_ALPHABLENDENABLE, TRUE);
@@ -1060,13 +1154,20 @@ void draw_post() {
             dev->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA);
             dev->SetRenderState(D3DRS_COLORWRITEENABLE, D3DCOLORWRITEENABLE_RED | D3DCOLORWRITEENABLE_GREEN | D3DCOLORWRITEENABLE_BLUE);
             dev->SetPixelShader(g_ps_echo_apply);
-            draw_fullscreen(dev, desc.Width, desc.Height);
+            if (!empty(box)) {
+                dev->SetScissorRect(&app);
+                draw_fullscreen(dev, desc.Width, desc.Height);
+            }
+            dev->SetRenderState(D3DRS_SCISSORTESTENABLE, FALSE);
             dev->SetTexture(5, nullptr);
+            dev->SetTexture(4, nullptr);
             // (the passes below multiply: their blend back)
             dev->SetRenderState(D3DRS_SRCBLEND, D3DBLEND_ZERO);
             dev->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_SRCCOLOR);
             g_echo_cur = prev;
         } else {   // the first frame (or after a reset): no echoes yet
+            g_echo_boxes.clear();
+            g_echo_written[0] = g_echo_written[1] = RECT{};
             for (IDirect3DTexture9* t : g_echo) {
                 IDirect3DSurface9* s = nullptr;
                 t->GetSurfaceLevel(0, &s);

@@ -6,6 +6,7 @@
 #include "../sdk/MtDTI.hpp"
 #include "../sdk/Players.hpp"
 #include "../sdk/RimGlow.hpp"
+#include "../sdk/sArea.hpp"
 #include "../sdk/sUnit.hpp"
 #include "../sdk/TestSwitch.hpp"
 #include "../dev/model_ext/ModelExtension.hpp"
@@ -57,6 +58,7 @@ char  model_paths[2][4][128] = {
 };
 
 namespace {
+bool spawn_copy(uintptr_t pl, bool warm);   // (below)
 
 template <class T> inline T& at(uintptr_t base, uintptr_t off) { return *reinterpret_cast<T*>(base + off); }
 constexpr float kSmearFrames = 4.0f;   // the smear's length in frames of the player's movement
@@ -154,6 +156,8 @@ struct ModelSlot {
 struct Clone;
 Clone* g_pool[kPoolMax] = {};
 uint32_t g_spawns = 0, g_made = 0, g_rebuilds = 0, g_reused_busy = 0;
+uint32_t g_frame_no = 0;        // (test: the hitch log's frame count)
+bool hitch_log() { static const bool on = test_switch("DMC4_HITCH_LOG") != nullptr; return on; }
 int g_attachments_copied = 0;      // on the last copy
 
 struct Clone : CustomUnit<Clone> {
@@ -166,6 +170,7 @@ struct Clone : CustomUnit<Clone> {
     float smear_vec[3] = {};        // cm: where the copy "was" a frame ago, back along the player's way (at full strength)
     float hue = 0.0f;               // the colour cycle's hue when it was left
     float strength = 0.0f;          // the last apply()'s
+    int warming = 0;                // frames left of a warm-up: drawn at strength 0, then hidden
 
     explicit Clone(int index) : pool_index(index) {
         for (int i = 0; i < kParts; ++i) {
@@ -285,6 +290,10 @@ struct Clone : CustomUnit<Clone> {
         else at<uint32_t>((uintptr_t)m, 0x04) &= ~kTransMotionBlur;
         const uint32_t n = std::min(src->mJointNum, m->mJointNum);
         for (uint32_t i = 0; i < n; ++i) m->mpJoint[i].mWmat = src->mpJoint[i].mWmat;
+        // the parts the player shows (Dante's Dreadnought meshes are off until he uses it); a replacement model's part
+        // numbers are its own: all on
+        if (rmodel == src->mpRModel) std::memcpy(m->mPartsDisp, src->mPartsDisp, sizeof m->mPartsDisp);
+        else std::memset(m->mPartsDisp, 0xFF, sizeof m->mPartsDisp);
         if (k >= kFixed) {                  // an attachment's copy hangs from nothing: its place as the source's now
             m->mWmat = src->mWmat;
             m->mLightGroup = src->mLightGroup;
@@ -341,16 +350,28 @@ struct Clone : CustomUnit<Clone> {
 
     void tick() {
         if (!active) return;
+        if (warming > 0) {
+            apply(0.0f);
+            if (--warming == 0) hide();
+            return;
+        }
         age += m_delta_time;
         const float hold = std::max(hold_frames, 0.0f), fade = std::max(fade_frames, 0.0f);
-        if (age >= hold + fade) { hide(); return; }
+        if (hitch_log() && age > hold && age - m_delta_time <= hold) spdlog::info("f{} copy {} fades", g_frame_no, pool_index);
+        if (age >= hold + fade) {
+            if (hitch_log()) spdlog::info("f{} copy {} gone", g_frame_no, pool_index);
+            hide();
+            return;
+        }
         apply(age <= hold || fade <= 0.0f ? 1.0f : 1.0f - (age - hold) / fade);
         if (smear) motion_blur::request_object_pass();
         if (slots[kParts].on) custom_utils::updateWmat(&parts[kParts - 1]);
     }
 
     void render(void* trans) {
-        if (!active) return;
+        // (not in its first frames: left in the player's pose where he stands, it lies at his depth and its glow covered
+        // him for a frame every time one was left: the streak "flickered where Nero is")
+        if (!active || age < 2.0f) return;
         const uintptr_t context = at<uintptr_t>((uintptr_t)trans, 0x2A90);
         if (!context || !at<uint8_t>(context, 0x1FC)) return;
         for (int k = 0; k < slot_num; ++k) {
@@ -446,6 +467,16 @@ void tick(uintptr_t pl) {
         g_active = 0;
         for (int i = 0; i < size; ++i) if (g_pool[i] && g_pool[i]->active) ++g_active;
         if (g_spawn_request.exchange(false)) spawn(pl);
+        static uintptr_t warm_room = 0;
+        static int room_frames = 0;
+        static bool warmed = false;
+        const sArea* area = devil4_sdk::get_sArea();
+        const uintptr_t room = area ? reinterpret_cast<uintptr_t>(area->aRoomPtr) : 0;
+        if (room != warm_room) { warm_room = room; room_frames = 0; warmed = false; }
+        if (trail && glow && !warmed && room && ++room_frames > 30) {   // (the plain look isn't drawn at strength 0)
+            warmed = true;
+            spawn_copy(pl, true);
+        }
         g_hue = std::fmod(g_hue + cycle_speed * std::max(at<float>(pl, 0x10), 0.0f) / 60.0f, 1.0f);   // (dt in frames)
     }
 
@@ -528,7 +559,12 @@ void trail_request(uintptr_t pl) {
     if (idx >= 0 && idx < kPlayers) g_trail_request[idx] = true;
 }
 
-bool spawn(uintptr_t pl) {
+bool spawn(uintptr_t pl) { return spawn_copy(pl, false); }
+
+namespace {
+// warm: made, posed and drawn at strength 0 for a few frames, then hidden. A room's first copy built its models and drew
+// its glow material for the first time mid-dash: a ~30 ms GPU hitch (2560 x 1440), now paid as the room starts.
+bool spawn_copy(uintptr_t pl, bool warm) {
     static const bool off = test_switch("DMC4_TEST_NO_AFTERIMAGE") != nullptr;   // test: no copies, whatever the settings
     if (!pl || off) return false;
     // the copies are only drawn: with the local world on they live in it, out of the rollback's heaps (a rewind would
@@ -552,10 +588,18 @@ bool spawn(uintptr_t pl) {
     }
     const int idx = player_info::index_of(pl);
     static const float still[3] = {};
+    if (hitch_log()) spdlog::info("f{} copy {} {}", g_frame_no, pick->pool_index, warm ? "warms up" : "left");
     pick->activate(pl, (idx >= 0 && idx < kPlayers && g_trails[idx].player == pl) ? g_trails[idx].vel : still);
+    if (warm) {
+        pick->warming = 4;
+        pick->age = 2.0f;           // (drawn: copies wait 2 frames)
+        pick->apply(0.0f);
+        return true;
+    }
     ++g_spawns;
     return true;
 }
+} // namespace
 
 } // namespace after_image
 
@@ -575,6 +619,27 @@ std::optional<std::string> AfterImage::on_initialize() {
 }
 
 void AfterImage::on_frame(fmilliseconds& dt) {
+    ++g_frame_no;
+    if (hitch_log()) {   // test: frames over 25 ms, with the copies' ages
+        static LARGE_INTEGER last{}, freq{};
+        LARGE_INTEGER now;
+        QueryPerformanceCounter(&now);
+        if (!freq.QuadPart) QueryPerformanceFrequency(&freq);
+        const double ms = last.QuadPart ? (now.QuadPart - last.QuadPart) * 1000.0 / freq.QuadPart : 0.0;
+        last = now;
+        if (ms > 25.0) {
+            std::string ages;
+            for (int i = 0; i < kPoolMax; ++i)
+                if (g_pool[i] && g_pool[i]->active) ages += fmt::format("{:.0f} ", g_pool[i]->age);
+            spdlog::info("f{} hitch {:.1f} ms, copies' ages: {}(hold {:.0f}, fade {:.0f}), spawns {} made {} rebuilds {}", g_frame_no, ms, ages,
+                         hold_frames, fade_frames, g_spawns, g_made, g_rebuilds);
+        }
+        static uint32_t frames = 0, logged = 0;
+        if (++frames % 60 == 0 && g_spawns != logged) {
+            logged = g_spawns;
+            spdlog::info("copies: spawns {} made {} rebuilds {}", g_spawns, g_made, g_rebuilds);
+        }
+    }
     update_textures();
     if (rim_glow::base_ready())    // each copy's glow colour: rim_color, or with the colour cycle its hue
         for (int i = 0; i < kPoolMax; ++i) {
@@ -583,6 +648,7 @@ void AfterImage::on_frame(fmilliseconds& dt) {
             g_cubes[i].update(rgb);
         }
     post_fx::streak::set(trail && streak, streak_opacity, streak_length, rim_color, cycle, g_hue);
+    if (trail && smear) motion_blur::warm_up();   // the smear's filter ready before the first dash (its first draw hitched)
 }
 
 void AfterImage::on_gui_frame(int display) {

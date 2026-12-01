@@ -11,6 +11,10 @@ namespace motion_blur {
 // Keeps the filter up with its object pass for the next few frames whatever the switches say (the camera part stays as
 // the user set it): AfterImage's smear asks for it every frame copies are out. Game thread.
 void request_object_pass();
+// The object pass may be asked for in this room (AfterImage with smear on): the filter is made and drawn for a few frames
+// when the room starts, with nothing tagged. Its first draw costs ~35 ms of GPU (2560 x 1440), which otherwise landed ~30
+// frames into the first dash, as the first copies faded. Call every frame it applies. Game thread.
+void warm_up();
 } // namespace motion_blur
 
 class MotionBlur : public Mod {
