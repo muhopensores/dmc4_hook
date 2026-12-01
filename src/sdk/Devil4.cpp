@@ -423,29 +423,33 @@ namespace devil4_sdk {
 		}
 	}
 
+	// A placed effect (pos: 4 floats, rot: quaternion x y z w), as sDevil4Effect::SetEffectStay 0x4805D0 does after its
+	// sUnit::addBottom: 0x96A100 (eax 4, ecx the effect, edi pos; stack resource, group, material, quat; retn 10h) stores
+	// the place and the effect list, then the owner at +0x1D0, +0x1D4 / +0x1D5 = 1, and the creation reference on the
+	// resource released. (Until 2026-12-01 this pushed the arguments without the call, used esi unset and left the stack
+	// unbalanced: every stationary spawn crashed.)
 	void __stdcall StationaryEfxInit(MtObject* sEffect, MtObject* rEffectL, void* uActor, uint32_t Group, uint32_t Material, float* PosBuffer, float* RotBuffer) {
 		uintptr_t call1 = 0x0096A100;
-		uintptr_t call2 = 0x008DDA00;
+		uintptr_t call2 = 0x008DDA00;   // cResource::release (eax sDevil4Resource, edi the resource)
 		_asm {
-			mov edx,RotBuffer
-			mov eax,Material
-			mov ecx,Group
-			mov edi,PosBuffer
-			
-			push edx
-			push eax
-			push ecx
-			push rEffectL
+			mov esi,sEffect
+			mov ebx,rEffectL
+			push RotBuffer
+			push Material
+			push Group
+			push ebx
 			mov eax,4
-			mov ecx,sEffect
+			mov ecx,esi
+			mov edi,PosBuffer
+			call call1
 
 			mov ecx,uActor
+			mov [esi+0x1D0],ecx
 			mov byte ptr [esi+0x1D4],1
 			mov byte ptr [esi+0x1D5],1
 			mov eax,[sDevil4Resource]
 			mov eax,[eax]
-			mov edi,rEffectL
-			mov [esi+0x1D0],ecx
+			mov edi,ebx
 			call call2
 		}
 	}
