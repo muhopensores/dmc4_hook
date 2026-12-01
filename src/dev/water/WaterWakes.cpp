@@ -2,6 +2,7 @@
 #include "../../sdk/Devil4.hpp"
 #include "../../sdk/sUnit.hpp"
 #include "../../sdk/cUnit.hpp"
+#include "../../sdk/AttackShapes.hpp"
 #include "../debug_server/Memory.hpp"
 #include "../../sdk/TestSwitch.hpp"
 #include <spdlog/spdlog.h>
@@ -207,44 +208,19 @@ void push_footsteps(uintptr_t water, uintptr_t player, const float* m, const flo
     }
 }
 
-// an actor's collision manager: the player's mCollMgr pointer (uPlayer +0x1E8C), an enemy's embedded one (+0x1600);
-// either only if its report actor (+0xD8) is the actor
-uintptr_t collision_mgr(uintptr_t actor, bool player) {
-    const uintptr_t mgr = player ? *reinterpret_cast<const uintptr_t*>(actor + 0x1E8C) : actor + 0x1600;
-    if (!mgr || *reinterpret_cast<const uintptr_t*>(mgr + 0xD8) != actor) return 0;
-    return mgr;
-}
-
-// attack shapes cutting the water: the manager's groups (mppCollisionGroup +0x358, 32 slots) with mAttr (+8) bit 0 set
-// (1 attack, 2 damage, 4 push, 8 grab: uCollisionMgr::setVsAttr), each cCollision (group +0x94 mNum, +0x9C mppCollision)
-// as a segment: a capsule (kCollPrim type 3, cylinder 2) between mMat0's and mMat1's translations (+0x70, +0xB0), a
-// sphere from last frame's centre (mOldMat0 +0xF0) to this one (the game sweeps attack spheres the same way,
-// cCollisionGroup::updateAABB); radius = kCollPrim radius (+0xC) x mScale (+8). Where the segment is within its radius
-// of the surface, forces of its size along that stretch, stronger the further the shape moved since last frame
+// attack shapes cutting the water (sdk/AttackShapes: the actor's attack groups as segments): where a segment is within
+// its radius of the surface, forces of its size along that stretch, stronger the further the shape moved since last frame
 int push_attacks(uintptr_t water, uintptr_t mgr, const float* m, const float* inv, float up_len, float per_cm) {
     int pushed = 0;
-    const auto* slots = reinterpret_cast<const uintptr_t*>(mgr + 0x358);
-    for (int s = 0; s < 32; ++s) {
-        const uintptr_t g = slots[s];
-        if (!g || (*reinterpret_cast<const uint32_t*>(g + 8) & 1) == 0) continue;
-        const int num = *reinterpret_cast<const int*>(g + 0x94);
-        const auto* cols = *reinterpret_cast<const uintptr_t* const*>(g + 0x9C);
-        if (!cols || num <= 0 || num > 64) continue;
-        for (int i = 0; i < num; ++i) {
-            const uintptr_t c = cols[i];
-            const uintptr_t prim = c ? *reinterpret_cast<const uintptr_t*>(c + 4) : 0;
-            if (!prim) continue;
-            const int type = *reinterpret_cast<const int*>(prim);
-            if (type == 1) continue;   // boxes: none seen on attacks
-            const float r = *reinterpret_cast<const float*>(prim + 0xC) * *reinterpret_cast<const float*>(c + 8);
-            const float* now0 = reinterpret_cast<const float*>(c + 0x70);
-            const float* old0 = reinterpret_cast<const float*>(c + 0xF0);
-            const float* a = (type == 0) ? old0 : now0;
-            const float* b = (type == 0) ? now0 : reinterpret_cast<const float*>(c + 0xB0);
-            if (!(r > 0.0f && r < 1000.0f)) continue;
-            const float moved[3] = { now0[0] - old0[0], now0[1] - old0[1], now0[2] - old0[2] };
-            const float speed = std::sqrt(moved[0] * moved[0] + moved[1] * moved[1] + moved[2] * moved[2]);   // cm a frame
-            if (!(speed >= kAttackMinSpeed && speed < 2000.0f)) continue;
+    static std::vector<attack_shapes::Segment> segs;
+    segs.clear();
+    attack_shapes::segments(mgr, kAttackMinSpeed, segs);
+    {
+        for (const attack_shapes::Segment& sg : segs) {
+            const float* a = sg.a;
+            const float* b = sg.b;
+            const float r = sg.radius, speed = sg.speed;
+            const int type = sg.type;
             auto height = [&](const float* p) {
                 return ((p[0] - m[12]) * m[4] + (p[1] - m[13]) * m[5] + (p[2] - m[14]) * m[6]) / up_len;
             };
@@ -316,7 +292,7 @@ void push_wakes_body(uintptr_t water) {
                     const uintptr_t dti = debug_server::mem::dti_of(u);
                     const bool player = dti && dti_under(dti, g_dti_player);
                     if (dti && (player || dti_under(dti, g_dti_enemy))) {
-                        if (const uintptr_t mgr = collision_mgr(u, player))
+                        if (const uintptr_t mgr = attack_shapes::collision_mgr(u, player))
                             push_attacks(water, mgr, m, inv, up_len, per_cm);
                         const float* p = reinterpret_cast<const float*>(u + 0x30);
                         const float d[3] = { p[0] - m[12], p[1] - m[13], p[2] - m[14] };

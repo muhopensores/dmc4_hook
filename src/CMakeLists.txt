@@ -546,6 +546,8 @@ set(SDK_SRC
     sdk/CnsChain.cpp
     sdk/ChainLink.hpp
     sdk/ChainLink.cpp
+    sdk/AttackShapes.hpp
+    sdk/AttackShapes.cpp
     sdk/ChainSolver.hpp
     sdk/ChainSolver.cpp
     sdk/ModelAttach.hpp
