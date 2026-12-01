@@ -8,6 +8,7 @@
 #include "../../sdk/Cam.hpp"
 #include "../../sdk/sUnit.hpp"
 #include "../../sdk/cUnit.hpp"
+#include "../../sdk/AttackShapes.hpp"
 #include "../debug_server/Memory.hpp"
 #include "sdk/TestSwitch.hpp"
 #include <spdlog/spdlog.h>
@@ -18,6 +19,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <memory>
 #include <mutex>
@@ -25,6 +27,7 @@
 #include <sstream>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 bool Grass::mod_enabled = false;
@@ -84,6 +87,12 @@ struct Tuning {
     float hue = 0.6f;             // how far the ground's colour is pulled toward the grass's hue (0 = the ground's own)
     bool  enemies = true;         // enemies push it too
     float min_px = 1.5f;          // the narrowest a blade's root is drawn, in pixels (thinner ones shimmered)
+    // the press map (after the fields test scripts write by offset)
+    bool  press = true;           // feet, attacks and landings press the grass flat
+    float press_recover = 0.8f;   // s: how fast it stands up again (a x exp(-dt / this))
+    float press_bend = 1.5f;      // rad at full press (the bend stops at 1.45: flattened)
+    bool  cut = true;             // swords cut it (shorter blades, growing back) and throw cut grass (effects)
+    float regrow = 10.0f;         // s: about how long cut grass takes to grow back
 };
 Tuning g_tune;
 
@@ -127,6 +136,7 @@ struct GrassFile {
         std::vector<uint8_t> blades;     // count x kBladeStride; freed once uploaded
     };
     std::vector<Piece> pieces;
+    std::unordered_map<int64_t, uint16_t> cells;   // blades per 1 m cell (game x, z): where the grass is (cuts, effects)
     uint32_t vcount = 0;
     float max_len = 0.0f;
     std::vector<Cluster> clusters;
@@ -254,6 +264,26 @@ void read_file(GrassFile* f) {
     }
 }
 
+int64_t cell_key(float x, float z) {
+    return (static_cast<int64_t>(std::floor(x / 100.0f)) << 32) ^ static_cast<uint32_t>(static_cast<int32_t>(std::floor(z / 100.0f)));
+}
+
+// blades per 1 m cell, from the records' roots (decoded in their clusters' boxes)
+void build_cells(GrassFile* f) {
+    for (const Cluster& c : f->clusters) {
+        if (c.vcount == 0 || c.piece >= f->pieces.size()) continue;
+        const uint8_t* rec = f->pieces[c.piece].blades.data() + size_t(c.first) * kBladeStride;
+        for (uint32_t k = 0; k < c.vcount / 8; ++k) {
+            int16_t q[3];
+            std::memcpy(q, rec + size_t(k) * kBladeStride, sizeof q);
+            const float x = c.box[0] + (q[0] + 32768.0f) / 65535.0f * c.box[4];
+            const float z = c.box[2] + (q[2] + 32768.0f) / 65535.0f * c.box[6];
+            uint16_t& n = f->cells[cell_key(x, z)];
+            if (n < 65535) ++n;
+        }
+    }
+}
+
 std::shared_ptr<GrassFile> load_file(int room) {
     auto f = std::make_shared<GrassFile>();
     f->room = room;
@@ -262,6 +292,7 @@ std::shared_ptr<GrassFile> load_file(int room) {
     f->path = path;
     try {
         read_file(f.get());
+        if (f->error.empty()) build_cells(f.get());
     } catch (const std::bad_alloc&) {
         f->error = "out of memory";
     }
@@ -294,6 +325,210 @@ bool dti_under(uintptr_t dti, uintptr_t target) {
     return false;
 }
 
+// ---- the press map's splats (game thread -> render thread) ----
+// the map: kPressRes texels a side over kPressSize cm of ground round player 1 (the render section below)
+constexpr int   kPressRes = 512;
+constexpr float kPressSize = 4000.0f;                       // cm
+constexpr float kPressTexel = kPressSize / kPressRes;
+struct Splat {
+    float a[2], b[2];       // a segment on the ground (game x, z cm); a disc: a = b
+    float radius;           // cm
+    float strength;         // 0..1
+    float radial;           // how much of the push is away from the segment (the rest along dir)
+    float height;           // the ground's height there (cm): blades much higher or lower don't feel it
+    float dir[2];           // the way it was pushed (game x, z), unit or 0
+    float ring, ring_width; // a ring of that radius and width round the segment instead of a disc (0 = a disc)
+};
+std::mutex         g_press_mutex;
+std::vector<Splat> g_splats;                 // guarded: splats since the render thread's last update
+std::vector<Splat> g_cut_splats;             // guarded: the cut map's (b = height, strength = how much of the blade goes)
+float              g_press_centre[3] = {};   // guarded: player 1 (the map's middle)
+bool               g_press_have_centre = false;
+std::atomic<bool>  g_press_clear{ true };    // a room change: start from standing grass
+
+// press tuning (game thread)
+constexpr float kFeetRadius = 32.0f, kFeetStrength = 0.3f;
+constexpr float kAttackScale = 1.3f, kAttackMinRadius = 20.0f, kAttackMinSpeed = 4.0f;
+constexpr float kAttackReach = 180.0f;        // cm above the feet (past the shape's radius) a swing still presses
+uint32_t g_attack_splats = 0, g_attack_logged = 0;   // test log (DMC4_GRASS_LOG)
+bool press_log() { static const bool on = test_switch("DMC4_GRASS_LOG") != nullptr; return on; }
+constexpr float kLandFall = 10.0f;            // cm a frame falling, then stopped = a landing
+constexpr int   kGustFrames = 12;
+
+// cutting: a sword shape whose lowest point is under kCutReach cm above the feet, over grass
+constexpr float kCutReach = 45.0f;
+constexpr int   kCutFxFrames = 10;            // frames between one attacker's cut effects
+constexpr char  kFxCut[] = "effect\\efl\\grass\\grass_cut";
+constexpr char  kFxBurst[] = "effect\\efl\\grass\\grass_burst";
+std::unordered_map<int64_t, uint16_t> g_cells;   // the room's grass (game thread)
+std::unordered_map<uintptr_t, uint32_t> g_cut_fx;   // attacker -> frame of its last cut effect
+bool g_fx_cut = false, g_fx_burst = false;       // the loose .efl files exist (looked at on a room change)
+uint32_t g_cut_count = 0, g_fx_count = 0;        // test log
+
+bool has_grass(float x, float z) {
+    const auto it = g_cells.find(cell_key(x, z));
+    return it != g_cells.end() && it->second >= 3;
+}
+
+// a placed effect (owner player 1, so it outlives the attacker), turned yaw rad about up
+void spawn_fx(const char* path, float x, float y, float z, float yaw) {
+    const uintptr_t owner = player_info::player(0);
+    if (!owner) return;
+    float pos[4] = { x, y, z, 1.0f };
+    float quat[4] = { 0.0f, std::sin(0.5f * yaw), 0.0f, std::cos(0.5f * yaw) };
+    devil4_sdk::effect_generator(const_cast<char*>(path), reinterpret_cast<void*>(owner), 0x14, 0xFFFFFFFF, 0xFFFFFFFF, true, pos, quat);
+    ++g_fx_count;
+}
+
+struct Fall { float y = 0.0f, vy = 0.0f; uint32_t seen = 0; };
+std::unordered_map<uintptr_t, Fall> g_falls;
+struct Gust { float x, z, y, r0, r1, strength; int frame; };
+std::vector<Gust> g_gusts;
+uint32_t g_press_frame = 0;
+
+// this frame's splats from the actors (players first; pos = +0x30, the feet)
+void gather_press(const std::vector<std::pair<uintptr_t, bool>>& actors) {
+    ++g_press_frame;
+    static std::vector<Splat> out, cuts;
+    static std::vector<attack_shapes::Segment> segs;
+    out.clear();
+    cuts.clear();
+    const float* centre = actors.empty() ? nullptr : reinterpret_cast<const float*>(actors[0].first + 0x30);
+    if (!centre) return;
+    auto disc = [&](float x, float z, float r, float s, float radial, float y, float dx, float dz) {
+        Splat p{};
+        p.a[0] = p.b[0] = x;
+        p.a[1] = p.b[1] = z;
+        p.radius = r;
+        p.strength = std::clamp(s, 0.0f, 1.0f);
+        p.radial = radial;
+        p.height = y;
+        p.dir[0] = dx;
+        p.dir[1] = dz;
+        out.push_back(p);
+    };
+    for (const auto& [u, player] : actors) {
+        const float* pos = reinterpret_cast<const float*>(u + 0x30);
+        const float ex = pos[0] - centre[0], ez = pos[2] - centre[2];
+        if (ex * ex + ez * ez > 0.36f * kPressSize * kPressSize) continue;   // well outside the map
+        // feet: a soft disc each frame, so a walk leaves a fading trail
+        disc(pos[0], pos[2], kFeetRadius, kFeetStrength, 1.0f, pos[1], 0.0f, 0.0f);
+        // attack shapes near the ground (within their radius + 40 cm above the actor's feet), pushed the way they moved
+        segs.clear();
+        attack_shapes::segments(attack_shapes::collision_mgr(u, player), kAttackMinSpeed, segs);
+        bool cut_here = false;
+        float cut_at[3] = {}, cut_yaw = 0.0f;
+        for (const attack_shapes::Segment& sg : segs) {
+            const float d[3] = { sg.b[0] - sg.a[0], sg.b[1] - sg.a[1], sg.b[2] - sg.a[2] };
+            const float len = std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+            const int n = std::clamp(static_cast<int>(len / std::max(sg.radius, 1.0f)) + 1, 1, 6);
+            const float ml = std::sqrt(sg.moved[0] * sg.moved[0] + sg.moved[2] * sg.moved[2]);
+            const float dx = ml > 0.5f ? sg.moved[0] / ml : 0.0f, dz = ml > 0.5f ? sg.moved[2] / ml : 0.0f;
+            const float s = std::min(1.0f, 0.15f + 0.03f * sg.speed);
+            for (int k = 0; k < n; ++k) {
+                const float t = n == 1 ? 0.5f : static_cast<float>(k) / (n - 1);
+                const float p[3] = { sg.a[0] + d[0] * t, sg.a[1] + d[1] * t, sg.a[2] + d[2] * t };
+                // up to kAttackReach cm above the feet, weaker with height (a swing's wind presses the grass under it)
+                const float above = std::max(0.0f, p[1] - pos[1] - sg.radius);
+                if (above > kAttackReach || p[1] - pos[1] < -100.0f) continue;
+                disc(p[0], p[2], std::max(kAttackMinRadius, kAttackScale * sg.radius), s * (1.0f - above / (kAttackReach + 40.0f)),
+                     0.35f, pos[1], dx, dz);
+                ++g_attack_splats;
+                // low enough to cut: the blades there lose up to 85 % of their height
+                if (g_tune.cut && p[1] - pos[1] - sg.radius < kCutReach && has_grass(p[0], p[2])) {
+                    Splat c{};
+                    c.a[0] = c.b[0] = p[0];
+                    c.a[1] = c.b[1] = p[2];
+                    c.radius = std::max(kAttackMinRadius, 1.1f * sg.radius);
+                    c.strength = std::min(0.85f, 0.3f + 0.02f * sg.speed);
+                    c.radial = 1.0f;
+                    c.height = pos[1];
+                    cuts.push_back(c);
+                    ++g_cut_count;
+                    if (!cut_here && ml > 0.5f) {
+                        cut_here = true;
+                        cut_at[0] = p[0];
+                        cut_at[1] = pos[1];
+                        cut_at[2] = p[2];
+                        cut_yaw = std::atan2(dx, dz);   // the effect's local +z along the swing
+                    }
+                }
+            }
+        }
+        if (cut_here && g_fx_cut) {
+            uint32_t& last = g_cut_fx[u];
+            if (last == 0 || g_press_frame - last >= kCutFxFrames) {
+                last = g_press_frame;
+                spawn_fx(kFxCut, cut_at[0], cut_at[1], cut_at[2], cut_yaw);
+            }
+        }
+        // landings: falling over kLandFall cm a frame, then stopped: an impact and a ring pushed outward
+        Fall& f = g_falls[u];
+        if (f.seen + 1 == g_press_frame) {
+            const float vy = f.y - pos[1];   // cm down this frame
+            if (f.vy > kLandFall && vy < 3.0f) {
+                const float r = std::min(220.0f, 50.0f + 2.5f * f.vy);
+                const float s = std::min(1.0f, 0.25f + f.vy / 25.0f);   // a plain jump lands at ~17 cm a frame: 0.93
+                disc(pos[0], pos[2], r, s, 1.0f, pos[1], 0.0f, 0.0f);
+                g_gusts.push_back({ pos[0], pos[2], pos[1], 0.6f * r, 2.5f * r, 0.6f * s, 0 });
+                if (press_log())
+                    spdlog::info("Grass: landing at {:.0f} cm a frame: impact {:.0f} cm, strength {:.2f}", f.vy, r, s);
+                if (s >= 0.9f && has_grass(pos[0], pos[2])) {   // a hard landing tears the grass up
+                    if (g_fx_burst) spawn_fx(kFxBurst, pos[0], pos[1], pos[2], 0.0f);
+                    if (g_tune.cut) {
+                        Splat c{};
+                        c.a[0] = c.b[0] = pos[0];
+                        c.a[1] = c.b[1] = pos[2];
+                        c.radius = 0.6f * r;
+                        c.strength = 0.5f;
+                        c.radial = 1.0f;
+                        c.height = pos[1];
+                        cuts.push_back(c);
+                    }
+                }
+            }
+            f.vy = vy;
+        } else {
+            f.vy = 0.0f;
+        }
+        f.y = pos[1];
+        f.seen = g_press_frame;
+    }
+    for (size_t k = 0; k < g_gusts.size();) {
+        Gust& g = g_gusts[k];
+        const float t = static_cast<float>(g.frame) / kGustFrames;
+        Splat p{};
+        p.a[0] = p.b[0] = g.x;
+        p.a[1] = p.b[1] = g.z;
+        p.ring = g.r0 + (g.r1 - g.r0) * t;
+        p.ring_width = 60.0f;
+        p.radius = p.ring;
+        p.strength = g.strength * (1.0f - t);
+        p.radial = 1.0f;
+        p.height = g.y;
+        out.push_back(p);
+        if (++g.frame > kGustFrames) { g_gusts.erase(g_gusts.begin() + k); continue; }
+        ++k;
+    }
+    if (press_log() && g_attack_splats && g_press_frame - g_attack_logged >= 30) {
+        spdlog::info("Grass: {} attack splats, {} cuts, {} effects in {} frames", g_attack_splats, g_cut_count, g_fx_count,
+                     g_press_frame - g_attack_logged);
+        g_attack_splats = g_cut_count = g_fx_count = 0;
+        g_attack_logged = g_press_frame;
+    }
+    if (g_press_frame % 600 == 0) {
+        for (auto it = g_falls.begin(); it != g_falls.end();)
+            it = it->second.seen + 60 < g_press_frame ? g_falls.erase(it) : std::next(it);
+        for (auto it = g_cut_fx.begin(); it != g_cut_fx.end();)
+            it = it->second + 600 < g_press_frame ? g_cut_fx.erase(it) : std::next(it);
+    }
+    std::lock_guard lock(g_press_mutex);
+    std::memcpy(g_press_centre, centre, sizeof g_press_centre);
+    g_press_have_centre = true;
+    if (g_splats.size() < 2048) g_splats.insert(g_splats.end(), out.begin(), out.end());
+    if (g_cut_splats.size() < 2048) g_cut_splats.insert(g_cut_splats.end(), cuts.begin(), cuts.end());
+}
+
 // ---- compile (worker thread) -> shaders (render thread) ----
 
 struct Blob : IUnknown {
@@ -314,6 +549,7 @@ D3DCompileFn compiler() {
 
 std::mutex           g_code_mutex;
 std::vector<uint8_t> g_code_vs, g_code_ps;   // guarded by g_code_mutex
+std::vector<uint8_t> g_code_press_vs, g_code_press_decay, g_code_press_splat;   // guarded by g_code_mutex
 std::string          g_error;                // guarded by g_code_mutex
 int                  g_code_generation = 0;  // guarded by g_code_mutex
 bool                 g_from_file = false;    // guarded by g_code_mutex
@@ -363,9 +599,12 @@ void start_compile() {
     std::thread([fn] {
         bool from_file = false;
         const std::string src = read_source(from_file);
-        std::vector<uint8_t> vs, ps;
+        std::vector<uint8_t> vs, ps, pvs, pdecay, psplat;
         std::string error;
-        const bool ok = compile_one(fn, src, "vs_grass", "vs_3_0", vs, error) && compile_one(fn, src, "ps_grass", "ps_3_0", ps, error);
+        const bool ok = compile_one(fn, src, "vs_grass", "vs_3_0", vs, error) && compile_one(fn, src, "ps_grass", "ps_3_0", ps, error) &&
+                        compile_one(fn, src, "vs_press", "vs_3_0", pvs, error) &&
+                        compile_one(fn, src, "ps_press_decay", "ps_3_0", pdecay, error) &&
+                        compile_one(fn, src, "ps_press_splat", "ps_3_0", psplat, error);
         {
             std::lock_guard lock(g_code_mutex);
             g_from_file = from_file;
@@ -373,6 +612,9 @@ void start_compile() {
             if (ok) {
                 g_code_vs = std::move(vs);
                 g_code_ps = std::move(ps);
+                g_code_press_vs = std::move(pvs);
+                g_code_press_decay = std::move(pdecay);
+                g_code_press_splat = std::move(psplat);
                 ++g_code_generation;
             }
         }
@@ -402,6 +644,281 @@ D3DFORMAT                    g_copy_fmt = D3DFMT_UNKNOWN;
 IDirect3DStateBlock9*        g_state = nullptr;   // released on reset
 std::chrono::steady_clock::time_point g_start = std::chrono::steady_clock::now();
 
+// ---- the press map (render thread): where the grass was pressed flat, standing up again over time ----
+// A 512 x 512 target over kPressSize cm of ground round player 1 (game x -> u, z -> v), moved in whole texels as he moves.
+// r, g = the way it was pushed (game x, z), b = the press's height (cm), a = how flat (0..1). Each frame: a pass copies
+// it into the other target shifted and with a x exp(-dt / recover), then the frame's splats are drawn in (rgb lerped by
+// the splat's strength, a = s + a (1 - s)). The blades' vertex shader reads it (vertex texture 0).
+IDirect3DTexture9*           g_press[2] = {};               // default pool: released on reset
+int                          g_press_cur = 0;
+D3DFORMAT                    g_press_fmt = D3DFMT_UNKNOWN;
+int                          g_press_support = 0;           // 0 not checked, 1 yes, -1 no
+bool                         g_press_origin_set = false;
+float                        g_press_origin[2] = {};        // the map's low corner (game x, z cm)
+bool                         g_press_on = false;            // the map is valid for this frame's grass
+bool                         g_press_time_set = false;
+std::chrono::steady_clock::time_point g_press_time;
+IDirect3DVertexDeclaration9* g_press_decl = nullptr;
+IDirect3DVertexShader9*      g_press_vs = nullptr;
+IDirect3DPixelShader9*       g_press_decay = nullptr;
+IDirect3DPixelShader9*       g_press_splat = nullptr;
+std::atomic<int>             g_press_splats{ 0 };           // last update's splats (the panel)
+
+struct PressVertex {
+    float pos[2];   // clip
+    float w[2];     // game x, z (cm); the decay pass: uv
+    float seg[4];   // the splat's segment: a.x, a.z, b.x, b.z
+    float p1[4];    // radius, strength, radial share, height
+    float p2[4];    // its way (x, z), ring radius (0 = a disc), ring width
+};
+
+bool press_supported(IDirect3DDevice9* dev) {
+    if (g_press_support) return g_press_support > 0;
+    g_press_support = -1;
+    IDirect3D9* d3d = nullptr;
+    if (FAILED(dev->GetDirect3D(&d3d)) || !d3d) return false;
+    D3DDEVICE_CREATION_PARAMETERS cp{};
+    D3DDISPLAYMODE mode{};
+    D3DCAPS9 caps{};
+    const bool base = SUCCEEDED(dev->GetCreationParameters(&cp)) && SUCCEEDED(d3d->GetAdapterDisplayMode(cp.AdapterOrdinal, &mode)) &&
+                      SUCCEEDED(dev->GetDeviceCaps(&caps)) && (caps.PrimitiveMiscCaps & D3DPMISCCAPS_SEPARATEALPHABLEND);
+    for (const D3DFORMAT f : { D3DFMT_A16B16G16R16F, D3DFMT_A32B32G32R32F }) {
+        if (!base) break;
+        if (SUCCEEDED(d3d->CheckDeviceFormat(cp.AdapterOrdinal, cp.DeviceType, mode.Format,
+                                             D3DUSAGE_RENDERTARGET | D3DUSAGE_QUERY_VERTEXTEXTURE |
+                                                 D3DUSAGE_QUERY_POSTPIXELSHADER_BLENDING,
+                                             D3DRTYPE_TEXTURE, f))) {
+            g_press_fmt = f;
+            g_press_support = 1;
+            break;
+        }
+    }
+    d3d->Release();
+    if (g_press_support > 0) spdlog::info("Grass: press map in {}", g_press_fmt == D3DFMT_A16B16G16R16F ? "A16B16G16R16F" : "A32B32G32R32F");
+    else spdlog::warn("Grass: no float render target the vertex shader can read with blending: the grass won't stay pressed");
+    return g_press_support > 0;
+}
+
+IDirect3DTexture9* g_cut[2] = {};                  // the cut map: b the cut's height, a how much of the blade is gone
+bool               g_cut_on = false;
+bool               g_press_valid = false, g_cut_valid = false;   // updated last frame (else start it from nothing)
+std::atomic<int>   g_cut_splats_drawn{ 0 };
+
+bool make_pair(IDirect3DDevice9* dev, IDirect3DTexture9* (&pair)[2]) {
+    if (pair[0] && pair[1]) return true;
+    for (IDirect3DTexture9*& t : pair) {
+        release(t);
+        if (FAILED(dev->CreateTexture(kPressRes, kPressRes, 1, D3DUSAGE_RENDERTARGET, g_press_fmt, D3DPOOL_DEFAULT, &t, nullptr))) {
+            release(pair[0]);
+            release(pair[1]);
+            return false;
+        }
+    }
+    g_press_origin_set = false;   // (cleared on their first update)
+    return true;
+}
+
+bool ensure_press(IDirect3DDevice9* dev) {
+    if (!g_press_decl) {
+        const D3DVERTEXELEMENT9 decl[] = {
+            { 0, 0, D3DDECLTYPE_FLOAT2, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_POSITION, 0 },
+            { 0, 8, D3DDECLTYPE_FLOAT2, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_TEXCOORD, 0 },
+            { 0, 16, D3DDECLTYPE_FLOAT4, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_TEXCOORD, 1 },
+            { 0, 32, D3DDECLTYPE_FLOAT4, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_TEXCOORD, 2 },
+            { 0, 48, D3DDECLTYPE_FLOAT4, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_TEXCOORD, 3 },
+            D3DDECL_END()
+        };
+        if (FAILED(dev->CreateVertexDeclaration(decl, &g_press_decl))) return false;
+    }
+    if (!make_pair(dev, g_press) || !make_pair(dev, g_cut)) {
+        release(g_press[0]);
+        release(g_press[1]);
+        release(g_cut[0]);
+        release(g_cut[1]);
+        g_press_support = -1;
+        spdlog::warn("Grass: can't make the press maps");
+        return false;
+    }
+    return true;
+}
+
+// game x / z -> the map's clip space (D3D9's half-texel offset included)
+void press_clip(float x, float z, const float origin[2], float out[2]) {
+    const float u = (x - origin[0]) / kPressSize, v = (z - origin[1]) / kPressSize;
+    out[0] = 2.0f * u - 1.0f - 1.0f / kPressRes;
+    out[1] = 1.0f - 2.0f * v + 1.0f / kPressRes;
+}
+
+// one map's frame: into pair[1 - g_press_cur], from scratch (fresh) or from pair[g_press_cur] shifted with a x keep;
+// then the splats: rgb lerped by their strength, a = s + a (1 - s) or, for the cut map (max_alpha), max(a, s)
+int run_map(IDirect3DDevice9* dev, IDirect3DTexture9* (&pair)[2], const std::vector<Splat>& splats, bool fresh,
+            const int shift[2], float keep, const float origin[2], bool max_alpha) {
+    IDirect3DSurface9* dst = nullptr;
+    if (FAILED(pair[1 - g_press_cur]->GetSurfaceLevel(0, &dst))) return -1;
+    dev->SetRenderTarget(0, dst);
+    if (fresh) {
+        dev->Clear(0, nullptr, D3DCLEAR_TARGET, 0, 1.0f, 0);
+    } else {
+        dev->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
+        dev->SetPixelShader(g_press_decay);
+        dev->SetTexture(0, pair[g_press_cur]);
+        dev->SetSamplerState(0, D3DSAMP_MINFILTER, D3DTEXF_POINT);
+        dev->SetSamplerState(0, D3DSAMP_MAGFILTER, D3DTEXF_POINT);
+        dev->SetSamplerState(0, D3DSAMP_MIPFILTER, D3DTEXF_NONE);
+        dev->SetSamplerState(0, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP);
+        dev->SetSamplerState(0, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP);
+        dev->SetSamplerState(0, D3DSAMP_SRGBTEXTURE, FALSE);
+        const float c0[4] = { static_cast<float>(shift[0]) / kPressRes, static_cast<float>(shift[1]) / kPressRes, keep, 0.0f };
+        dev->SetPixelShaderConstantF(0, c0, 1);
+        const float h = 1.0f / kPressRes;
+        const PressVertex quad[4] = {
+            { { -1.0f - h, 1.0f + h }, { 0.0f, 0.0f } }, { { 1.0f - h, 1.0f + h }, { 1.0f, 0.0f } },
+            { { -1.0f - h, -1.0f + h }, { 0.0f, 1.0f } }, { { 1.0f - h, -1.0f + h }, { 1.0f, 1.0f } } };
+        dev->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, quad, sizeof(PressVertex));
+        dev->SetTexture(0, nullptr);
+    }
+    // one quad per splat over its reach
+    static std::vector<PressVertex> verts;
+    verts.clear();
+    for (const Splat& s : splats) {
+        const float reach = s.ring > 0.0f ? s.ring + s.ring_width : s.radius;
+        const float lo[2] = { std::min(s.a[0], s.b[0]) - reach, std::min(s.a[1], s.b[1]) - reach };
+        const float hi[2] = { std::max(s.a[0], s.b[0]) + reach, std::max(s.a[1], s.b[1]) + reach };
+        if (hi[0] < origin[0] || hi[1] < origin[1] || lo[0] > origin[0] + kPressSize || lo[1] > origin[1] + kPressSize) continue;
+        PressVertex v{};
+        std::memcpy(v.seg, s.a, 8);
+        std::memcpy(v.seg + 2, s.b, 8);
+        v.p1[0] = s.radius;
+        v.p1[1] = s.strength;
+        v.p1[2] = s.radial;
+        v.p1[3] = s.height;
+        v.p2[0] = s.dir[0];
+        v.p2[1] = s.dir[1];
+        v.p2[2] = s.ring;
+        v.p2[3] = s.ring_width;
+        const float cx[4] = { lo[0], hi[0], lo[0], hi[0] }, cz[4] = { lo[1], lo[1], hi[1], hi[1] };
+        PressVertex c[4];
+        for (int k = 0; k < 4; ++k) {
+            c[k] = v;
+            c[k].w[0] = cx[k];
+            c[k].w[1] = cz[k];
+            press_clip(cx[k], cz[k], origin, c[k].pos);
+        }
+        for (const int k : { 0, 1, 2, 2, 1, 3 }) verts.push_back(c[k]);
+    }
+    if (!verts.empty()) {
+        dev->SetRenderState(D3DRS_ALPHABLENDENABLE, TRUE);
+        dev->SetRenderState(D3DRS_SEPARATEALPHABLENDENABLE, TRUE);
+        dev->SetRenderState(D3DRS_BLENDOP, D3DBLENDOP_ADD);
+        dev->SetRenderState(D3DRS_SRCBLEND, D3DBLEND_SRCALPHA);
+        dev->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA);
+        dev->SetRenderState(D3DRS_BLENDOPALPHA, max_alpha ? D3DBLENDOP_MAX : D3DBLENDOP_ADD);
+        dev->SetRenderState(D3DRS_SRCBLENDALPHA, D3DBLEND_ONE);
+        dev->SetRenderState(D3DRS_DESTBLENDALPHA, max_alpha ? D3DBLEND_ONE : D3DBLEND_INVSRCALPHA);
+        dev->SetPixelShader(g_press_splat);
+        dev->DrawPrimitiveUP(D3DPT_TRIANGLELIST, static_cast<UINT>(verts.size() / 3), verts.data(), sizeof(PressVertex));
+        dev->SetRenderState(D3DRS_SEPARATEALPHABLENDENABLE, FALSE);
+    }
+    release(dst);
+    return static_cast<int>(verts.size() / 6);
+}
+
+// the frame's press and cut map updates, before the grass draws (the caller's state block puts the render states back)
+void update_press(IDirect3DDevice9* dev) {
+    g_press_on = g_cut_on = false;
+    if ((!g_tune.press && !g_tune.cut) || !g_press_vs || !g_press_decay || !g_press_splat || !press_supported(dev) ||
+        !ensure_press(dev)) {
+        g_press_valid = g_cut_valid = false;
+        return;
+    }
+    std::vector<Splat> splats, cuts;
+    float centre[3];
+    {
+        std::lock_guard lock(g_press_mutex);
+        if (!g_press_have_centre) return;
+        splats.swap(g_splats);
+        cuts.swap(g_cut_splats);
+        std::memcpy(centre, g_press_centre, sizeof centre);
+    }
+    const bool clear = g_press_clear.exchange(false);
+    const auto now = std::chrono::steady_clock::now();
+    const float dt = g_press_time_set ? std::min(0.25f, std::chrono::duration<float>(now - g_press_time).count()) : 0.0f;
+    g_press_time = now;
+    g_press_time_set = true;
+    const float origin[2] = { std::round(centre[0] / kPressTexel) * kPressTexel - 0.5f * kPressSize,
+                              std::round(centre[2] / kPressTexel) * kPressTexel - 0.5f * kPressSize };
+    int shift[2] = { 0, 0 };
+    bool reset = !g_press_origin_set || clear;
+    if (!reset) {
+        shift[0] = static_cast<int>(std::lround((origin[0] - g_press_origin[0]) / kPressTexel));
+        shift[1] = static_cast<int>(std::lround((origin[1] - g_press_origin[1]) / kPressTexel));
+        if (std::abs(shift[0]) >= kPressRes || std::abs(shift[1]) >= kPressRes) reset = true;
+    }
+
+    // the targets in use (put back below)
+    IDirect3DSurface9* rts[4] = {};
+    IDirect3DSurface9* ds = nullptr;
+    D3DVIEWPORT9 vp_saved{};
+    dev->GetViewport(&vp_saved);
+    for (DWORD i = 0; i < 4; ++i)
+        if (FAILED(dev->GetRenderTarget(i, &rts[i]))) rts[i] = nullptr;
+    dev->GetDepthStencilSurface(&ds);
+    for (DWORD i = 1; i < 4; ++i)
+        if (rts[i]) dev->SetRenderTarget(i, nullptr);
+    dev->SetDepthStencilSurface(nullptr);
+    const D3DVIEWPORT9 pv{ 0, 0, kPressRes, kPressRes, 0.0f, 1.0f };
+    dev->SetRenderState(D3DRS_ZENABLE, D3DZB_FALSE);
+    dev->SetRenderState(D3DRS_ZWRITEENABLE, FALSE);
+    dev->SetRenderState(D3DRS_STENCILENABLE, FALSE);
+    dev->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
+    dev->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
+    dev->SetRenderState(D3DRS_SCISSORTESTENABLE, FALSE);
+    dev->SetRenderState(D3DRS_SRGBWRITEENABLE, FALSE);
+    dev->SetRenderState(D3DRS_FOGENABLE, FALSE);
+    dev->SetRenderState(D3DRS_CLIPPLANEENABLE, 0);
+    dev->SetRenderState(D3DRS_FILLMODE, D3DFILL_SOLID);
+    dev->SetRenderState(D3DRS_COLORWRITEENABLE, 0xF);
+    dev->SetVertexDeclaration(g_press_decl);
+    dev->SetVertexShader(g_press_vs);
+    int n = -1;
+    if (g_tune.press) {
+        n = run_map(dev, g_press, splats, reset || !g_press_valid, shift,
+                    std::exp(-dt / std::max(0.05f, g_tune.press_recover)), origin, false);
+        dev->SetViewport(&pv);   // (SetRenderTarget reset it to the target: the same size)
+    }
+    g_press_valid = n >= 0;
+    g_press_splats = std::max(0, n);
+    n = -1;
+    if (g_tune.cut) n = run_map(dev, g_cut, cuts, reset || !g_cut_valid, shift,
+                                std::exp(-3.0f * dt / std::max(0.5f, g_tune.regrow)), origin, true);
+    g_cut_valid = n >= 0;
+    g_cut_splats_drawn = std::max(0, n);
+
+    dev->SetRenderTarget(0, rts[0]);
+    for (DWORD i = 1; i < 4; ++i)
+        if (rts[i]) dev->SetRenderTarget(i, rts[i]);
+    dev->SetDepthStencilSurface(ds);
+    dev->SetViewport(&vp_saved);
+    for (IDirect3DSurface9*& s : rts) release(s);
+    release(ds);
+    g_press_cur = 1 - g_press_cur;
+    g_press_origin[0] = origin[0];
+    g_press_origin[1] = origin[1];
+    g_press_origin_set = true;
+    g_press_on = g_press_valid;
+    g_cut_on = g_cut_valid;
+}
+
+void release_press() {
+    release(g_press[0]);
+    release(g_press[1]);
+    release(g_cut[0]);
+    release(g_cut[1]);
+    g_press_origin_set = false;
+    g_press_on = g_cut_on = false;
+    g_press_valid = g_cut_valid = false;
+}
+
 // what the last frame drew (the panel)
 std::atomic<int> g_drawn_clusters{ 0 }, g_drawn_blades{ 0 }, g_frames{ 0 };
 std::atomic<float> g_draw_ms{ 0.0f };
@@ -411,6 +928,9 @@ bool ensure_shaders(IDirect3DDevice9* dev) {
     if (g_code_generation == g_shader_generation) return g_vs && g_ps;
     release(g_vs);
     release(g_ps);
+    release(g_press_vs);
+    release(g_press_decay);
+    release(g_press_splat);
     g_shader_generation = g_code_generation;
     if (g_code_vs.empty() || g_code_ps.empty()) return false;
     if (FAILED(dev->CreateVertexShader(reinterpret_cast<const DWORD*>(g_code_vs.data()), &g_vs)) ||
@@ -419,6 +939,15 @@ bool ensure_shaders(IDirect3DDevice9* dev) {
         release(g_ps);
         g_error = "CreateVertexShader / CreatePixelShader failed";
         return false;
+    }
+    // the press map's shaders (without them the grass is drawn, just not pressed)
+    if (!g_code_press_vs.empty() &&
+        (FAILED(dev->CreateVertexShader(reinterpret_cast<const DWORD*>(g_code_press_vs.data()), &g_press_vs)) ||
+         FAILED(dev->CreatePixelShader(reinterpret_cast<const DWORD*>(g_code_press_decay.data()), &g_press_decay)) ||
+         FAILED(dev->CreatePixelShader(reinterpret_cast<const DWORD*>(g_code_press_splat.data()), &g_press_splat)))) {
+        release(g_press_vs);
+        release(g_press_decay);
+        release(g_press_splat);
     }
     return true;
 }
@@ -601,6 +1130,7 @@ void draw(IDirect3DDevice9* dev) {
     release(copy);
     release(scene);
     g_state->Capture();
+    update_press(dev);
 
     const float time = std::chrono::duration<float>(std::chrono::steady_clock::now() - g_start).count();
     const float yaw = g_tune.wind_dir * 3.14159265f / 180.0f;
@@ -634,6 +1164,20 @@ void draw(IDirect3DDevice9* dev) {
     dev->SetVertexShaderConstantF(13, c13, 1);
     dev->SetVertexShaderConstantF(14, c14, 1);
     dev->SetVertexShaderConstantF(15, c15, 1);
+    // the press map (vertex texture 0)
+    const float c32[4] = { g_press_origin[0], g_press_origin[1], 1.0f / kPressSize, (g_press_on || g_cut_on) ? 1.0f : 0.0f };
+    const float c33[4] = { g_tune.press_bend, 150.0f, g_cut_on ? 1.0f : 0.0f, g_press_on ? 1.0f : 0.0f };
+    dev->SetVertexShaderConstantF(32, c32, 1);
+    dev->SetVertexShaderConstantF(33, c33, 1);
+    dev->SetTexture(D3DVERTEXTEXTURESAMPLER0, g_press_on ? g_press[g_press_cur] : nullptr);
+    dev->SetTexture(D3DVERTEXTEXTURESAMPLER1, g_cut_on ? g_cut[g_press_cur] : nullptr);
+    for (const DWORD s : { D3DVERTEXTEXTURESAMPLER0, D3DVERTEXTEXTURESAMPLER1 }) {
+        dev->SetSamplerState(s, D3DSAMP_MINFILTER, D3DTEXF_POINT);
+        dev->SetSamplerState(s, D3DSAMP_MAGFILTER, D3DTEXF_POINT);
+        dev->SetSamplerState(s, D3DSAMP_MIPFILTER, D3DTEXF_NONE);
+        dev->SetSamplerState(s, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP);
+        dev->SetSamplerState(s, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP);
+    }
     // no copy: every blade takes the file's colour (the "hidden" distance test always fails)
     const float p0[4] = { P.m3.z, P.m4.z, P.m3.w, copied ? 30.0f : -1e9f };
     const float p1[4] = { g_tune.root, g_tune.tip, 0.4f, g_tune.variation };
@@ -693,6 +1237,8 @@ void draw(IDirect3DDevice9* dev) {
     dev->SetStreamSource(1, nullptr, 0, 0);
     dev->SetTexture(0, nullptr);   // (the state block below puts back the game's own)
     dev->SetTexture(1, nullptr);
+    dev->SetTexture(D3DVERTEXTEXTURESAMPLER0, nullptr);
+    dev->SetTexture(D3DVERTEXTEXTURESAMPLER1, nullptr);
     g_state->Apply();
     ++g_frames;
     g_draw_ms = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - t0).count();
@@ -712,6 +1258,15 @@ void Grass::on_frame(fmilliseconds& dt) {
     aRoom* room = area ? area->aRoomPtr : nullptr;
     const int room_no = room ? room->room_no : -1;
     if (room_no != g_room || g_reload.exchange(false)) {
+        if (room_no != g_room) {
+            g_press_clear = true;
+            g_falls.clear();
+            g_gusts.clear();
+            g_cut_fx.clear();
+            std::error_code ec;
+            g_fx_cut = std::filesystem::exists(std::string("nativePC\\") + kFxCut + ".efl", ec);
+            g_fx_burst = std::filesystem::exists(std::string("nativePC\\") + kFxBurst + ".efl", ec);
+        }
         g_room = room_no;
         std::shared_ptr<GrassFile> f = room_no >= 0 ? load_file(room_no) : std::make_shared<GrassFile>();
         if (room_no >= 0) {
@@ -720,6 +1275,8 @@ void Grass::on_frame(fmilliseconds& dt) {
             else if (f->error != "no file")
                 spdlog::error("Grass: {}: {}", f->path, f->error);
         }
+        g_cells = std::move(f->cells);   // (game thread only)
+        f->cells.clear();
         std::lock_guard lock(g_file_mutex);
         g_pending = f;
         g_shown = f;
@@ -738,13 +1295,16 @@ void Grass::on_frame(fmilliseconds& dt) {
         push[count][3] = g_tune.push_radius;
         ++count;
     }
-    if (g_tune.enemies && count > 0) {
+    std::vector<std::pair<uintptr_t, bool>> actors;   // the press map's: players first, then the enemies
+    for (int i = 0; i < n; ++i)
+        if (const uintptr_t p = player_info::player(i)) actors.push_back({ p, true });
+    if ((g_tune.enemies || g_tune.press) && count > 0) {
         if (!g_dti_looked) {
             g_dti_player = debug_server::mem::find_dti("uPlayer");
             g_dti_enemy = debug_server::mem::find_dti("uEnemy");
             g_dti_looked = true;
         }
-        struct Near { float d2; float p[3]; };
+        struct Near { float d2; float p[3]; uintptr_t u; };
         static std::vector<Near> enemies;
         enemies.clear();
         const uintptr_t su = reinterpret_cast<uintptr_t>(devil4_sdk::get_sUnit());
@@ -759,15 +1319,16 @@ void Grass::on_frame(fmilliseconds& dt) {
                     if (dti && dti_under(dti, g_dti_enemy) && !dti_under(dti, g_dti_player)) {
                         const float* q = reinterpret_cast<const float*>(u + 0x30);
                         const float dx = q[0] - push[0][0], dy = q[1] - push[0][1], dz = q[2] - push[0][2];
-                        enemies.push_back({ dx * dx + dy * dy + dz * dz, { q[0], q[1], q[2] } });
+                        enemies.push_back({ dx * dx + dy * dy + dz * dz, { q[0], q[1], q[2] }, u });
                     }
                 }
                 u = next;
             }
         }
         std::sort(enemies.begin(), enemies.end(), [](const Near& a, const Near& b) { return a.d2 < b.d2; });
+        for (const Near& e : enemies) actors.push_back({ e.u, false });
         for (const Near& e : enemies) {
-            if (count >= kMaxPush) break;
+            if (!g_tune.enemies || count >= kMaxPush) break;
             push[count][0] = e.p[0];
             push[count][1] = e.p[1];
             push[count][2] = e.p[2];
@@ -775,6 +1336,7 @@ void Grass::on_frame(fmilliseconds& dt) {
             ++count;
         }
     }
+    if (g_tune.press) gather_press(actors);
     std::lock_guard lock(g_push_mutex);
     std::memcpy(g_push, push, sizeof push);
     g_push_count = count;
@@ -784,6 +1346,7 @@ void Grass::on_reset() {
     // the blades are in default-pool buffers: they go with the device, and the file is read again for the new one
     if (!g_vbs.empty()) g_reload = true;
     release_blades();
+    release_press();
     release(g_copy);
     release(g_state);
     g_copy_w = g_copy_h = 0;
@@ -818,6 +1381,23 @@ void Grass::on_gui_frame(int display) {
     ImGui::SliderFloat(_("Wind direction"), &g_tune.wind_dir, -180.0f, 180.0f, "%.0f deg");
     ImGui::SliderFloat(_("Push by characters"), &g_tune.push, 0.0f, 2.5f, "%.2f");
     ImGui::Checkbox(_("Enemies push it too"), &g_tune.enemies);
+    ImGui::Checkbox(_("Combat flattens the grass"), &g_tune.press);
+    ImGui::SameLine();
+    help_marker(_("Footsteps, attacks that sweep near the ground and landings press the grass flat, and it stands up "
+                  "again over a second or two. Needs a graphics card that reads float textures in the vertex shader."));
+    if (g_tune.press) {
+        ImGui::SliderFloat(_("Stands up again in"), &g_tune.press_recover, 0.1f, 3.0f, "%.2f s");
+        ImGui::TextDisabled(_("Press map: %s, %d splats last frame"), g_press_on ? _("on") : _("off"), g_press_splats.load());
+    }
+    ImGui::Checkbox(_("Swords cut the grass"), &g_tune.cut);
+    ImGui::SameLine();
+    help_marker(_("Sword swings low enough to reach the grass cut it short, and it grows back; cut grass flies away if the "
+                  "effects nativePC\\effect\\efl\\grass\\grass_cut.efl / grass_burst.efl are there."));
+    if (g_tune.cut) {
+        ImGui::SliderFloat(_("Grows back in"), &g_tune.regrow, 1.0f, 60.0f, "%.0f s");
+        ImGui::TextDisabled(_("Cut map: %s, %d cuts last frame; effects: cut %s, burst %s"), g_cut_on ? _("on") : _("off"),
+                            g_cut_splats_drawn.load(), g_fx_cut ? _("found") : _("missing"), g_fx_burst ? _("found") : _("missing"));
+    }
     ImGui::SliderFloat(_("Push radius"), &g_tune.push_radius, 20.0f, 200.0f, "%.0f cm");
     ImGui::SliderFloat(_("Fade begins"), &g_tune.fade_begin, 200.0f, 6000.0f, "%.0f cm");
     ImGui::SliderFloat(_("Fade ends"), &g_tune.fade_end, 300.0f, 8000.0f, "%.0f cm");

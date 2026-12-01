@@ -10,7 +10,7 @@ R"hlsl(// grass.hlsl: dmc4_hook Grass (Vibed\Grass\README.md). Blades from SE-fo
 // scene taken just before (so the stage's own lighting, shadows, fog and light sets carry over), pulled toward the
 // grass's own hue at the ground's brightness (worn, pale ground under a blade made it straw-coloured), darker at the
 // root and lighter toward the tip; a root off screen takes the nearest ground on screen, one hidden behind something
-// nearer the file's grass colour.
+// nearer the brightness of what hides it in the grass's hue (at most the file's grass colour).
 
 float4 gViewProj[4] : register(c0);     // the game's gXfViewProj as it uploads it: clip = (dot(p, c0), ..., dot(p, c3))
 float4 gEye         : register(c4);     // xyz the camera (cm), w time (s)
@@ -26,6 +26,11 @@ float4 gColorDark   : register(c13);    // the file's grass colour: dark + range
 float4 gColorRange  : register(c14);
 float4 gScreen      : register(c15);    // x, y half a texel of the scene copy
 float4 gPush[16]    : register(c16);    // xyz a character's feet (cm), w radius
+float4 gPress       : register(c32);    // the press map: xy its low corner (game x, z cm), z 1 / its size (cm), w 1 = on
+float4 gPressParam  : register(c33);    // x the bend at full press (rad), y how far above / below its height a blade feels it (cm)
+sampler2D sPress    : register(s0);     // vertex texture 0: rg the way it was pushed (game x, z), b its height (cm), a how flat
+sampler2D sCut      : register(s1);     // vertex texture 1: b the cut's height (cm), a how much of the blade is gone
+// (gPress.w: either map is on; gPressParam z: the cut map is on, w: the press map is on)
 
 struct VsIn {
     float4 q      : POSITION0;          // SHORT4: the root in the cluster's box (-32768..32767), height x 100 (cm)
@@ -63,7 +68,15 @@ VsOut vs_grass(VsIn i) {
 
     const float dist = distance(root, gEye.xyz);
     const float fade = saturate((dist - gFade.x) / max(gFade.y - gFade.x, 1.0));
-    const float h = height * gFade.z * (1.0 - fade * fade);
+    // the press / cut maps' texel under the root
+    const float2 puv = (root.xz - gPress.xy) * gPress.z;
+    const bool in_map = gPress.w > 0.5 && all(puv > 0.0) && all(puv < 1.0);
+    float cut = 0.0;
+    if (in_map && gPressParam.z > 0.5) {
+        const float4 cm = tex2Dlod(sCut, float4(puv, 0.0, 0.0));
+        if (abs(root.y - cm.b) < gPressParam.y) cut = saturate(cm.a);
+    }
+    const float h = height * gFade.z * (1.0 - fade * fade) * (1.0 - cut);
     // wider far away, and never under gPixel.y pixels at the root: thinner blades fall between pixels and shimmer
     const float4 rc = clip_of(root);
     const float w = max(width * gFade.w * (1.0 + 1.5 * fade), gPixel.x * gPixel.y * max(rc.w, 1.0));
@@ -84,6 +97,14 @@ VsOut vs_grass(VsIn i) {
         if (r < gPush[k].w && abs(d.y) < gPushParam.y) {
             const float s = 1.0 - r / gPush[k].w;
             bend += d.xz / max(r, 1.0) * (gPushParam.x * s * s);
+        }
+    }
+    // the press map: where feet, attacks and landings pressed it, standing up again over time
+    if (in_map && gPressParam.w > 0.5) {
+        const float4 pr = tex2Dlod(sPress, float4(puv, 0.0, 0.0));
+        if (pr.a > 0.01 && abs(root.y - pr.b) < gPressParam.y) {
+            const float l = length(pr.rg);
+            bend += (l > 1e-3 ? pr.rg / l : face) * (pr.a * gPressParam.x);
         }
     }
     float a = length(bend);
@@ -133,7 +154,12 @@ float4 ps_grass(VsOut i) : COLOR {
         const float4 d = tex2Dlod(sDepth, float4(uv, 0.0, 0.0));
         const float z = dot(d.rga, float3(0.00389099144, 1.51991853e-5, 0.99609381));
         const float scene = abs(gDepthParam.y / (z * gDepthParam.z - gDepthParam.x));
-        if (z < 0.99999 && scene < i.root.z - gDepthParam.w) ground = i.colour.rgb * gShade.z;
+        if (z < 0.99999 && scene < i.root.z - gDepthParam.w) {
+            // hidden: the brightness of what hides it, in the grass's hue, never brighter than the file's colour (the
+            // file's colour alone glowed against the dark ground at night, room 309); no scene copy: the file's colour
+            const float3 file = i.colour.rgb * gShade.z;
+            ground = gDepthParam.w < -1e8 ? file : min(file, dot(ground, float3(0.2126, 0.7152, 0.0722)) * gGrassHue.rgb);
+        }
     }
     ground = lerp(ground, dot(ground, float3(0.2126, 0.7152, 0.0722)) * gGrassHue.rgb, gGrassHue.a);
     const float t = i.root.w;
@@ -141,5 +167,57 @@ float4 ps_grass(VsOut i) : COLOR {
     c *= 1.0 + gShade.w * (i.colour.a - 0.5);
     c = lerp(c, c * gTip.rgb, gTip.a * t * t);
     return float4(c, 1.0);
+}
+// ---- the press map (Grass.cpp update_press): rg the way the grass was pushed (game x, z), b the press's height (cm),
+// a how flat (0..1) ----
+
+struct PressIn {
+    float2 pos : POSITION0;             // clip
+    float2 w   : TEXCOORD0;             // game x, z (cm); the decay pass: uv
+    float4 seg : TEXCOORD1;             // the splat's segment: a.x, a.z, b.x, b.z
+    float4 p1  : TEXCOORD2;             // radius, strength, radial share, height
+    float4 p2  : TEXCOORD3;             // its way (x, z), ring radius (0 = a disc), ring width
+};
+struct PressOut {
+    float4 pos : POSITION;
+    float2 w   : TEXCOORD0;
+    float4 seg : TEXCOORD1;
+    float4 p1  : TEXCOORD2;
+    float4 p2  : TEXCOORD3;
+};
+
+PressOut vs_press(PressIn i) {
+    PressOut o;
+    o.pos = float4(i.pos, 0.0, 1.0);
+    o.w = i.w;
+    o.seg = i.seg;
+    o.p1 = i.p1;
+    o.p2 = i.p2;
+    return o;
+}
+
+sampler2D sPressOld : register(s0);
+float4 gPressShift : register(c0);       // xy the shift (uv), z how much of the flatness stays
+
+float4 ps_press_decay(PressOut i) : COLOR {
+    const float2 uv = i.w + gPressShift.xy;
+    if (any(uv < 0.0) || any(uv > 1.0)) return 0.0;
+    const float4 v = tex2Dlod(sPressOld, float4(uv, 0.0, 0.0));
+    return float4(v.rgb, v.a * gPressShift.z);
+}
+
+float4 ps_press_splat(PressOut i) : COLOR {
+    const float2 a = i.seg.xy, ab = i.seg.zw - i.seg.xy;
+    const float t = saturate(dot(i.w - a, ab) / max(dot(ab, ab), 1e-3));
+    const float2 d = i.w - (a + ab * t);
+    const float dist = length(d);
+    float f = i.p2.z > 0.0 ? saturate(1.0 - abs(dist - i.p2.z) / max(i.p2.w, 1.0)) : saturate(1.0 - dist / max(i.p1.x, 1.0));
+    f = f * f * i.p1.y;
+    clip(f - 0.002);
+    const float2 radial = dist > 1e-3 ? d / dist : 0.0;
+    float2 way = radial * i.p1.z + i.p2.xy * (1.0 - i.p1.z);
+    const float l = length(way);
+    way = l > 1e-3 ? way / l : radial;
+    return float4(way, i.p1.w, f);
 }
 )hlsl"
