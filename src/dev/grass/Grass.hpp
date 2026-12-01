@@ -8,10 +8,12 @@
 // Vibed\Grass\README.md.
 //
 // Files: nativePC\grass\st<room>.grs (the room number, 3 digits), loaded when the room changes; made for now by
-// Vibed\Grass\make_grs.py (blades scattered on a stage model's ground material). Uncompressed vertices only (mUseComp 0,
-// stride 52: SE's GRASS_INPUT with its padding), 8 per blade; clusters of at most 8190 blades (16-bit indices).
+// Vibed\Grass\make_grs.py (blades scattered on a stage model's ground material). SE's GRASS_INPUT (mUseComp 0,
+// stride 52, 8 vertices per blade) or dmc4_hook's compact blades (mUseComp 2, 16 bytes per blade, Vibed\Grass\README.md
+// "Compact blade format"; the GPU keeps those for both); clusters of at most 8190 blades (16-bit indices).
 // Drawing: PostFX's opaque callback (the first main-scene tag of the TRANSPARENT pass): a copy of the scene's target
 // (StretchRect), the clusters in view and nearer than the fade end, one indexed draw each, depth tested and written. The
+// blades are in default-pool vertex buffers of at most 8 MB (whole clusters each; a reset reads the file again). The
 // view-projection is the last opaque draw's gXfViewProj (vertex constants c0-c3), so the blades sit in the same frame
 // as the ground (sCamera's matrices are the next frame's). The blade's colour is the lit ground at its root, read from
 // the copy (grass.inc).

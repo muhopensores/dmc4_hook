@@ -21,6 +21,7 @@
 #include <fstream>
 #include <memory>
 #include <mutex>
+#include <numeric>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -43,10 +44,16 @@ constexpr uint32_t kMagic = 0x00535247;   // "GRS\0"
 constexpr uint16_t kVersion = 4048;
 constexpr uint32_t kStride = 52;          // SE's GRASS_INPUT with its padding
 constexpr uint32_t kMaxBlades = 8190;     // per cluster (SE's limit: 65,520 vertices, 16-bit indices)
-// A blade's 8 vertices in the file differ only in vert_no, so the renderer keeps one record a blade (the vertex without
-// vert_no) and draws the blades as instances of an 8-vertex template: 48 bytes a blade instead of 416 (room 300's
-// 135k blades: 6.5 MB instead of 56 MB, which ran a non-LAA game out of address space).
-constexpr uint32_t kBladeStride = 48;     // pos f3, color_blend / lightmap / cos / sin f4, width / height / power / ao f4, angle f1
+// A blade's 8 vertices in the file differ only in vert_no, so the renderer keeps one record a blade and draws the blades
+// as instances of an 8-vertex template. The record is the compact one (mUseComp 2, Vibed\Grass\README.md "Compact blade
+// format"): s16 x 3 root in its cluster's box, s16 height x 100, u16 facing angle, u8 lean, u8 width x 20, u8 x 4
+// color_blend / power / lightmap / ao. Files in SE's GRASS_INPUT (mUseComp 0) are turned into it as they load.
+constexpr uint32_t kBladeStride = 16;
+constexpr uint8_t  kCompact = 2;          // mUseComp of the compact files
+// The blades go to the GPU in pieces of whole clusters, each at most this many bytes, in default-pool buffers: no large
+// block and no managed system copy, since a 32-bit game's address space may be nearly full (the plain exe couldn't make
+// room 307's whole-material 44 MB buffer; Vibed\Grass\README.md "G0 results").
+constexpr uint32_t kPieceBlades = (8u << 20) / kBladeStride;
 
 template <class T> inline T& at(uintptr_t base, uintptr_t off) { return *reinterpret_cast<T*>(base + off); }
 template <class T> void release(T*& p) {
@@ -85,11 +92,41 @@ Tuning g_tune;
 struct Cluster {
     uint32_t base = 0, vcount = 0, icount = 0;
     float lo[3] = {}, hi[3] = {};
+    uint32_t piece = 0, first = 0;   // the blade buffer it's in, its first blade there
+    float box[8] = {};               // low xyz 0, size xyz 0: what the records' roots are quantised in (VS c10 - c11)
 };
+
+// a GRASS_INPUT vertex (52 bytes: pos f3, color_blend, lightmap, cos, sin, vert_no u8 + 3, width, height, power, ao, angle)
+// as a compact record, quantised in the cluster's box
+void compact(const uint8_t* v, const Cluster& c, uint8_t* o) {
+    float f[13];
+    std::memcpy(f, v, 28);
+    std::memcpy(f + 7, v + 32, 20);
+    const auto clamp_round = [](double x, long lo, long hi) { return std::clamp(std::lround(x), lo, hi); };
+    int16_t q[4];
+    for (int k = 0; k < 3; ++k) {
+        const double s = c.box[4 + k] > 0.0f ? (f[k] - c.box[k]) / c.box[4 + k] * 65535.0 : 0.0;
+        q[k] = static_cast<int16_t>(clamp_round(s, 0, 65535) - 32768);
+    }
+    q[3] = static_cast<int16_t>(clamp_round(f[8] * 100.0, 0, 32767));
+    std::memcpy(o, q, 8);
+    const uint16_t facing = static_cast<uint16_t>(std::lround(std::atan2(f[6], f[5]) / 6.283185307179586 * 65536.0) & 0xFFFF);
+    std::memcpy(o + 8, &facing, 2);
+    o[10] = static_cast<uint8_t>(clamp_round(f[11] / 3.141592653589793 * 255.0, 0, 255));   // lean
+    o[11] = static_cast<uint8_t>(clamp_round(f[7] * 20.0, 0, 255));                          // width
+    o[12] = static_cast<uint8_t>(clamp_round(f[3] * 255.0, 0, 255));                         // color_blend
+    o[13] = static_cast<uint8_t>(clamp_round(f[9] * 255.0, 0, 255));                         // power
+    o[14] = static_cast<uint8_t>(clamp_round(f[4] * 255.0, 0, 255));                         // lightmap
+    o[15] = static_cast<uint8_t>(clamp_round(f[10] * 255.0, 0, 255));                        // ao
+}
 struct GrassFile {
     int room = -1;
     std::string path, error;
-    std::vector<uint8_t> blades;     // vcount / 8 x kBladeStride
+    struct Piece {
+        uint32_t first = 0, count = 0;   // blades (file order)
+        std::vector<uint8_t> blades;     // count x kBladeStride; freed once uploaded
+    };
+    std::vector<Piece> pieces;
     uint32_t vcount = 0;
     float max_len = 0.0f;
     std::vector<Cluster> clusters;
@@ -130,29 +167,17 @@ void read_file(GrassFile* f) {
     const uint32_t vcount = h.get<uint32_t>();
     const uint32_t stride = h.get<uint32_t>();
     f->max_len = h.get<float>();
-    if (comp) { f->error = "compressed vertices aren't supported yet"; return; }
-    if (stride != kStride) { f->error = "vertex stride " + std::to_string(stride) + ", expected 52"; return; }
+    if (comp != 0 && comp != kCompact) { f->error = "SE's compressed vertices (mUseComp 1) aren't supported"; return; }
+    const uint32_t want = comp ? kBladeStride : kStride;
+    if (stride != want) { f->error = "stride " + std::to_string(stride) + ", expected " + std::to_string(want); return; }
     if (vcount % 8) { f->error = "the vertex count isn't 8 a blade"; return; }
-    if (kHeader + uint64_t(vcount) * stride > uint64_t(size)) { f->error = "cut short (vertices)"; return; }
-    // the vertices, a chunk at a time: each blade's first vertex without its vert_no
-    const uint32_t nblades = vcount / 8;
-    f->blades.resize(size_t(nblades) * kBladeStride);
-    constexpr uint32_t kChunk = 4096;                    // blades
-    std::vector<uint8_t> chunk(size_t(kChunk) * 8 * kStride);
-    for (uint32_t b = 0; b < nblades; b += kChunk) {
-        const uint32_t n = std::min(kChunk, nblades - b);
-        if (!in.read(reinterpret_cast<char*>(chunk.data()), std::streamsize(n) * 8 * kStride)) { f->error = "can't read it"; return; }
-        for (uint32_t k = 0; k < n; ++k) {
-            const uint8_t* v = chunk.data() + size_t(k) * 8 * kStride;
-            uint8_t* o = f->blades.data() + size_t(b + k) * kBladeStride;
-            std::memcpy(o, v, 28);                       // pos, color_blend, lightmap, cos, sin
-            std::memcpy(o + 28, v + 32, 20);             // width, height, power, ao, angle
-        }
-    }
+    const uint64_t vend = kHeader + (comp ? uint64_t(vcount / 8) * kBladeStride : uint64_t(vcount) * stride);
+    if (vend > uint64_t(size)) { f->error = "cut short (vertices)"; return; }
     f->vcount = vcount;
-    // the clusters and settings
-    const std::streamoff rest = size - std::streamoff(kHeader + uint64_t(vcount) * stride);
+    // the clusters and settings (after the vertices), first: they decide the pieces
+    const std::streamoff rest = size - std::streamoff(vend);
     std::vector<uint8_t> d(static_cast<size_t>(rest));
+    in.seekg(std::streamoff(vend), std::ios::beg);
     if (rest > 0 && !in.read(reinterpret_cast<char*>(d.data()), rest)) { f->error = "can't read it"; return; }
     Reader r{ d };
     const uint32_t nclusters = r.get<uint32_t>();
@@ -167,6 +192,8 @@ void read_file(GrassFile* f) {
         for (int k = 0; k < 3; ++k) {
             c.lo[k] = offset[k] - f->max_len;
             c.hi[k] = offset[k] + scale[k] + f->max_len;
+            c.box[k] = offset[k];
+            c.box[4 + k] = scale[k];
         }
         if (c.base % 8 || c.vcount % 8 || c.vcount / 8 > kMaxBlades || c.base + c.vcount > vcount) {
             f->error = "cluster " + std::to_string(i) + " is out of range";
@@ -188,7 +215,43 @@ void read_file(GrassFile* f) {
             }
         }
     }
-    if (!r.ok) f->error = "cut short";
+    if (!r.ok) { f->error = "cut short"; return; }
+    // the pieces: whole clusters in file order, a new piece when the next cluster would take one past kPieceBlades
+    std::vector<uint32_t> order(f->clusters.size());
+    std::iota(order.begin(), order.end(), 0u);
+    std::sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) { return f->clusters[a].base < f->clusters[b].base; });
+    for (uint32_t i : order) {
+        Cluster& c = f->clusters[i];
+        const uint32_t b0 = c.base / 8, b1 = b0 + c.vcount / 8;
+        if (f->pieces.empty() ||
+            (b0 >= f->pieces.back().first + f->pieces.back().count && b1 - f->pieces.back().first > kPieceBlades))
+            f->pieces.push_back({ b0, 0, {} });
+        GrassFile::Piece& p = f->pieces.back();
+        p.count = std::max(p.count, b1 - p.first);
+        c.piece = static_cast<uint32_t>(f->pieces.size() - 1);
+        c.first = b0 - p.first;
+    }
+    // each piece's blades: compact files as they are; uncompressed ones a cluster at a time, each blade's first vertex
+    // quantised in its cluster's box (blades in no cluster stay zero: nothing draws them)
+    for (GrassFile::Piece& p : f->pieces) p.blades.resize(size_t(p.count) * kBladeStride);
+    if (comp) {
+        for (GrassFile::Piece& p : f->pieces) {
+            in.seekg(std::streamoff(kHeader + uint64_t(p.first) * kBladeStride), std::ios::beg);
+            if (!in.read(reinterpret_cast<char*>(p.blades.data()), std::streamsize(p.blades.size()))) { f->error = "can't read it"; return; }
+        }
+        return;
+    }
+    std::vector<uint8_t> chunk;
+    for (uint32_t i : order) {
+        const Cluster& c = f->clusters[i];
+        const uint32_t n = c.vcount / 8;
+        if (n == 0) continue;
+        chunk.resize(size_t(n) * 8 * kStride);
+        in.seekg(std::streamoff(kHeader + uint64_t(c.base) * kStride), std::ios::beg);
+        if (!in.read(reinterpret_cast<char*>(chunk.data()), std::streamsize(chunk.size()))) { f->error = "can't read it"; return; }
+        uint8_t* o = f->pieces[c.piece].blades.data() + size_t(c.first) * kBladeStride;
+        for (uint32_t k = 0; k < n; ++k) compact(chunk.data() + size_t(k) * 8 * kStride, c, o + size_t(k) * kBladeStride);
+    }
 }
 
 std::shared_ptr<GrassFile> load_file(int room) {
@@ -203,7 +266,7 @@ std::shared_ptr<GrassFile> load_file(int room) {
         f->error = "out of memory";
     }
     if (!f->error.empty()) {
-        std::vector<uint8_t>().swap(f->blades);
+        std::vector<GrassFile::Piece>().swap(f->pieces);
         f->clusters.clear();
     }
     return f;
@@ -213,6 +276,7 @@ std::mutex                 g_file_mutex;
 std::shared_ptr<GrassFile> g_pending;        // guarded: a file loaded on the game thread, for the render thread
 std::shared_ptr<GrassFile> g_shown;          // guarded: the last file loaded (for the panel)
 int                        g_room = -1;      // game thread
+std::atomic<bool>          g_reload{ false };   // render thread -> game thread: a reset took the blade buffers, read it again
 
 // characters' feet (the players, then the enemies nearest player 1), game thread -> render thread
 constexpr int kMaxPush = 16;
@@ -326,7 +390,7 @@ IDirect3DVertexShader9*      g_vs = nullptr;
 IDirect3DPixelShader9*       g_ps = nullptr;
 int                          g_shader_generation = 0;
 IDirect3DVertexDeclaration9* g_decl = nullptr;
-IDirect3DVertexBuffer9*      g_vb = nullptr;      // managed: the blades (instance data)
+std::vector<IDirect3DVertexBuffer9*> g_vbs;      // default pool: the blades (instance data), one per piece; released on reset
 IDirect3DVertexBuffer9*      g_template = nullptr;   // managed: a blade's 8 vertices (vert_no)
 IDirect3DIndexBuffer9*       g_ib = nullptr;      // managed: a blade's 18 indices
 std::vector<Cluster>         g_clusters;
@@ -364,10 +428,9 @@ bool ensure_static(IDirect3DDevice9* dev) {
         // stream 0: the template's vert_no; stream 1: the blade
         const D3DVERTEXELEMENT9 decl[] = {
             { 0, 0, D3DDECLTYPE_UBYTE4, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_TEXCOORD, 1 },    // vert_no
-            { 1, 0, D3DDECLTYPE_FLOAT3, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_POSITION, 0 },
-            { 1, 12, D3DDECLTYPE_FLOAT4, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_TEXCOORD, 0 },   // color_blend, lightmap, cos, sin
-            { 1, 28, D3DDECLTYPE_FLOAT4, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_TEXCOORD, 2 },   // width, height, power, ao
-            { 1, 44, D3DDECLTYPE_FLOAT1, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_TEXCOORD, 3 },   // angle
+            { 1, 0, D3DDECLTYPE_SHORT4, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_POSITION, 0 },    // root in the box, height x 100
+            { 1, 8, D3DDECLTYPE_UBYTE4, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_TEXCOORD, 0 },    // facing (2 bytes), lean, width
+            { 1, 12, D3DDECLTYPE_UBYTE4, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_TEXCOORD, 2 },   // color_blend, power, lightmap, ao
             D3DDECL_END()
         };
         if (FAILED(dev->CreateVertexDeclaration(decl, &g_decl))) return false;
@@ -403,26 +466,45 @@ void take_pending(IDirect3DDevice9* dev) {
     }
     if (!f) return;
     upload(dev, f.get());
-    // the blades live in the buffer now (managed: Direct3D keeps its own copy); the panel keeps the file's other fields,
-    // so the CPU copy goes
+    // the blades live in the buffers now; the panel keeps the file's other fields, so the CPU copy goes
     std::lock_guard lock(g_file_mutex);
-    std::vector<uint8_t>().swap(f->blades);
+    std::vector<GrassFile::Piece>().swap(f->pieces);
+}
+
+void release_blades() {
+    for (IDirect3DVertexBuffer9*& vb : g_vbs) release(vb);
+    g_vbs.clear();
+    g_clusters.clear();
 }
 
 void upload(IDirect3DDevice9* dev, const GrassFile* f) {
-    release(g_vb);
-    g_clusters.clear();
-    if (!f->error.empty() || f->clusters.empty()) return;
-    if (f->blades.empty()) return;
-    if (FAILED(dev->CreateVertexBuffer(static_cast<UINT>(f->blades.size()), D3DUSAGE_WRITEONLY, 0, D3DPOOL_MANAGED, &g_vb,
-                                       nullptr))) {
-        spdlog::error("Grass: can't make a {} byte vertex buffer", f->blades.size());
-        return;
+    release_blades();
+    if (!f->error.empty() || f->clusters.empty() || f->pieces.empty()) return;
+    size_t bytes = 0;
+    for (const GrassFile::Piece& piece : f->pieces) {
+        IDirect3DVertexBuffer9* vb = nullptr;
+        if (!piece.blades.empty()) {
+            void* p = nullptr;
+            if (FAILED(dev->CreateVertexBuffer(static_cast<UINT>(piece.blades.size()), D3DUSAGE_WRITEONLY, 0, D3DPOOL_DEFAULT,
+                                               &vb, nullptr))) {
+                spdlog::error("Grass: can't make a {} byte vertex buffer ({} of {} made)", piece.blades.size(), g_vbs.size(),
+                              f->pieces.size());
+                release_blades();
+                return;
+            }
+            if (FAILED(vb->Lock(0, 0, &p, 0))) {
+                spdlog::error("Grass: can't fill a vertex buffer");
+                release(vb);
+                release_blades();
+                return;
+            }
+            std::memcpy(p, piece.blades.data(), piece.blades.size());
+            vb->Unlock();
+            bytes += piece.blades.size();
+        }
+        g_vbs.push_back(vb);
     }
-    void* p = nullptr;
-    if (FAILED(g_vb->Lock(0, 0, &p, 0))) { release(g_vb); return; }
-    std::memcpy(p, f->blades.data(), f->blades.size());
-    g_vb->Unlock();
+    spdlog::info("Grass: {} blade buffers, {:.1f} MB", g_vbs.size(), static_cast<double>(bytes) / (1 << 20));
     g_clusters = f->clusters;
     g_max_len = f->max_len;
     std::memcpy(g_colour_dark, f->colour_dark, sizeof g_colour_dark);
@@ -472,7 +554,7 @@ void draw(IDirect3DDevice9* dev) {
     if (!Grass::mod_enabled) return;
     const auto t0 = std::chrono::steady_clock::now();
     take_pending(dev);
-    if (!g_vb || g_clusters.empty()) { g_drawn_clusters = 0; g_drawn_blades = 0; return; }
+    if (g_vbs.empty() || g_clusters.empty()) { g_drawn_clusters = 0; g_drawn_blades = 0; return; }
     if (!ensure_shaders(dev) || !ensure_static(dev)) return;
     const uintptr_t render = *reinterpret_cast<uintptr_t*>(kRenderInstance);
     const uintptr_t camera = *reinterpret_cast<uintptr_t*>(kCameraInstance);
@@ -497,6 +579,7 @@ void draw(IDirect3DDevice9* dev) {
     visible.clear();
     int blades = 0;
     for (const Cluster& c : g_clusters) {
+        if (c.vcount == 0 || c.piece >= g_vbs.size() || !g_vbs[c.piece]) continue;
         if (box_distance(c.lo, c.hi, eye) > g_tune.fade_end) continue;
         if (!box_visible(vp, c.lo, c.hi)) continue;
         visible.push_back(&c);
@@ -600,7 +683,8 @@ void draw(IDirect3DDevice9* dev) {
     // one instanced draw a cluster: the template's 8 vertices once per blade
     for (const Cluster* c : visible) {
         dev->SetStreamSourceFreq(0, D3DSTREAMSOURCE_INDEXEDDATA | (c->vcount / 8));
-        dev->SetStreamSource(1, g_vb, c->base / 8 * kBladeStride, kBladeStride);
+        dev->SetVertexShaderConstantF(10, c->box, 2);
+        dev->SetStreamSource(1, g_vbs[c->piece], c->first * kBladeStride, kBladeStride);
         dev->SetStreamSourceFreq(1, D3DSTREAMSOURCE_INSTANCEDATA | 1u);
         dev->DrawIndexedPrimitive(D3DPT_TRIANGLELIST, 0, 0, 8, 0, 6);
     }
@@ -627,7 +711,7 @@ void Grass::on_frame(fmilliseconds& dt) {
     sArea* area = devil4_sdk::get_sArea();
     aRoom* room = area ? area->aRoomPtr : nullptr;
     const int room_no = room ? room->room_no : -1;
-    if (room_no != g_room) {
+    if (room_no != g_room || g_reload.exchange(false)) {
         g_room = room_no;
         std::shared_ptr<GrassFile> f = room_no >= 0 ? load_file(room_no) : std::make_shared<GrassFile>();
         if (room_no >= 0) {
@@ -697,6 +781,9 @@ void Grass::on_frame(fmilliseconds& dt) {
 }
 
 void Grass::on_reset() {
+    // the blades are in default-pool buffers: they go with the device, and the file is read again for the new one
+    if (!g_vbs.empty()) g_reload = true;
+    release_blades();
     release(g_copy);
     release(g_state);
     g_copy_w = g_copy_h = 0;

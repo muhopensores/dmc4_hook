@@ -19,6 +19,8 @@ float4 gWindWave    : register(c6);     // x wavelength (cm), y speed (cm/s), z 
 float4 gFade        : register(c7);     // x fade begin, y fade end (cm), z height scale, w width scale
 float4 gPushCount   : register(c8);     // x the characters in gPush
 float4 gPixel       : register(c9);     // x a pixel's size at clip w 1, y the narrowest a blade's root may be (pixels)
+float4 gClusterLow  : register(c10);    // the drawn cluster's box: xyz its low corner (cm)
+float4 gClusterSize : register(c11);    // xyz its size (cm): the records' roots are quantised in it
 float4 gPushParam   : register(c12);    // x strength (rad), y height range (cm), z most bend (rad), w lean scale
 float4 gColorDark   : register(c13);    // the file's grass colour: dark + range x color_blend (sRGB)
 float4 gColorRange  : register(c14);
@@ -26,11 +28,10 @@ float4 gScreen      : register(c15);    // x, y half a texel of the scene copy
 float4 gPush[16]    : register(c16);    // xyz a character's feet (cm), w radius
 
 struct VsIn {
-    float3 root   : POSITION0;
-    float4 blend  : TEXCOORD0;          // color_blend, lightmap, cos, sin (the blade's facing)
+    float4 q      : POSITION0;          // SHORT4: the root in the cluster's box (-32768..32767), height x 100 (cm)
+    float4 a      : TEXCOORD0;          // UBYTE4: facing (low, high byte of a 16-bit angle), lean (pi / 255), width x 20
     float4 vno    : TEXCOORD1;          // vert_no (UBYTE4)
-    float4 wh     : TEXCOORD2;          // width, height (cm), power, ambient_occlusion
-    float  angle  : TEXCOORD3;          // its own lean (rad)
+    float4 b      : TEXCOORD2;          // UBYTE4: color_blend, power, lightmap, ambient_occlusion (x 255)
 };
 
 struct VsOut {
@@ -46,31 +47,39 @@ float4 clip_of(float3 p) {
 
 VsOut vs_grass(VsIn i) {
     VsOut o;
+    // the compact record (Vibed\Grass\README.md "Compact blade format")
+    const float3 root = gClusterLow.xyz + (i.q.xyz + 32768.0) * (1.0 / 65535.0) * gClusterSize.xyz;
+    const float height = i.q.w * 0.01;
+    float2 face;
+    sincos((i.a.x + 256.0 * i.a.y) * (6.2831853 / 65536.0), face.y, face.x);
+    const float lean = i.a.z * (3.1415927 / 255.0);
+    const float width = i.a.w * 0.05;
+    const float blend = i.b.x * (1.0 / 255.0);
+    const float power = i.b.y * (1.0 / 255.0);
     const float v = floor(i.vno.x + 0.5);
     const float row = floor(v * 0.5);
     const float side = v - 2.0 * row;                       // 0 left, 1 right
     const float t = row / 3.0;
 
-    const float dist = distance(i.root, gEye.xyz);
+    const float dist = distance(root, gEye.xyz);
     const float fade = saturate((dist - gFade.x) / max(gFade.y - gFade.x, 1.0));
-    const float h = i.wh.y * gFade.z * (1.0 - fade * fade);
+    const float h = height * gFade.z * (1.0 - fade * fade);
     // wider far away, and never under gPixel.y pixels at the root: thinner blades fall between pixels and shimmer
-    const float4 rc = clip_of(i.root);
-    const float w = max(i.wh.x * gFade.w * (1.0 + 1.5 * fade), gPixel.x * gPixel.y * max(rc.w, 1.0));
+    const float4 rc = clip_of(root);
+    const float w = max(width * gFade.w * (1.0 + 1.5 * fade), gPixel.x * gPixel.y * max(rc.w, 1.0));
 
-    const float2 face = i.blend.zw;
-    float2 bend = face * (i.angle * gPushParam.w);
+    float2 bend = face * (lean * gPushParam.w);
     // wind: a gust wave travelling along the wind, and a faster flutter of its own
     const float2 wdir = gWind.xy;
-    const float phase = (dot(i.root.xz, wdir) - gEye.w * gWindWave.y) * (6.2831853 / max(gWindWave.x, 1.0));
+    const float phase = (dot(root.xz, wdir) - gEye.w * gWindWave.y) * (6.2831853 / max(gWindWave.x, 1.0));
     const float gust = 0.5 + 0.5 * sin(phase) * sin(phase * 0.37 + 1.3);
-    const float seed = frac(i.root.x * 0.0137 + i.root.z * 0.0291);
+    const float seed = frac(root.x * 0.0137 + root.z * 0.0291);
     const float flutter = sin(gEye.w * gWindWave.w + seed * 40.0) * gWindWave.z;
-    bend += wdir * (gWind.z * lerp(1.0, i.wh.z, gWind.w) * (0.25 + 0.75 * gust)) + face * flutter;
+    bend += wdir * (gWind.z * lerp(1.0, power, gWind.w) * (0.25 + 0.75 * gust)) + face * flutter;
     // the characters: pushed away from their feet
     [loop] for (int k = 0; k < 16; ++k) {
         if (k >= gPushCount.x) break;
-        const float3 d = i.root - gPush[k].xyz;
+        const float3 d = root - gPush[k].xyz;
         const float r = length(d.xz);
         if (r < gPush[k].w && abs(d.y) < gPushParam.y) {
             const float s = 1.0 - r / gPush[k].w;
@@ -89,7 +98,7 @@ VsOut vs_grass(VsIn i) {
         along = h * (1.0 - cos(a * t)) / a;
         up = h * sin(a * t) / a;
     }
-    const float3 centre = i.root + float3(bdir.x * along, up, bdir.y * along);
+    const float3 centre = root + float3(bdir.x * along, up, bdir.y * along);
     const float2 across = float2(-face.y, face.x);
     const float half_w = 0.5 * w * (1.0 - t);
     const float3 p = centre + float3(across.x, 0.0, across.y) * ((side * 2.0 - 1.0) * half_w);
@@ -98,7 +107,7 @@ VsOut vs_grass(VsIn i) {
 
     const float2 ndc = rc.xy / max(rc.w, 1e-3);
     o.root = float4(ndc * float2(0.5, -0.5) + 0.5 + gScreen.xy, rc.w, t);
-    o.colour = float4(gColorDark.rgb + gColorRange.rgb * i.blend.x, i.blend.x);
+    o.colour = float4(gColorDark.rgb + gColorRange.rgb * blend, blend);
     return o;
 }
 
