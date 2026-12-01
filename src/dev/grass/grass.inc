@@ -41,6 +41,7 @@ struct VsIn {
 
 struct VsOut {
     float4 pos    : POSITION;
+    float2 zw     : TEXCOORD2;          // clip z, w (the depth pass: z / w per pixel)
     float4 root   : TEXCOORD0;          // xy the root's place in the scene copy, z its distance ahead (clip w), w t (0 root, 1 tip)
     float4 colour : TEXCOORD1;          // rgb the file's colour, a color_blend
 };
@@ -76,7 +77,7 @@ VsOut vs_grass(VsIn i) {
         const float4 cm = tex2Dlod(sCut, float4(puv, 0.0, 0.0));
         if (abs(root.y - cm.b) < gPressParam.y) cut = saturate(cm.a);
     }
-    const float h = height * gFade.z * (1.0 - fade * fade) * (1.0 - cut);
+    const float h = height * gFade.z * (1.0 - fade * fade);
     // wider far away, and never under gPixel.y pixels at the root: thinner blades fall between pixels and shimmer
     const float4 rc = clip_of(root);
     const float w = max(width * gFade.w * (1.0 + 1.5 * fade), gPixel.x * gPixel.y * max(rc.w, 1.0));
@@ -107,6 +108,10 @@ VsOut vs_grass(VsIn i) {
             bend += (l > 1e-3 ? pr.rg / l : face) * (pr.a * gPressParam.x);
         }
     }
+    // a cut blade stands up (a little of its lean, wind and press left) and sinks into the ground by its cut share of
+    // its height (the user's idea, 2026-12-01): its own shape and tip, only shorter above the ground, which hides the
+    // rest. (Scaled down, or drawn to a blunt top, it read as pressed, not cut.)
+    bend *= 1.0 - 0.85 * cut;
     float a = length(bend);
     const float2 bdir = a > 1e-4 ? bend / a : face;
     a = min(a, gPushParam.z);
@@ -119,12 +124,15 @@ VsOut vs_grass(VsIn i) {
         along = h * (1.0 - cos(a * t)) / a;
         up = h * sin(a * t) / a;
     }
+    up -= cut * h;   // sunk
     const float3 centre = root + float3(bdir.x * along, up, bdir.y * along);
     const float2 across = float2(-face.y, face.x);
     const float half_w = 0.5 * w * (1.0 - t);
     const float3 p = centre + float3(across.x, 0.0, across.y) * ((side * 2.0 - 1.0) * half_w);
     o.pos = clip_of(p);
+    o.zw = o.pos.zw;
     if (h <= 0.01) o.pos = float4(0.0, 0.0, -1.0, 1.0);      // faded out: behind the near plane
+    o.zw = o.pos.zw;
 
     const float2 ndc = rc.xy / max(rc.w, 1e-3);
     o.root = float4(ndc * float2(0.5, -0.5) + 0.5 + gScreen.xy, rc.w, t);
@@ -168,6 +176,23 @@ float4 ps_grass(VsOut i) : COLOR {
     c = lerp(c, c * gTip.rgb, gTip.a * t * t);
     return float4(c, 1.0);
 }
+// The blades into the frame's depth texture (Grass.cpp draw_depth), packed as tXfMaterialZPass packs it
+// (Vibed\RE\depth_texture.md): z = clip z / w; a = the top byte, r the next, g the rest; blue 0 (no object ID). A blade
+// pixel behind the scene's depth (s1: a copy of the depth texture) is dropped: the scene's own depth buffer is MSAA and
+// can't be bound with the texture, so the test is done here.
+sampler2D sSceneDepth : register(s1);
+float4 gDepthTexel : register(c4);       // xy 1 / the depth texture's size
+
+float4 ps_grass_depth(VsOut i, float2 vpos : VPOS) : COLOR {
+    const float z = saturate(i.zw.x / i.zw.y);
+    const float4 d = tex2Dlod(sSceneDepth, float4((vpos + 0.5) * gDepthTexel.xy, 0.0, 0.0));
+    const float scene = dot(d.rga, float3(0.00389099144, 1.51991853e-5, 0.99609381));
+    clip(scene - z);
+    const float z1 = z * 256.0;
+    const float z2 = frac(z1) * 256.0;
+    return float4(floor(z2) / 255.0, frac(z2), 0.0, floor(z1) / 255.0);
+}
+
 // ---- the press map (Grass.cpp update_press): rg the way the grass was pushed (game x, z), b the press's height (cm),
 // a how flat (0..1) ----
 

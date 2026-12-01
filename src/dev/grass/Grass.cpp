@@ -66,7 +66,7 @@ template <class T> void release(T*& p) {
 
 // tuning (not saved: the look is being worked out; Vibed\Grass\README.md)
 struct Tuning {
-    float height = 1.0f;          // blade height x
+    float height = 2.0f;          // blade height x (2: the user, 2026-12-01, so cuts show)
     float width = 1.0f;           // blade width x
     float wind = 0.30f;           // rad
     float wind_dir = 35.0f;       // degrees about up, from game +x
@@ -94,6 +94,8 @@ struct Tuning {
     float press_bend = 1.5f;      // rad at full press (the bend stops at 1.45: flattened)
     bool  cut = true;             // swords cut it (shorter blades, growing back) and throw cut grass (effects)
     float regrow = 10.0f;         // s: about how long cut grass takes to grow back
+    bool  depth = true;           // in the frame's depth texture: PostFX's AO / outlines and soft particles see it
+    float depth_distance = 1500.0f;   // cm: blades this near go into the depth texture
 };
 Tuning g_tune;
 
@@ -357,7 +359,7 @@ constexpr float kLandFall = 10.0f;            // cm a frame falling, then stoppe
 constexpr int   kGustFrames = 12;
 
 // cutting: a sword shape whose lowest point is under kCutReach cm above the feet, over grass
-constexpr float kCutReach = 45.0f;
+constexpr float kCutReach = 80.0f;   // (the blades are drawn at 2x their file height: up to ~70 cm)
 constexpr int   kCutFxFrames = 10;            // frames between one attacker's cut effects
 constexpr char  kFxCut[] = "effect\\efl\\grass\\grass_cut";
 constexpr char  kFxBurst[] = "effect\\efl\\grass\\grass_burst";
@@ -459,8 +461,8 @@ void gather_press(const std::vector<std::pair<uintptr_t, bool>>& actors) {
                     Splat c{};
                     c.a[0] = c.b[0] = p[0];
                     c.a[1] = c.b[1] = p[2];
-                    c.radius = std::max(kAttackMinRadius, 1.1f * sg.radius);
-                    c.strength = std::min(0.85f, 0.3f + 0.02f * sg.speed);
+                    c.radius = std::max(30.0f, 1.6f * sg.radius);   // a swath that reads at gameplay distance
+                    c.strength = std::min(0.9f, 0.5f + 0.02f * sg.speed);
                     c.radial = 1.0f;
                     c.height = pos[1];
                     cuts.push_back(c);
@@ -570,6 +572,7 @@ D3DCompileFn compiler() {
 std::mutex           g_code_mutex;
 std::vector<uint8_t> g_code_vs, g_code_ps;   // guarded by g_code_mutex
 std::vector<uint8_t> g_code_press_vs, g_code_press_decay, g_code_press_splat;   // guarded by g_code_mutex
+std::vector<uint8_t> g_code_ps_depth;                                            // guarded by g_code_mutex
 std::string          g_error;                // guarded by g_code_mutex
 int                  g_code_generation = 0;  // guarded by g_code_mutex
 bool                 g_from_file = false;    // guarded by g_code_mutex
@@ -619,12 +622,13 @@ void start_compile() {
     std::thread([fn] {
         bool from_file = false;
         const std::string src = read_source(from_file);
-        std::vector<uint8_t> vs, ps, pvs, pdecay, psplat;
+        std::vector<uint8_t> vs, ps, pvs, pdecay, psplat, pdepth;
         std::string error;
         const bool ok = compile_one(fn, src, "vs_grass", "vs_3_0", vs, error) && compile_one(fn, src, "ps_grass", "ps_3_0", ps, error) &&
                         compile_one(fn, src, "vs_press", "vs_3_0", pvs, error) &&
                         compile_one(fn, src, "ps_press_decay", "ps_3_0", pdecay, error) &&
-                        compile_one(fn, src, "ps_press_splat", "ps_3_0", psplat, error);
+                        compile_one(fn, src, "ps_press_splat", "ps_3_0", psplat, error) &&
+                        compile_one(fn, src, "ps_grass_depth", "ps_3_0", pdepth, error);
         {
             std::lock_guard lock(g_code_mutex);
             g_from_file = from_file;
@@ -635,6 +639,7 @@ void start_compile() {
                 g_code_press_vs = std::move(pvs);
                 g_code_press_decay = std::move(pdecay);
                 g_code_press_splat = std::move(psplat);
+                g_code_ps_depth = std::move(pdepth);
                 ++g_code_generation;
             }
         }
@@ -650,6 +655,7 @@ const bool g_listed = shader_file::add({ "Grass", kSourcePath, kEmbedded, [] { g
 
 IDirect3DVertexShader9*      g_vs = nullptr;
 IDirect3DPixelShader9*       g_ps = nullptr;
+IDirect3DPixelShader9*       g_ps_depth = nullptr;   // the blades into the depth texture
 int                          g_shader_generation = 0;
 IDirect3DVertexDeclaration9* g_decl = nullptr;
 std::vector<IDirect3DVertexBuffer9*> g_vbs;      // default pool: the blades (instance data), one per piece; released on reset
@@ -827,6 +833,14 @@ int run_map(IDirect3DDevice9* dev, IDirect3DTexture9* (&pair)[2], const std::vec
         for (const int k : { 0, 1, 2, 2, 1, 3 }) verts.push_back(c[k]);
     }
     if (!verts.empty()) {
+        // the press's height first, unblended, wherever the splat reaches (the shader clips the rest): blended by the
+        // strength like the other channels, a single weak splat stored a fraction of the height, and the blades' height
+        // window (150 cm) then ignored it (one sword hit didn't cut; overlapping hits in a combo did)
+        dev->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
+        dev->SetRenderState(D3DRS_COLORWRITEENABLE, D3DCOLORWRITEENABLE_BLUE);
+        dev->SetPixelShader(g_press_splat);
+        dev->DrawPrimitiveUP(D3DPT_TRIANGLELIST, static_cast<UINT>(verts.size() / 3), verts.data(), sizeof(PressVertex));
+        dev->SetRenderState(D3DRS_COLORWRITEENABLE, D3DCOLORWRITEENABLE_RED | D3DCOLORWRITEENABLE_GREEN | D3DCOLORWRITEENABLE_ALPHA);
         dev->SetRenderState(D3DRS_ALPHABLENDENABLE, TRUE);
         dev->SetRenderState(D3DRS_SEPARATEALPHABLENDENABLE, TRUE);
         dev->SetRenderState(D3DRS_BLENDOP, D3DBLENDOP_ADD);
@@ -838,6 +852,7 @@ int run_map(IDirect3DDevice9* dev, IDirect3DTexture9* (&pair)[2], const std::vec
         dev->SetPixelShader(g_press_splat);
         dev->DrawPrimitiveUP(D3DPT_TRIANGLELIST, static_cast<UINT>(verts.size() / 3), verts.data(), sizeof(PressVertex));
         dev->SetRenderState(D3DRS_SEPARATEALPHABLENDENABLE, FALSE);
+        dev->SetRenderState(D3DRS_COLORWRITEENABLE, 0xF);
     }
     release(dst);
     return static_cast<int>(verts.size() / 6);
@@ -951,6 +966,7 @@ bool ensure_shaders(IDirect3DDevice9* dev) {
     release(g_press_vs);
     release(g_press_decay);
     release(g_press_splat);
+    release(g_ps_depth);
     g_shader_generation = g_code_generation;
     if (g_code_vs.empty() || g_code_ps.empty()) return false;
     if (FAILED(dev->CreateVertexShader(reinterpret_cast<const DWORD*>(g_code_vs.data()), &g_vs)) ||
@@ -960,6 +976,9 @@ bool ensure_shaders(IDirect3DDevice9* dev) {
         g_error = "CreateVertexShader / CreatePixelShader failed";
         return false;
     }
+    if (!g_code_ps_depth.empty() &&
+        FAILED(dev->CreatePixelShader(reinterpret_cast<const DWORD*>(g_code_ps_depth.data()), &g_ps_depth)))
+        release(g_ps_depth);
     // the press map's shaders (without them the grass is drawn, just not pressed)
     if (!g_code_press_vs.empty() &&
         (FAILED(dev->CreateVertexShader(reinterpret_cast<const DWORD*>(g_code_press_vs.data()), &g_press_vs)) ||
@@ -1097,6 +1116,78 @@ bool ensure_copy(IDirect3DDevice9* dev, const D3DSURFACE_DESC& d) {
     g_copy_h = d.Height;
     g_copy_fmt = d.Format;
     return true;
+}
+
+// The blades again into the frame's depth texture (render target 0). The scene's depth buffer can't be used: the main
+// scene renders with MSAA (8x on the user's setup) and the depth texture has none, which D3D9 won't bind together. So:
+// the depth texture copied first (StretchRect, same format), a depth buffer of our own (cleared to far) so the nearest
+// blade wins, and ps_grass_depth discards a blade pixel that the copied scene depth says is hidden. Clusters within
+// depth_distance (AO and the outlines fade out nearer than that). The caller's streams and vertex constants stay.
+IDirect3DTexture9* g_depth_copy = nullptr;   // default pool: released on reset
+IDirect3DSurface9* g_depth_ds = nullptr;     // default pool: released on reset
+UINT               g_depth_w = 0, g_depth_h = 0;
+std::atomic<int>   g_depth_state{ 0 };       // the panel: 0 off, 1 drawn, -1 couldn't
+void release_depth() {
+    release(g_depth_copy);
+    release(g_depth_ds);
+    g_depth_w = g_depth_h = 0;
+}
+
+void draw_depth(IDirect3DDevice9* dev, IDirect3DTexture9* depth, const std::vector<const Cluster*>& visible, const float eye[3]) {
+    IDirect3DSurface9* target = nullptr;
+    IDirect3DSurface9* copy = nullptr;
+    IDirect3DSurface9* scene = nullptr;
+    IDirect3DSurface9* ds = nullptr;
+    D3DSURFACE_DESC td{};
+    D3DVIEWPORT9 vp{};
+    dev->GetViewport(&vp);
+    bool ok = SUCCEEDED(depth->GetSurfaceLevel(0, &target)) && SUCCEEDED(target->GetDesc(&td)) &&
+              SUCCEEDED(dev->GetRenderTarget(0, &scene));
+    dev->GetDepthStencilSurface(&ds);
+    if (ok && (!g_depth_copy || !g_depth_ds || g_depth_w != td.Width || g_depth_h != td.Height)) {
+        release_depth();
+        ok = SUCCEEDED(dev->CreateTexture(td.Width, td.Height, 1, D3DUSAGE_RENDERTARGET, td.Format, D3DPOOL_DEFAULT,
+                                          &g_depth_copy, nullptr)) &&
+             SUCCEEDED(dev->CreateDepthStencilSurface(td.Width, td.Height, D3DFMT_D24X8, D3DMULTISAMPLE_NONE, 0, TRUE,
+                                                      &g_depth_ds, nullptr));
+        if (ok) { g_depth_w = td.Width; g_depth_h = td.Height; }
+        else release_depth();
+    }
+    ok = ok && SUCCEEDED(g_depth_copy->GetSurfaceLevel(0, &copy)) &&
+         SUCCEEDED(dev->StretchRect(target, nullptr, copy, nullptr, D3DTEXF_NONE));
+    if (ok) {
+        dev->SetRenderTarget(0, target);
+        dev->SetDepthStencilSurface(g_depth_ds);
+        const D3DVIEWPORT9 full{ 0, 0, td.Width, td.Height, 0.0f, 1.0f };
+        dev->SetViewport(&full);
+        dev->Clear(0, nullptr, D3DCLEAR_ZBUFFER, 0, 1.0f, 0);
+        dev->SetTexture(1, g_depth_copy);   // the scene's depth (point, as the colour pass set s1)
+        const float c4[4] = { 1.0f / td.Width, 1.0f / td.Height, 0.0f, 0.0f };
+        dev->SetPixelShaderConstantF(4, c4, 1);
+        dev->SetRenderState(D3DRS_ZENABLE, D3DZB_TRUE);
+        dev->SetRenderState(D3DRS_ZWRITEENABLE, TRUE);
+        dev->SetRenderState(D3DRS_ZFUNC, D3DCMP_LESSEQUAL);
+        dev->SetRenderState(D3DRS_COLORWRITEENABLE, 0xF);
+        dev->SetPixelShader(g_ps_depth);
+        for (const Cluster* c : visible) {
+            if (box_distance(c->lo, c->hi, eye) > g_tune.depth_distance) continue;
+            dev->SetVertexShaderConstantF(10, c->box, 2);
+            dev->SetStreamSourceFreq(0, D3DSTREAMSOURCE_INDEXEDDATA | (c->vcount / 8));
+            dev->SetStreamSource(1, g_vbs[c->piece], c->first * kBladeStride, kBladeStride);
+            dev->SetStreamSourceFreq(1, D3DSTREAMSOURCE_INSTANCEDATA | 1u);
+            dev->DrawIndexedPrimitive(D3DPT_TRIANGLELIST, 0, 0, 8, 0, 6);
+        }
+        dev->SetTexture(1, nullptr);
+        dev->SetRenderTarget(0, scene);
+        dev->SetDepthStencilSurface(ds);
+        dev->SetViewport(&vp);
+    }
+    if (g_depth_state.exchange(ok ? 1 : -1) != (ok ? 1 : -1))
+        spdlog::info("Grass: depth pass {} ({}x{})", ok ? "drawn" : "couldn't be drawn", td.Width, td.Height);
+    release(target);
+    release(copy);
+    release(scene);
+    release(ds);
 }
 
 void draw(IDirect3DDevice9* dev) {
@@ -1252,6 +1343,7 @@ void draw(IDirect3DDevice9* dev) {
         dev->SetStreamSourceFreq(1, D3DSTREAMSOURCE_INSTANCEDATA | 1u);
         dev->DrawIndexedPrimitive(D3DPT_TRIANGLELIST, 0, 0, 8, 0, 6);
     }
+    if (g_tune.depth && g_ps_depth) draw_depth(dev, depth, visible, eye);
     dev->SetStreamSourceFreq(0, 1);
     dev->SetStreamSourceFreq(1, 1);
     dev->SetStreamSource(1, nullptr, 0, 0);
@@ -1382,6 +1474,7 @@ void Grass::on_reset() {
     if (!g_vbs.empty()) g_reload = true;
     release_blades();
     release_press();
+    release_depth();
     release(g_copy);
     release(g_state);
     g_copy_w = g_copy_h = 0;
@@ -1423,6 +1516,14 @@ void Grass::on_gui_frame(int display) {
     if (g_tune.press) {
         ImGui::SliderFloat(_("Stands up again in"), &g_tune.press_recover, 0.1f, 3.0f, "%.2f s");
         ImGui::TextDisabled(_("Press map: %s, %d splats last frame"), g_press_on ? _("on") : _("off"), g_press_splats.load());
+    }
+    ImGui::Checkbox(_("Seen by ambient occlusion and outlines"), &g_tune.depth);
+    ImGui::SameLine();
+    help_marker(_("Draws the near blades into the frame's depth too, so the post effects' ambient occlusion, contact "
+                  "shadows and ink outlines, and the game's soft particles, take the grass into account."));
+    if (g_tune.depth) {
+        ImGui::SliderFloat(_("Up to"), &g_tune.depth_distance, 300.0f, 4000.0f, "%.0f cm");
+        if (g_depth_state.load() < 0) ImGui::TextDisabled(_("Not drawn: couldn't make its targets"));
     }
     ImGui::Checkbox(_("Swords cut the grass"), &g_tune.cut);
     ImGui::SameLine();
