@@ -57,6 +57,8 @@ struct Settings {
                                 // model) instead of toward the animated motion; for animation that is only "rigid to the
                                 // parent" and clips the shapes (MMD skirts), V2.5
     int axis = -1;              // the axis aimed down the chain, 0-5 = +x +y +z -x -y -z; -1 = the .clt's mDir
+    Curve max_distance = 0.0f;  // cm: each point stays within it of its animated place; <= 0 = no limit there (V2.8)
+    bool others = false;        // the tendrils collide with the other chains on this solver on the same character (V2.9)
 };
 
 // A <cloth> sheet: tendrils of chains on one model (each on this solver), in order across the sheet, solved together and
@@ -85,8 +87,21 @@ void calc_joint(uintptr_t chain, uintptr_t joint, uintptr_t model, const Setting
 void forget(uintptr_t chain);   // the chain is going (its destructor), or no longer ours
 void forget_all();
 
-struct Stats { int chains; float last_ms; };
+struct Stats {
+    int chains = 0;             // chains with solver state
+    float last_ms = 0.0f;       // the last tendril / sheet solve
+    // the last full second (frame_tick): per frame on average, and the worst frame
+    float frame_ms = 0.0f, peak_ms = 0.0f;
+    float solves = 0.0f, tendrils = 0.0f, steps = 0.0f;   // sets solved, their tendrils, tendril substeps
+    float prepare_ms = 0.0f, gather_ms = 0.0f, solve_ms = 0.0f, output_ms = 0.0f;   // where frame_ms went
+    float max_off = 0.0f;       // cm: the farthest a point with a max distance sat beyond it (the second's worst, V2.8)
+    float other_segs = 0.0f, other_model_segs = 0.0f, other_pushes = 0.0f;   // a frame: other chains' segments gathered
+                                // (those on other models), pushes from them (V2.9)
+    double pushes_ever = 0.0;   // other-chain pushes since the game started
+};
 Stats stats();
+// Once a frame (main thread): closes the frame's solve totals; every 60 frames they become stats()'s second.
+void frame_tick();
 
 // Debug view: while on, every solve records each tendril's state, world cm, xyz per node root..tail. Any thread records;
 // the main thread reads a copy.

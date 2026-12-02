@@ -91,6 +91,8 @@ const Def kDefs[] = {
     { "mHkSelf", K_BOOL, F_SELF, 0, 0 },
     { "mHkBackstop", K_BOOL, F_BACKSTOP, 0, 0 },
     { "mHkAxis", K_S32, F_AXIS, 0, 5 },   // 0-5 = +x +y +z -x -y -z (the solver's own numbering)
+    { "mHkMaxDistance", K_LIST, F_MAX_DISTANCE, 0, 1000 },   // cm, 0 = none (chain_solver.md V2.8)
+    { "mHkOthers", K_BOOL, F_OTHERS, 0, 0 },                 // V2.9
 };
 
 uint8_t expected_type(Kind k) { return k == K_BOOL ? 0x03 : k == K_U32 ? 0x06 : k == K_S32 ? 0x0A : 0x0C; }
@@ -113,6 +115,7 @@ void store(const Def& d, uint32_t count, const uint32_t* v, Props& p) {
     case F_GROUND: s.ground = v[0] != 0; break;
     case F_SELF: s.self = v[0] != 0; break;
     case F_BACKSTOP: s.backstop = v[0] != 0; break;
+    case F_OTHERS: s.others = v[0] != 0; break;
     case F_AXIS: s.axis = n(0); break;
     default: {   // the lists
         chain_solver::Curve c;
@@ -120,7 +123,7 @@ void store(const Def& d, uint32_t count, const uint32_t* v, Props& p) {
         for (int i = 0; i < c.n; ++i) c.v[i] = f(i);
         chain_solver::Curve* dst = d.field == F_STIFFNESS ? &s.stiffness : d.field == F_PIN ? &s.pin
                                  : d.field == F_LIMIT ? &s.limit : d.field == F_DAMPING ? &s.damping
-                                 : d.field == F_RADIUS ? &s.radius : &s.gravity;
+                                 : d.field == F_RADIUS ? &s.radius : d.field == F_MAX_DISTANCE ? &s.max_distance : &s.gravity;
         *dst = c;
     }
     }
@@ -259,6 +262,8 @@ void merge(uint32_t mask, const chain_solver::Settings& src, chain_solver::Setti
     if (mask & F_SELF) dst.self = src.self;
     if (mask & F_BACKSTOP) dst.backstop = src.backstop;
     if (mask & F_AXIS) dst.axis = src.axis;
+    if (mask & F_MAX_DISTANCE) dst.max_distance = src.max_distance;
+    if (mask & F_OTHERS) dst.others = src.others;
 }
 
 // ---- the tuner's live settings ----
@@ -392,6 +397,8 @@ void build_props(const Props& p, std::vector<XProp>& props, std::vector<std::vec
     if (p.mask & F_SELF) add("mHkSelf", K_BOOL, { s.self ? 1u : 0u });
     if (p.mask & F_BACKSTOP) add("mHkBackstop", K_BOOL, { s.backstop ? 1u : 0u });
     if (p.mask & F_AXIS) add("mHkAxis", K_S32, s.axis < 0 ? std::vector<uint32_t>{} : std::vector<uint32_t>{ (uint32_t)s.axis });
+    if (p.mask & F_MAX_DISTANCE) add("mHkMaxDistance", K_LIST, list(s.max_distance));
+    if (p.mask & F_OTHERS) add("mHkOthers", K_BOOL, { s.others ? 1u : 0u });
 }
 
 // `in` (an XFS file) with the root object's mHk* properties replaced by `p`'s

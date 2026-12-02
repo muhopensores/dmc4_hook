@@ -178,7 +178,32 @@ struct State {                                  // per chain; the per-tendril pa
 
 std::mutex g_lock;
 std::unordered_map<uintptr_t, std::unique_ptr<State>> g_states;
+
+// every tendril's last solve, by (chain, root slot), for the other chains that collide with it (V2.9): models solve on
+// different job threads, so it's copied in and out under the lock
+struct Published { uintptr_t character = 0, model = 0; bool others = false; uint32_t frame = 0; std::vector<glm::vec3> points; std::vector<float> radii; };
+std::mutex g_pub_lock;
+std::atomic<uint32_t> g_frame_no{ 0 };          // frame_tick's count: a result over 2 frames old is a tendril no longer solved
+std::unordered_map<uint64_t, Published> g_pub;
+uint64_t pub_key(uintptr_t chain, int root) { return ((uint64_t)chain << 8) | (uint64_t)root; }
 float g_last_ms = 0.0f;
+
+// the frame's solve totals (any thread adds, frame_tick takes them), and the last second's averages
+struct Acc {
+    std::atomic<int64_t> total{ 0 }, prepare{ 0 }, gather{ 0 }, solve{ 0 }, output{ 0 };   // ns
+    std::atomic<int> solves{ 0 }, tendrils{ 0 }, steps{ 0 };
+    std::atomic<int> max_off{ 0 };              // 0.01 cm
+    std::atomic<int> other_segs{ 0 }, other_model_segs{ 0 }, other_pushes{ 0 };
+};
+Acc g_acc;
+std::atomic<int64_t> g_pushes_ever{ 0 };        // other-chain pushes since the start (the stats)
+struct Window { double total = 0, prepare = 0, gather = 0, solve = 0, output = 0, peak = 0, solves = 0, tendrils = 0, steps = 0,
+                max_off = 0, other_segs = 0, other_model_segs = 0, other_pushes = 0; int frames = 0; };
+Window g_window;
+Stats g_second;
+
+using Clock = std::chrono::high_resolution_clock;
+int64_t ns_since(Clock::time_point t) { return std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - t).count(); }
 
 std::mutex g_cloth_lock;                        // the sheets, swapped in by set_cloths (main thread), read by the solves
 std::vector<Cloth> g_cloths;
@@ -293,9 +318,20 @@ struct Tendril {
     glm::quat carry_turn{ 1.0f, 0.0f, 0.0f, 0.0f };
     Plane ground[kSlots + 1];
     bool has_ground[kSlots + 1] = {};
-    struct Seg { glm::vec3 a, b; float ra, rb; };
+    struct Seg { glm::vec3 a, b; float ra, rb, share; bool other_chain = false; };   // share: the part of the push this side takes
     std::vector<Seg> others;
-    std::vector<int> neighbours;                // root slots of this chain's sheet neighbours (no self collision with them)
+    struct Group { size_t first = 0, count = 0; glm::vec4 bound{ 0.0f }; };   // one other tendril's segments
+    std::vector<Group> other_groups;
+    uintptr_t character = 0;                    // the top of the model's parent chain (V2.9)
+    float maxd[kSlots + 1];                     // max distance per node, <= 0 = none (V2.8)
+    bool limited = false;                       // any node has one
+    // bounding spheres (centre, radius with the shape's own radius), for skipping pairs that can't touch: a segment and a
+    // shape whose spheres are apart can't overlap, so the skipped tests are exactly the ones that would find nothing
+    std::vector<glm::vec4> shape_bounds, other_bounds;
+    float keep_h[kSlots + 1];                   // keep^h for the solve's h (one h per solve)
+    float keep_h_for = -1.0f;
+    std::vector<int> neighbours;                // root slots of this chain's sheet neighbours (the state dump)
+    std::vector<std::pair<uintptr_t, int>> sheet_neighbours;   // every sheet neighbour (chain, root slot): never collided with
     // per substep
     float h = 1.0f, fric = 0.0f;
     float dbg_move = 0.0f, dbg_turn = 0.0f;     // the debug view: the reference frame's motion since the last prepare
@@ -336,6 +372,12 @@ struct Tendril {
             index[k] = i;
         }
         axis = s.axis >= 0 ? s.axis : std::clamp((int)at<uint32_t>(chain, kDir), 0, 5);
+        character = model;
+        for (int i = 0; i < 8; ++i) {
+            const uintptr_t p = at<uintptr_t>(character, kCoordParent);
+            if (!p || p == model) break;
+            character = p;
+        }
         up = (int)(at<uint32_t>(chain, kUp) % 3);
 
         A[root] = fk_world(model, index[root], current);
@@ -439,6 +481,8 @@ struct Tendril {
             lim_cos[k] = lim > 0.0f ? std::cos(glm::radians(lim)) : -2.0f;
             lim_sin[k] = lim > 0.0f ? std::sin(glm::radians(lim)) : 0.0f;
             grav[k] = s.gravity.at(u);
+            maxd[k] = s.max_distance.at(u);
+            limited |= k > root && maxd[k] > 0.0f;
         }
         return true;
     }
@@ -475,18 +519,60 @@ struct Tendril {
             }
         }
         others.clear();
-        if (s.self)
-            for (int k = 0; k < kSlots; ++k) {
-                if (bone(chain, k) < 0 || (k >= root && k <= tip)) continue;
-                int owner = k;                  // the root of k's tendril: sheet neighbours don't collide
-                while (owner > 0 && bone(chain, owner - 1) >= 0) --owner;
-                if (std::find(neighbours.begin(), neighbours.end(), owner) != neighbours.end()) continue;
-                int otail = k + 1;              // that tendril's tail, for its radius along it
-                while (otail < kSlots && bone(chain, otail) >= 0) ++otail;
-                const float span = (float)(otail - owner);
-                others.push_back({ state_point(k), state_point(k + 1),
-                                   radius_at((k - owner) / span), radius_at((k + 1 - owner) / span) });
+        other_groups.clear();
+        auto neighbour = [&](uintptr_t c, int r) {
+            return std::find(sheet_neighbours.begin(), sheet_neighbours.end(), std::make_pair(c, r)) != sheet_neighbours.end();
+        };
+        auto close_group = [&](size_t first) {   // the segments from `first` on are one tendril: its bounding sphere
+            if (others.size() == first) return;
+            glm::vec3 c(0.0f);
+            for (size_t i = first; i < others.size(); ++i) c += others[i].a + others[i].b;
+            c /= (float)(2 * (others.size() - first));
+            float r = 0.0f;
+            for (size_t i = first; i < others.size(); ++i) {
+                const Seg& o = others[i];
+                r = std::max(r, glm::length((o.a + o.b) * 0.5f - c) + 0.5f * glm::length(o.b - o.a) + std::max(o.ra, o.rb));
             }
+            other_groups.push_back({ first, others.size() - first, glm::vec4(c, r) });
+        };
+        if (s.self)                             // the chain's other tendrils, as the solver left them; half the push
+            for (int r = 0; r < kSlots; ++r) {
+                if (r == root || !is_root(chain, r) || neighbour(chain, r)) continue;
+                int otail = r + 1;              // that tendril's tail, for its radius along it
+                while (otail < kSlots && bone(chain, otail) >= 0) ++otail;
+                const float span = (float)(otail - r);
+                const size_t first = others.size();
+                for (int k = r; k < otail; ++k)
+                    others.push_back({ state_point(k), state_point(k + 1), radius_at((k - r) / span), radius_at((k + 1 - r) / span), 0.5f });
+                close_group(first);
+            }
+        if (s.others) {                         // the other chains on the character, as their last solve left them (V2.9)
+            const uint32_t now = g_frame_no.load(std::memory_order_relaxed);
+            std::lock_guard<std::mutex> lock(g_pub_lock);
+            for (const auto& [key, p] : g_pub) {
+                const uintptr_t c = (uintptr_t)(key >> 8);
+                if (c == chain || p.character != character || p.points.size() < 2 || now - p.frame > 2 || neighbour(c, (int)(key & 0xFF))) continue;
+                const size_t first = others.size();
+                for (size_t i = 0; i + 1 < p.points.size(); ++i)   // half the push if that chain pushes back, else all of it
+                    others.push_back({ p.points[i], p.points[i + 1], p.radii[i], p.radii[i + 1], p.others ? 0.5f : 1.0f, true });
+                g_acc.other_segs += (int)(p.points.size() - 1);
+                if (p.model != model) g_acc.other_model_segs += (int)(p.points.size() - 1);
+                close_group(first);
+            }
+        }
+        other_bounds.clear();
+        for (const Seg& o : others)
+            other_bounds.push_back(glm::vec4((o.a + o.b) * 0.5f, 0.5f * glm::length(o.b - o.a) + std::max(o.ra, o.rb)));
+    }
+
+    // A segment's bounding sphere, its ends' larger radius included, with a hair of slack for rounding.
+    glm::vec4 seg_bound(int k) const {
+        return glm::vec4((x[k] + x[k + 1]) * 0.5f, 0.5f * glm::length(x[k + 1] - x[k]) + std::max(rad[k], rad[k + 1]) + 1e-3f);
+    }
+    static bool apart(const glm::vec4& p, const glm::vec4& q) {
+        const glm::vec3 d = glm::vec3(p) - glm::vec3(q);
+        const float r = p.w + q.w;
+        return glm::dot(d, d) > r * r;
     }
 
     // Targets, root push, forces (damping toward the animated speed, V2.3, or zero world speed with damp_to="world", V2.5),
@@ -500,16 +586,25 @@ struct Tendril {
             before[k] = at_[k];
             at_[k] = glm::mix(aprev[k], a[k], f);
         }
+        shape_bounds.resize(shapes.size());
         for (size_t i = 0; i < shapes.size(); ++i) {
             shapes[i].a = glm::mix(shapes_from[i].a, shapes_to[i].a, f);
             shapes[i].b = glm::mix(shapes_from[i].b, shapes_to[i].b, f);
+            shape_bounds[i] = glm::vec4((shapes[i].a + shapes[i].b) * 0.5f, 0.5f * glm::length(shapes[i].b - shapes[i].a) + shapes[i].r);
+        }
+        if (keep_h_for != h) {
+            for (int k = root + 1; k <= tail; ++k) keep_h[k] = std::pow(keep[k], h);
+            keep_h_for = h;
         }
         old[root] = x[root];                    // where the root was (the shape step's side, V2.4)
         x[root] = at_[root];
         // the root pushed out of the shapes as a sphere of its radius: the game keeps a root's push too (RE note 3.2g
         // step 3), and a root that sits inside a shape at bind (Nero's coat _02 / _03) would hold its first segment in it
         // for good
-        for (const Capsule& c : shapes) {
+        const glm::vec4 root_bound(x[root], rad[root] + 1e-3f);
+        for (size_t i = 0; i < shapes.size(); ++i) {
+            if (apart(root_bound, shape_bounds[i])) continue;
+            const Capsule& c = shapes[i];
             float u, w;
             closest(x[root], x[root], c.a, c.b, u, w);
             const glm::vec3 q = glm::mix(c.a, c.b, w), d = x[root] - q;
@@ -518,7 +613,7 @@ struct Tendril {
         }
         for (int k = root + 1; k <= tail; ++k) {
             const glm::vec3 va = s.damp_world ? glm::vec3(0.0f) : (at_[k] - before[k]) / h;
-            v[k] = va + (v[k] - va) * std::pow(keep[k], h);
+            v[k] = va + (v[k] - va) * keep_h[k];
             v[k] += (g * grav[k] + wind) * h;
             old[k] = x[k];
             x[k] += v[k] * h;
@@ -539,8 +634,11 @@ struct Tendril {
         }
         // shapes: each segment's closest point pushed out, split over its two ends (the root doesn't move); the segment's
         // radius tapers between its ends' values
-        for (int k = root; k < tail; ++k)
-            for (const Capsule& c : shapes) {
+        for (int k = root; k < tail; ++k) {
+            glm::vec4 sb = seg_bound(k);        // again after a push moves the segment
+            for (size_t i = 0; i < shapes.size(); ++i) {
+                if (apart(sb, shape_bounds[i])) continue;
+                const Capsule& c = shapes[i];
                 float u, w;
                 closest(x[k], x[k + 1], c.a, c.b, u, w);
                 const glm::vec3 p = glm::mix(x[k], x[k + 1], u), q = glm::mix(c.a, c.b, w);
@@ -567,21 +665,32 @@ struct Tendril {
                 x[k + 1] += nrm * (lam * wb);
                 touched[k + 1] = true;
                 contact[k + 1] = nrm;
+                sb = seg_bound(k);
             }
-        for (int k = root; k < tail && !others.empty(); ++k)
-            for (const Seg& o : others) {
-                float u, w;
-                closest(x[k], x[k + 1], o.a, o.b, u, w);
-                const glm::vec3 p = glm::mix(x[k], x[k + 1], u), q = glm::mix(o.a, o.b, w);
-                const float dist = glm::length(p - q), pen = glm::mix(rad[k], rad[k + 1], u) + glm::mix(o.ra, o.rb, w) - dist;
-                if (pen <= 0.0f || dist < 1e-5f) continue;
-                const glm::vec3 nrm = (p - q) / dist;
-                const float wa = k == root ? 0.0f : 1.0f - u, wb = u, den = wa * wa + wb * wb;
-                if (den < 1e-6f) continue;
-                const float lam = 0.5f * pen / den;     // half: the other tendril takes the other half when it solves
-                if (k != root) x[k] += nrm * (lam * wa);
-                x[k + 1] += nrm * (lam * wb);
+        }
+        for (int k = root; k < tail && !others.empty(); ++k) {
+            glm::vec4 sb = seg_bound(k);
+            for (const Group& gr : other_groups) {
+                if (apart(sb, gr.bound)) continue;
+                for (size_t i = gr.first; i < gr.first + gr.count; ++i) {
+                    if (apart(sb, other_bounds[i])) continue;
+                    const Seg& o = others[i];
+                    float u, w;
+                    closest(x[k], x[k + 1], o.a, o.b, u, w);
+                    const glm::vec3 p = glm::mix(x[k], x[k + 1], u), q = glm::mix(o.a, o.b, w);
+                    const float dist = glm::length(p - q), pen = glm::mix(rad[k], rad[k + 1], u) + glm::mix(o.ra, o.rb, w) - dist;
+                    if (pen <= 0.0f || dist < 1e-5f) continue;
+                    const glm::vec3 nrm = (p - q) / dist;
+                    const float wa = k == root ? 0.0f : 1.0f - u, wb = u, den = wa * wa + wb * wb;
+                    if (den < 1e-6f) continue;
+                    const float lam = o.share * pen / den;   // half when the other tendril takes the other half when it solves
+                    if (o.other_chain) { ++g_acc.other_pushes; ++g_pushes_ever; }
+                    if (k != root) x[k] += nrm * (lam * wa);
+                    x[k + 1] += nrm * (lam * wb);
+                    sb = seg_bound(k);
+                }
             }
+        }
         for (int k = root + 1; k <= tail; ++k) {
             if (has_ground[k]) {
                 const float d = glm::dot(x[k] - ground[k].p, ground[k].n) - rad[k];
@@ -619,13 +728,58 @@ struct Tendril {
                 const glm::vec3 d = x[k + 1] - x[k];
                 const float len = glm::length(d), cap = L[k] * stretch_limit;
                 if (stretch_limit >= 0.0f && len > cap && len > 1e-5f) x[k + 1] = x[k] + d * (cap / len);
+                hold(k + 1);                    // the clamp stands with mStretch
                 continue;
             }
-            const glm::vec3 d = x[k + 1] - x[k];
-            const float len = glm::length(d);
-            const glm::vec3 dir = len > 1e-5f ? d / len : safe_normalize(at_[k + 1] - at_[k], glm::vec3(0.0f, -1.0f, 0.0f));
-            x[k + 1] = x[k] + dir * L[k];
+            follow(k);
         }
+        // max distance (V2.8): a limited point the forward pass couldn't bring in (its parent was placed too far, e.g. a
+        // free middle above a limited tail) gets return rounds: tail to root, each limited point clamped and its parent put
+        // at its length from it; then forward again, which keeps every length exact (the root doesn't move). With mStretch
+        // the clamp already stands.
+        if (!limited || stretch) return;
+        for (int round = 0; round < 4 && beyond() > 0.01f; ++round) {
+            for (int k = tail; k > root; --k) {
+                hold(k);
+                if (k - 1 > root) {
+                    const glm::vec3 d = x[k - 1] - x[k];
+                    const float len = glm::length(d);
+                    if (len > 1e-5f) x[k - 1] = x[k] + d * (L[k - 1] / len);
+                }
+            }
+            for (int k = root; k < tail; ++k) follow(k);
+        }
+    }
+
+    // Node k + 1 put at its length from k; a limited one clamped, then back to its length along the new direction (V2.8).
+    void follow(int k) {
+        const glm::vec3 d = x[k + 1] - x[k];
+        const float len = glm::length(d);
+        const glm::vec3 dir = len > 1e-5f ? d / len : safe_normalize(at_[k + 1] - at_[k], glm::vec3(0.0f, -1.0f, 0.0f));
+        x[k + 1] = x[k] + dir * L[k];
+        if (hold(k + 1)) {
+            const glm::vec3 d2 = x[k + 1] - x[k];
+            const float len2 = glm::length(d2);
+            if (len2 > 1e-5f) x[k + 1] = x[k] + d2 * (L[k] / len2);
+        }
+    }
+
+    // The farthest a limited point sits beyond its max distance (cm, 0 when none is).
+    float beyond() const {
+        float worst = 0.0f;
+        for (int k = root + 1; k <= tail; ++k)
+            if (maxd[k] > 0.0f) worst = std::max(worst, glm::length(x[k] - at_[k]) - maxd[k]);
+        return worst;
+    }
+
+    // Max distance (V2.8): node k pulled onto the sphere of its limit round its target when outside; true when it was.
+    bool hold(int k) {
+        if (maxd[k] <= 0.0f) return false;
+        const glm::vec3 off = x[k] - at_[k];
+        const float dl = glm::length(off);
+        if (dl <= maxd[k]) return false;
+        x[k] = at_[k] + off * (maxd[k] / dl);
+        return true;
     }
 
     void end_substep() {
@@ -676,6 +830,21 @@ struct Tendril {
         for (int k = root; k <= tail; ++k) {
             st->solved[k] = x[k];
             st->solved_valid[k] = true;
+        }
+        {                                       // for the other chains on the character (V2.9)
+            Published p;
+            p.character = character;
+            p.others = s.others;
+            p.model = model;
+            int off = 0;                        // the stats: the farthest a limited point sat beyond its max distance
+            for (int k = root + 1; k <= tail; ++k)
+                if (maxd[k] > 0.0f) off = std::max(off, (int)((glm::length(x[k] - a[k]) - maxd[k]) * 100.0f));
+            for (int cur = g_acc.max_off.load(); off > cur && !g_acc.max_off.compare_exchange_weak(cur, off);) {}
+            p.frame = g_frame_no.load(std::memory_order_relaxed);
+            p.points.assign(x + root, x + tail + 1);
+            p.radii.assign(rad + root, rad + tail + 1);
+            std::lock_guard<std::mutex> lock(g_pub_lock);
+            g_pub[pub_key(chain, root)] = std::move(p);
         }
         for (int k = root + 1; k <= tail; ++k) {
             if (k == tail) {
@@ -745,7 +914,8 @@ void dump_set(const std::vector<Tendril>& before, const std::vector<Tendril>& af
         key("inertia"); num(s.inertia); o += ","; key("inertia_move"); num(s.inertia_move); o += ",";
         key("inertia_turn"); num(s.inertia_turn); o += ","; key("friction"); num(s.friction); o += ",";
         key("ground"); flag(s.ground); o += ","; key("self"); flag(s.self); o += ","; key("backstop"); flag(s.backstop); o += ",";
-        key("damp_world"); flag(s.damp_world); o += ","; key("axis"); o += std::to_string(s.axis); o += "},\n   ";
+        key("damp_world"); flag(s.damp_world); o += ","; key("axis"); o += std::to_string(s.axis); o += ",";
+        key("max_distance"); curve(s.max_distance); o += ","; key("others"); flag(s.others); o += "},\n   ";
         key("chain_values"); o += "{";
         key("g"); vec(t.g); o += ","; key("wind"); vec(t.wind); o += ","; key("max_speed"); num(t.max_speed); o += ",";
         key("floor_level"); num(t.floor_level); o += ","; key("blend"); num(at<float>(c, kBlend)); o += ",";
@@ -848,7 +1018,10 @@ void solve_set(std::vector<Tendril>& set, const Cloth* cloth, float T) {
         const int steps = std::clamp((int)std::ceil(T * substeps - 1e-4f), 1, 64);
         const float h = T / steps;
         steps_done = steps;
+        const auto tg = Clock::now();
         for (Tendril& t : set) t.gather();
+        g_acc.gather += ns_since(tg);
+        const auto ts = Clock::now();
         // the sheet's links: neighbours point by point at the same depth (stretch), the diagonals (shear), the tendril
         // after next (bend); rest lengths from the animated pose, tails included, up to the shorter tendril
         struct Link { int ta, ka, tb, kb; float rest, comp, lam; };
@@ -891,12 +1064,19 @@ void solve_set(std::vector<Tendril>& set, const Cloth* cloth, float T) {
             }
             for (Tendril& t : set) t.end_substep();
         }
+        g_acc.solve += ns_since(ts);
+        g_acc.steps += steps * (int)set.size();
     }
     // with no time to solve (paused, or the model's world pass running again in the same frame) the joints keep their
     // stored results, as the game's solver does (RE note 3.2b): output() again would blend the already blended points
     // with the FK once more (mBlend < 1), pulling the tail toward the animation on every extra pass
-    if (T > 0.0f || any_reset)
+    if (T > 0.0f || any_reset) {
+        const auto to = Clock::now();
         for (Tendril& t : set) t.output();
+        g_acc.output += ns_since(to);
+        ++g_acc.solves;
+        g_acc.tendrils += (int)set.size();
+    }
     if (dumping) dump_after(before, set, cloth, T, steps_done, substeps, iterations);
     if (g_debug.load(std::memory_order_relaxed)) {
         std::lock_guard<std::mutex> lock(g_debug_lock);
@@ -958,7 +1138,7 @@ void calc_joint(uintptr_t chain, uintptr_t joint, uintptr_t model, const Setting
     if (slot < 0) return;
     State* st = state_of(chain);
     if (is_root(chain, slot)) {
-        const auto t0 = std::chrono::high_resolution_clock::now();
+        const auto t0 = Clock::now();
         const uintptr_t joints = at<uintptr_t>(model, kpJoint);
         const int current = joints ? (int)((joint - joints) / kJointSize) : 0;
         Cloth cloth;
@@ -980,14 +1160,16 @@ void calc_joint(uintptr_t chain, uintptr_t joint, uintptr_t model, const Setting
                 for (size_t i = 0; i < cloth.members.size(); ++i) {
                     const ClothMember& m = cloth.members[i];
                     if (!set[i].prepare(m.chain, model, m.slot, m.settings, current)) continue;
-                    for (size_t j = 0; j < cloth.members.size(); ++j)   // its sheet neighbours on the same chain
-                        if (cloth.members[j].chain == m.chain && j != i
-                            && (j + 1 == i || i + 1 == j || (cloth.closed && (j + 1) % cloth.members.size() == i)
-                                || (cloth.closed && (i + 1) % cloth.members.size() == j)))
-                            set[i].neighbours.push_back(cloth.members[j].slot);
+                    for (size_t j = 0; j < cloth.members.size(); ++j)   // its sheet neighbours, any chain
+                        if (j != i && (j + 1 == i || i + 1 == j || (cloth.closed && (j + 1) % cloth.members.size() == i)
+                                       || (cloth.closed && (i + 1) % cloth.members.size() == j))) {
+                            set[i].sheet_neighbours.push_back({ cloth.members[j].chain, cloth.members[j].slot });
+                            if (cloth.members[j].chain == m.chain) set[i].neighbours.push_back(cloth.members[j].slot);
+                        }
                     ok.push_back(set[i]);
                 }
                 for (const Tendril& t : ok) t.st->pending[t.root] = 0.0f;
+                g_acc.prepare += ns_since(t0);
                 solve_set(ok, &cloth, T);
             }
         } else {
@@ -995,10 +1177,13 @@ void calc_joint(uintptr_t chain, uintptr_t joint, uintptr_t model, const Setting
             if (one[0].prepare(chain, model, slot, s, current)) {
                 const float T = std::min(st->pending[slot], kMaxPending);
                 st->pending[slot] = 0.0f;
+                g_acc.prepare += ns_since(t0);
                 solve_set(one, nullptr, T);
             }
         }
-        g_last_ms = std::chrono::duration<float, std::milli>(std::chrono::high_resolution_clock::now() - t0).count();
+        const int64_t ns = ns_since(t0);
+        g_acc.total += ns;
+        g_last_ms = ns * 1e-6f;
     }
     if (st->out_valid[slot]) st->out[slot].store(&at<float>(joint, kJWmat));
 }
@@ -1052,6 +1237,10 @@ void forget(uintptr_t chain) {
             return std::any_of(c.members.begin(), c.members.end(), [&](const ClothMember& m) { return m.chain == chain; });
         }), g_cloths.end());
     }
+    {
+        std::lock_guard<std::mutex> lock(g_pub_lock);
+        for (auto it = g_pub.begin(); it != g_pub.end();) it = (uintptr_t)(it->first >> 8) == chain ? g_pub.erase(it) : std::next(it);
+    }
     std::lock_guard<std::mutex> lock(g_lock);
     g_states.erase(chain);
 }
@@ -1065,13 +1254,57 @@ void forget_all() {
         std::lock_guard<std::mutex> lock(g_cloth_lock);
         g_cloths.clear();
     }
+    {
+        std::lock_guard<std::mutex> lock(g_pub_lock);
+        g_pub.clear();
+    }
     std::lock_guard<std::mutex> lock(g_lock);
     g_states.clear();
 }
 
 Stats stats() {
     std::lock_guard<std::mutex> lock(g_lock);
-    return { (int)g_states.size(), g_last_ms };
+    Stats s = g_second;
+    s.chains = (int)g_states.size();
+    s.last_ms = g_last_ms;
+    return s;
+}
+
+void frame_tick() {
+    g_frame_no.fetch_add(1, std::memory_order_relaxed);
+    Window& w = g_window;
+    const double total = g_acc.total.exchange(0) * 1e-6;
+    w.total += total;
+    w.peak = std::max(w.peak, total);
+    w.prepare += g_acc.prepare.exchange(0) * 1e-6;
+    w.gather += g_acc.gather.exchange(0) * 1e-6;
+    w.solve += g_acc.solve.exchange(0) * 1e-6;
+    w.output += g_acc.output.exchange(0) * 1e-6;
+    w.solves += g_acc.solves.exchange(0);
+    w.tendrils += g_acc.tendrils.exchange(0);
+    w.steps += g_acc.steps.exchange(0);
+    w.max_off = std::max(w.max_off, g_acc.max_off.exchange(0) * 0.01);
+    w.other_segs += g_acc.other_segs.exchange(0);
+    w.other_model_segs += g_acc.other_model_segs.exchange(0);
+    w.other_pushes += g_acc.other_pushes.exchange(0);
+    if (++w.frames < 60) return;
+    const float n = (float)w.frames;
+    std::lock_guard<std::mutex> lock(g_lock);
+    g_second.frame_ms = (float)(w.total / n);
+    g_second.peak_ms = (float)w.peak;
+    g_second.prepare_ms = (float)(w.prepare / n);
+    g_second.gather_ms = (float)(w.gather / n);
+    g_second.solve_ms = (float)(w.solve / n);
+    g_second.output_ms = (float)(w.output / n);
+    g_second.solves = (float)(w.solves / n);
+    g_second.tendrils = (float)(w.tendrils / n);
+    g_second.steps = (float)(w.steps / n);
+    g_second.max_off = (float)w.max_off;
+    g_second.other_segs = (float)(w.other_segs / n);
+    g_second.other_model_segs = (float)(w.other_model_segs / n);
+    g_second.other_pushes = (float)(w.other_pushes / n);
+    g_second.pushes_ever = (double)g_pushes_ever.load();
+    w = Window{};
 }
 
 } // namespace chain_solver

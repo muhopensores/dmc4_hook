@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <cstdlib>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -747,6 +748,15 @@ void frame() {
     if (mod_enabled) { apply_hidden(); update_cns(); update_shapes(); }
     update_links();
     update_cloths();
+    chain_solver::frame_tick();
+    static const bool log_stats = std::getenv("DMC4_CHAIN_STATS") != nullptr;   // test runs: the solver's cost in the log
+    if (log_stats && g_frame % 300 == 0) {
+        const chain_solver::Stats s = chain_solver::stats();
+        if (s.chains) spdlog::info("ChainSolver: {:.3f} ms a frame (worst {:.3f}): prepare {:.3f}, gather {:.3f}, solve {:.3f}, output {:.3f}; {:.1f} sets, {:.1f} tendrils, {:.0f} tendril substeps; "
+                                   "farthest beyond a max distance {:.2f} cm; other chains {:.0f} segments ({:.0f} on other models), {:.1f} pushes a frame ({:.0f} since the start)",
+                                   s.frame_ms, s.peak_ms, s.prepare_ms, s.gather_ms, s.solve_ms, s.output_ms, s.solves, s.tendrils, s.steps,
+                                   s.max_off, s.other_segs, s.other_model_segs, s.other_pushes, s.pushes_ever);
+    }
     if (++g_frame % kCheckEvery != 0) return;
     for (Spawned& s : g_spawned) if (chain_exists(s)) resolve_collision(s);
     // the chains out: one a room change killed comes back while its model lives on (the player, his coat); one whose
@@ -1339,8 +1349,9 @@ bool parse_curve(const pugi::xml_node c, const char* name, chain_solver::Curve& 
 }
 
 // <physics clt= [substeps=] [iterations=] [stiffness=] [pin=] [inertia=] [inertia_move=] [inertia_turn=] [limit=]
-// [friction=] [damping=] [damp_to=] [radius=] [gravity=] [ground=] [self=] [backstop=] [axis=]/>; stiffness, pin, limit,
-// damping, radius and gravity may be lists (chain_solver.md V2.2); damp_to = animation (default) or world (V2.5)
+// [friction=] [damping=] [damp_to=] [radius=] [gravity=] [ground=] [self=] [backstop=] [axis=] [max_distance=] [others=]/>;
+// stiffness, pin, limit, damping, radius, gravity and max_distance may be lists (chain_solver.md V2.2); damp_to = animation
+// (default) or world (V2.5); max_distance V2.8, others V2.9
 void parse_physics(const pugi::xml_node c, const std::string& model, const std::string& file) {
     PhysicsEntry pe;
     pe.model = model;
@@ -1352,7 +1363,8 @@ void parse_physics(const pugi::xml_node c, const std::string& model, const std::
     s.iterations = std::clamp(c.attribute("iterations").as_int(s.iterations), 1, 8);
     if (!parse_curve(c, "stiffness", s.stiffness, 0.0f, 1.0f, pe.source) || !parse_curve(c, "pin", s.pin, 0.0f, 1.0f, pe.source)
         || !parse_curve(c, "limit", s.limit, 0.0f, 180.0f, pe.source) || !parse_curve(c, "damping", s.damping, 0.0f, 1.0f, pe.source)
-        || !parse_curve(c, "radius", s.radius, 0.0f, 1000.0f, pe.source) || !parse_curve(c, "gravity", s.gravity, -100.0f, 100.0f, pe.source))
+        || !parse_curve(c, "radius", s.radius, 0.0f, 1000.0f, pe.source) || !parse_curve(c, "gravity", s.gravity, -100.0f, 100.0f, pe.source)
+        || !parse_curve(c, "max_distance", s.max_distance, 0.0f, 1000.0f, pe.source))
         return;
     if (c.attribute("inertia")) s.inertia = std::clamp(c.attribute("inertia").as_float(1.0f), 0.0f, 1.0f);
     if (c.attribute("inertia_move")) s.inertia_move = std::clamp(c.attribute("inertia_move").as_float(1.0f), 0.0f, 1.0f);
@@ -1361,6 +1373,7 @@ void parse_physics(const pugi::xml_node c, const std::string& model, const std::
     s.ground = c.attribute("ground").as_bool(s.ground);
     s.self = c.attribute("self").as_bool(s.self);
     s.backstop = c.attribute("backstop").as_bool(s.backstop);
+    s.others = c.attribute("others").as_bool(s.others);
     if (const char* to = c.attribute("damp_to").as_string(nullptr)) {
         const std::string v = to;
         if (v == "world") s.damp_world = true;
@@ -1379,7 +1392,7 @@ void parse_physics(const pugi::xml_node c, const std::string& model, const std::
             { "limit", F_LIMIT }, { "damping", F_DAMPING }, { "radius", F_RADIUS }, { "gravity", F_GRAVITY },
             { "inertia", F_INERTIA }, { "inertia_move", F_INERTIA_MOVE }, { "inertia_turn", F_INERTIA_TURN },
             { "friction", F_FRICTION }, { "damp_to", F_DAMP_TO }, { "ground", F_GROUND }, { "self", F_SELF },
-            { "backstop", F_BACKSTOP }, { "axis", F_AXIS } };
+            { "backstop", F_BACKSTOP }, { "axis", F_AXIS }, { "max_distance", F_MAX_DISTANCE }, { "others", F_OTHERS } };
         for (const auto& [n, f] : attrs)
             if (c.attribute(n)) pe.mask |= f;
         pe.solver = c.attribute("solver").as_bool(true);
@@ -1711,6 +1724,9 @@ void draw_chain_tuner() {
     field(edit_curve(_("Radius"), s.radius, 0.0f, 1000.0f, 0.05f, true,
                      _("The points' collision radius in cm. Auto = the file's mCollisionSize.")), F_RADIUS);
     field(edit_curve(_("Gravity"), s.gravity, -100.0f, 100.0f, 0.01f, false, _("Times the file's mGravity.")), F_GRAVITY);
+    field(edit_curve(_("Max distance"), s.max_distance, 0.0f, 1000.0f, 0.1f, false,
+                     _("cm: each point stays within this distance of its animated place (a skirt can't fly up through the "
+                       "body). 0 = no limit.")), F_MAX_DISTANCE);
     field(edit_auto_float(_("Inertia"), s.inertia,
                           _("0-1: how much of the model's motion the chain lags behind. Auto = 1, or 0 with a Local flag in the file.")), F_INERTIA);
     field(edit_auto_float(_("Inertia move"), s.inertia_move, _("The same for the model's travel only. Auto = Inertia.")), F_INERTIA_MOVE);
@@ -1735,6 +1751,10 @@ void draw_chain_tuner() {
     field(ImGui::Checkbox(_("Backstop"), &s.backstop), F_BACKSTOP);
     tip(_("A contact pushes toward the animated side of the shape: frees strips stuck behind a leg, throws long tails across "
           "(not for coats)."));
+    ImGui::SameLine();
+    field(ImGui::Checkbox(_("Other chains"), &s.others), F_OTHERS);
+    tip(_("The chain's tendrils collide with the other chains on dmc4_hook's solver on the same character (hair against a "
+          "dress). Both sides on: each takes half the push; only this one: it gets out of the way alone."));
     int axis = s.axis + 1;
     ImGui::SetNextItemWidth(150.0f);
     if (ImGui::Combo(_("Axis"), &axis, "auto (the file's mDir)\0+x\0+y\0+z\0-x\0-y\0-z\0")) {
@@ -1961,7 +1981,13 @@ void ModelExtension::on_gui_frame(int display) {
                                   s.ground ? "on" : "off",
                                   s.self ? "on" : "off", pe.source.c_str());
             }
-            ImGui::BulletText(_("last tendril / sheet solve: %.3f ms"), chain_solver::stats().last_ms);
+            {
+                const chain_solver::Stats cs = chain_solver::stats();
+                ImGui::BulletText(_("solver: %.3f ms a frame, worst %.3f (last second); %.1f tendrils, %.0f tendril substeps a frame"),
+                                  cs.frame_ms, cs.peak_ms, cs.tendrils, cs.steps);
+                ImGui::BulletText(_("  prepare %.3f, collision gather %.3f, substeps %.3f, output %.3f ms"),
+                                  cs.prepare_ms, cs.gather_ms, cs.solve_ms, cs.output_ms);
+            }
             if (ImGui::Button(_("Record physics state"))) chain_solver::request_dump(kPhysicsDumpPath, g_record_frames);
             ImGui::SameLine();
             ImGui::SetNextItemWidth(100.0f);

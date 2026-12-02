@@ -22,6 +22,7 @@ enum Field : uint32_t {
     F_INERTIA_TURN = 1u << 10, F_FRICTION = 1u << 11, F_DAMP_TO = 1u << 12, F_GROUND = 1u << 13, F_SELF = 1u << 14,
     F_BACKSTOP = 1u << 15, F_AXIS = 1u << 16,
     F_SOLVER = 1u << 17,            // the solver switch is set (a file's mHkSolver, the tuner's checkbox)
+    F_MAX_DISTANCE = 1u << 18, F_OTHERS = 1u << 19,
 };
 
 struct Props {
