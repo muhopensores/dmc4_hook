@@ -19,25 +19,29 @@ Needs
 
 Installing
 ----------
-1. From NVIDIA's zip, copy d3d9.dll and the .trex folder into the game folder, next to DevilMayCry4_DX9.exe.
+1. From NVIDIA's zip, copy d3d9.dll and the .trex folder into the game folder's renderers\remix folder
+   (make it if it isn't there: dmc4_hook's Graphics > Renderer > "Getting DXVK / RTX Remix" has a button that
+   opens it).
    - The .trex_arm64 folder isn't needed (DMC4 is an x86 game). The other files in the zip are optional.
    - Keep the folder name ".trex" exactly as it is, dot included.
-   - Don't install it through a mod manager that skips names starting with a dot. Without .trex the game
-     freezes at startup, waiting for a renderer that isn't there.
-2. Copy everything in this folder into the game folder, on top of NVIDIA's files: .trex\bridge.conf, rtx.conf
-   and rtx-remix. This adds files; it doesn't replace any of NVIDIA's.
-3. Turn the bridge on, then restart the game:
-   - in dmc4_hook: Graphics tab > RTX Remix bridge, tick it, save the config;
-   - or in dmc4_hook.cfg: remix_bridge=true.
-   The shader patches happen as the game starts, so switching the bridge always needs a restart.
+   - Don't install it through a mod manager that skips names starting with a dot. Without .trex dmc4_hook
+     won't start Remix (the game runs on plain Direct3D 9 and the Renderer setting says why).
+2. Copy this folder's files: .trex\bridge.conf into renderers\remix\.trex, and rtx.conf and rtx-remix into
+   the game folder. This adds files; it doesn't replace any of NVIDIA's.
+3. Pick Remix and turn the bridge on, then restart the game:
+   - in dmc4_hook: Graphics > Renderer = RTX Remix, and Graphics tab > RTX Remix bridge ticked; save the config;
+   - or in dmc4_hook.cfg: renderer=remix and remix_bridge=true.
+   The game sets up its renderer, and the shader patches happen, as it starts, so switching always needs a restart.
+   (The old way, d3d9.dll and .trex loose in the game folder, still works, but then that d3d9.dll always wins and
+   the Renderer setting can't switch.)
 4. Turn off dmc4_hook's own post effects (AO, outlines, contact shadows, FXAA).
 5. Alt+X opens the Remix menu in the game.
 
-Playing without Remix: remove or rename d3d9.dll. The rest can stay. While Remix's d3d9.dll is in the game
-folder, the game always runs through Remix, whether the bridge is on or not.
+Playing without Remix: Graphics > Renderer = Vanilla (or DXVK), then restart. The files can stay. (With the old
+loose install: remove or rename the game folder's d3d9.dll.)
 
 Uninstalling: delete
-- NVIDIA's files you copied: d3d9.dll, .trex (and any of the optional ones);
+- NVIDIA's files you copied: renderers\remix (or, with the old install, d3d9.dll and .trex in the game folder);
 - this folder's files: rtx.conf, rtx-remix;
 - what Remix and the bridge write while they run: user.conf, DevilMayCry4_DX9.dxvk-cache, metrics.txt,
   remix_passes.txt, remix_probe.txt, and the rtxImage* files in Screenshots.

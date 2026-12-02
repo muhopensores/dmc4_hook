@@ -2,8 +2,11 @@
 #include "../../sdk/ConfigFile.hpp"
 #include "../../utility/Config.hpp"
 #include <spdlog/spdlog.h>
+#include <shellapi.h>
 #include <atomic>
 #include <cstring>
+#include <fstream>
+#include <sstream>
 #include <string>
 
 namespace renderer_switch {
@@ -115,6 +118,61 @@ bool keep_dxvk_off_window(HMODULE m) {
     return ok_a && ok_w;
 }
 
+// DXVK options this game needs, through DXVK_CONFIG (read after dxvk.conf, so it wins): graphics pipeline libraries off,
+// else switching fullscreen -> windowed lost the GPU device and hung the game, without dmc4_hook too (DXVK 3.1.1 on the
+// user's NVIDIA driver, 2026-12-02, Vibed\DXVK\README.md). Left alone when the game folder's dxvk.conf sets it, so a
+// deliberate choice there stands.
+void dxvk_defaults(const std::wstring& dir) {
+    std::ifstream conf(dir + L"dxvk.conf");
+    std::stringstream text;
+    text << conf.rdbuf();
+    if (text.str().find("enableGraphicsPipelineLibrary") != std::string::npos) return;
+    char old[4096] = {};
+    const DWORD n = GetEnvironmentVariableA("DXVK_CONFIG", old, sizeof old);
+    std::string value = n && n < sizeof old ? std::string(old) + "; " : std::string();
+    value += "dxvk.enableGraphicsPipelineLibrary = False";
+    SetEnvironmentVariableA("DXVK_CONFIG", value.c_str());
+}
+
+// The machine a DLL is built for (IMAGE_FILE_MACHINE_*), 0 when it can't be read.
+WORD dll_machine(const std::wstring& path) {
+    std::ifstream f(path, std::ios::binary);
+    IMAGE_DOS_HEADER dos{};
+    if (!f.read(reinterpret_cast<char*>(&dos), sizeof dos) || dos.e_magic != IMAGE_DOS_SIGNATURE) return 0;
+    DWORD sig = 0;
+    IMAGE_FILE_HEADER fh{};
+    f.seekg(dos.e_lfanew);
+    if (!f.read(reinterpret_cast<char*>(&sig), sizeof sig) || sig != IMAGE_NT_SIGNATURE) return 0;
+    if (!f.read(reinterpret_cast<char*>(&fh), sizeof fh)) return 0;
+    return fh.Machine;
+}
+
+// Why renderer `k` can't be used from renderers\, or "" when it can. The startup falls back to vanilla with this as the
+// reason, and the menu shows it, so a config naming a renderer that isn't (properly) installed never starts the game
+// on a broken one: a missing DLL, the 64-bit build, Remix without its .trex (the bridge loads, then the game freezes
+// at startup), DXVK on a PC without a 32-bit Vulkan driver (DXVK loads, then can't make the device).
+std::string unavailable(Kind k) {
+    if (k == Kind::vanilla) return "";
+    const std::string sub = std::string("renderers\\") + (k == Kind::dxvk ? "dxvk" : "remix") + "\\";
+    const std::wstring dir = game_dir() + L"renderers\\" + (k == Kind::dxvk ? L"dxvk" : L"remix") + L"\\";
+    if (GetFileAttributesW((dir + L"d3d9.dll").c_str()) == INVALID_FILE_ATTRIBUTES) return sub + "d3d9.dll isn't there";
+    const WORD machine = dll_machine(dir + L"d3d9.dll");
+    if (machine == IMAGE_FILE_MACHINE_AMD64)
+        return sub + "d3d9.dll is the 64-bit build: DMC4 needs the 32-bit one" + (k == Kind::dxvk ? " (DXVK's x32 folder)" : "");
+    if (machine != 0 && machine != IMAGE_FILE_MACHINE_I386) return sub + "d3d9.dll isn't a 32-bit Windows DLL";
+    if (k == Kind::remix && GetFileAttributesW((dir + L".trex\\NvRemixBridge.exe").c_str()) == INVALID_FILE_ATTRIBUTES)
+        return sub + ".trex\\NvRemixBridge.exe isn't there (NVIDIA's .trex folder goes next to Remix's d3d9.dll)";
+    if (k == Kind::dxvk) {
+        static const bool vulkan = [] {          // the 32-bit Vulkan loader (SysWOW64), installed with the GPU driver
+            const HMODULE v = LoadLibraryW(L"vulkan-1.dll");
+            if (v) FreeLibrary(v);
+            return v != nullptr;
+        }();
+        if (!vulkan) return "no 32-bit Vulkan driver on this PC (vulkan-1.dll): DXVK needs one";
+    }
+    return "";
+}
+
 bool write_import(uintptr_t slot, FARPROC fn) {
     DWORD old = 0;
     if (!fn || !VirtualProtect(reinterpret_cast<void*>(slot), 4, PAGE_READWRITE, &old)) return false;
@@ -167,11 +225,13 @@ void install_early() {
         return;
     }
     const std::wstring path = dir + L"renderers\\" + (g_chosen == Kind::dxvk ? L"dxvk" : L"remix") + L"\\d3d9.dll";
-    if (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) {
-        g_note = std::string("renderers\\") + name(g_chosen) + "\\d3d9.dll isn't there: vanilla instead";
+    const std::string why = unavailable(g_chosen);
+    if (!why.empty()) {
+        g_note = why + ": vanilla instead";
         g_fell_back = true;
         return;
     }
+    if (g_chosen == Kind::dxvk) dxvk_defaults(dir);
     // (startup_proc runs from the game's entry point, outside the loader lock: loading a DLL is fine here)
     const HMODULE m = LoadLibraryW(path.c_str());
     FARPROC create = m ? GetProcAddress(m, "Direct3DCreate9") : nullptr;
@@ -199,13 +259,45 @@ bool decided() { return g_decided; }
 using namespace renderer_switch;
 
 namespace {
-// renderers\<kind>\d3d9.dll is in the game folder (vanilla always is)
-bool installed(Kind k) {
-    if (k == Kind::vanilla) return true;
-    const std::wstring path = game_dir() + L"renderers\\" + (k == Kind::dxvk ? L"dxvk" : L"remix") + L"\\d3d9.dll";
-    return GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES;
-}
+// why each renderer can't be used, "" when it can (vanilla always can)
+std::string g_why[3];
 const ImVec4 kWarn(1.0f, 0.75f, 0.2f, 1.0f);
+
+void open_url(const wchar_t* url) { ShellExecuteW(nullptr, L"open", url, nullptr, nullptr, SW_SHOWNORMAL); }
+
+// renderers\<name> (made if missing) opened in Explorer
+void open_folder(Kind k) {
+    const std::wstring root = game_dir() + L"renderers";
+    const std::wstring dir = root + (k == Kind::dxvk ? L"\\dxvk" : L"\\remix");
+    CreateDirectoryW(root.c_str(), nullptr);
+    CreateDirectoryW(dir.c_str(), nullptr);
+    ShellExecuteW(nullptr, L"open", dir.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+}
+
+// Where to get a renderer and which of its files go where.
+void draw_source(Kind k) {
+    ImGui::PushID(static_cast<int>(k));
+    if (k == Kind::dxvk) {
+        ImGui::TextUnformatted("DXVK");
+        ImGui::TextWrapped("%s", _("Download dxvk-<version>.tar.gz from DXVK's GitHub releases and put its x32\\d3d9.dll (the 32-bit "
+                                   "one, not x64) in renderers\\dxvk\\. Tested with 3.1.1. Settings go in a dxvk.conf in the game "
+                                   "folder, not in renderers\\dxvk. dmc4_hook's DXVK-only graphics come in plugins\\dxvk_features.dll: "
+                                   "a dmc4_hook build makes it in build86\\bin\\plugins\\ (the dxvk_features target), and it goes in "
+                                   "the game folder's plugins\\."));
+        if (ImGui::Button(_("Open download page"))) open_url(L"https://github.com/doitsujin/dxvk/releases");
+    } else {
+        ImGui::TextUnformatted("RTX Remix");
+        ImGui::TextWrapped("%s", _("Download rtx-remix-for-x86-games-...zip from NVIDIA's RTX Remix GitHub releases and put its "
+                                   "d3d9.dll and .trex folder in renderers\\remix\\ (the .trex_arm64 folder isn't needed; keep the "
+                                   "dot in .trex). Then dmc4_hook's own Remix files from its remix folder: .trex\\bridge.conf into "
+                                   "renderers\\remix\\.trex\\, rtx.conf and rtx-remix\\ into the game folder. Tested with 1.6.1. "
+                                   "Needs an RTX graphics card."));
+        if (ImGui::Button(_("Open download page"))) open_url(L"https://github.com/NVIDIAGameWorks/rtx-remix/releases");
+    }
+    ImGui::SameLine();
+    if (ImGui::Button(_("Open renderers folder"))) open_folder(k);
+    ImGui::PopID();
+}
 } // namespace
 
 std::optional<std::string> RendererSwitch::on_initialize() {
@@ -220,7 +312,10 @@ void RendererSwitch::on_gui_frame(int) {
     static DWORD checked = 0;
     if (checked == 0 || GetTickCount() - checked > 2000) {
         checked = GetTickCount();
-        for (int k = 0; k < 3; ++k) have[k] = installed(static_cast<Kind>(k));
+        for (int k = 0; k < 3; ++k) {
+            g_why[k] = unavailable(static_cast<Kind>(k));
+            have[k] = g_why[k].empty();
+        }
     }
     const std::string labels[3] = {
         _("Vanilla (Direct3D 9)"),
@@ -245,10 +340,21 @@ void RendererSwitch::on_gui_frame(int) {
         ImGui::TextColored(kWarn, _("%s was chosen but couldn't be loaded: the game runs on vanilla Direct3D 9."),
                            g_wanted == Kind::dxvk ? "DXVK" : "RTX Remix");
     if (!have[static_cast<int>(g_chosen)])
-        ImGui::TextColored(kWarn, _("renderers\\%s\\d3d9.dll isn't there: put that renderer's 32-bit d3d9.dll there, or the "
-                                    "game starts on vanilla."), name(g_chosen));
+        ImGui::TextColored(kWarn, _("%s: the game will start on vanilla Direct3D 9 until that's fixed (below)."),
+                           g_why[static_cast<int>(g_chosen)].c_str());
     else if (g_decided && g_chosen != g_running)
         ImGui::TextDisabled(_("Restart the game to switch."));
+    // where to get them: opens by itself while the chosen one is missing
+    const bool missing = g_chosen != Kind::vanilla && !have[static_cast<int>(g_chosen)];
+    static bool was_missing = false;
+    if (missing != was_missing) ImGui::SetNextItemOpen(missing);
+    was_missing = missing;
+    if (ImGui::TreeNode(_("Getting DXVK / RTX Remix"))) {
+        draw_source(Kind::dxvk);
+        ImGui::Spacing();
+        draw_source(Kind::remix);
+        ImGui::TreePop();
+    }
     ImGui::Unindent(lineIndent);
 }
 

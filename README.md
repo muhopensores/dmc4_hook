@@ -22,6 +22,11 @@ Install the [Legacy DirectX SDK](https://www.microsoft.com/en-us/download/detail
 
 Run build_debug.bat/build_release.bat edit bat files according to your visual studio version if needed.
 
+The build goes to `build86\bin`:
+- `dinput8.dll` goes in the game folder;
+- `plugins\dxvk_features.dll` (DXVK-only graphics, idle on other renderers) goes in the game folder's `plugins` folder.
+  It's a target of its own: building only the `dmc4_hook` target doesn't make it.
+
 ## Linux proton support
 Should work fine with `WINEDLLOVERRIDES="dinput8=n,b" %command%` in Steams launch options. Game may freeze up on exit if you quit through menu, might want to `pkill` it or something
 
