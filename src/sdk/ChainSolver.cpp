@@ -3,12 +3,14 @@
 #include "Wind.hpp"
 #include <glm/glm.hpp>
 #include <glm/gtc/quaternion.hpp>
+#include <glm/gtc/matrix_transform.hpp>
 #include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <climits>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <mutex>
@@ -23,6 +25,7 @@ namespace {
 constexpr uintptr_t kBlend = 0x04;              // the current blend (fades toward +0x10)
 constexpr uintptr_t kFixedStep = 0x18, kEnable = 0x19;
 constexpr uintptr_t kBones = 0x20;              // mBone[32], s16 joint numbers, -1 between tendrils
+constexpr uintptr_t kBoneData = 0x60;           // cBONE_DATA[32], 0x24 each: +4 grid u32, +8 adjust u8, +0xC Min xyz, +0x18 Max xyz (deg)
 constexpr uintptr_t kDir = 0x4E0, kUp = 0x4E4, kTailLength = 0x4E8, kGravity = 0x4F0;
 constexpr uintptr_t kDamping = 0x53C, kMaxSpeed = 0x540, kFloorLevel = 0x544, kStretch = 0x548, kStretchLimit = 0x54C;
 constexpr uintptr_t kSpring = 0x538;
@@ -194,6 +197,7 @@ struct Acc {
     std::atomic<int64_t> total{ 0 }, prepare{ 0 }, gather{ 0 }, solve{ 0 }, output{ 0 };   // ns
     std::atomic<int> solves{ 0 }, tendrils{ 0 }, steps{ 0 };
     std::atomic<int> max_off{ 0 };              // 0.01 cm
+    std::atomic<int> bone_excess{ 0 };          // 0.01 deg
     std::atomic<int> other_segs{ 0 }, other_model_segs{ 0 }, other_pushes{ 0 };
 };
 Acc g_acc;
@@ -202,7 +206,7 @@ std::mutex g_offset_lock;                       // the stats: the points' offset
 glm::dvec3 g_offset_sum{ 0.0 };
 int64_t g_offset_n = 0;
 struct Window { double total = 0, prepare = 0, gather = 0, solve = 0, output = 0, peak = 0, solves = 0, tendrils = 0, steps = 0,
-                max_off = 0, other_segs = 0, other_model_segs = 0, other_pushes = 0; int frames = 0; };
+                max_off = 0, bone_excess = 0, other_segs = 0, other_model_segs = 0, other_pushes = 0; int frames = 0; };
 Window g_window;
 Stats g_second;
 
@@ -294,6 +298,47 @@ void distance(glm::vec3& p, float wp, glm::vec3& q, float wq, float rest, float 
     q -= n * (wq * dl);
 }
 
+// A joint's per-bone limit (the chain file's cBONE_DATA, RE note chain_cnschain.md step j; chain_solver.md V2.11).
+struct BoneLimit { bool on = false; int grid = 2; float lo[3] = {}, hi[3] = {}; };
+
+// The game's mBoneAdjust on `joint` (rows = its axes, scaled) under `parent`: the bone axis `grid` measured in the parent's
+// frame as two angles (degrees), each clamped to its Min / Max; if either was clamped, the rotation is rebuilt from the
+// two angles with no roll (grid 2: X then Y, grid 1: X then Z, grid 0: Y then Z), the row lengths and position kept. True
+// when it was clamped.
+bool clamp_bone(const Rows& parent, Rows& joint, const BoneLimit& b, float* excess = nullptr) {
+    glm::vec3 pn[3], jn[3];
+    float len[3];
+    for (int i = 0; i < 3; ++i) {
+        pn[i] = safe_normalize(parent.r[i], glm::vec3(i == 0, i == 1, i == 2));
+        len[i] = glm::length(joint.r[i]);
+        jn[i] = safe_normalize(joint.r[i], glm::vec3(i == 0, i == 1, i == 2));
+    }
+    const glm::vec3 d(glm::dot(jn[b.grid], pn[0]), glm::dot(jn[b.grid], pn[1]), glm::dot(jn[b.grid], pn[2]));
+    float a1, a2;
+    int i1, i2;
+    if (b.grid == 2) { a1 = -std::atan2(d.y, std::hypot(d.x, d.z)); a2 = std::atan2(d.x, d.z); i1 = 0; i2 = 1; }
+    else if (b.grid == 1) { a1 = -std::atan2(d.y, std::hypot(d.x, d.z)); a2 = std::atan2(d.y, d.x); i1 = 0; i2 = 2; }
+    else { a1 = std::atan2(d.x, d.z); a2 = std::atan2(d.y, d.x); i1 = 1; i2 = 2; }
+    a1 = glm::degrees(a1);
+    a2 = glm::degrees(a2);
+    if (excess)                                 // the stats: degrees outside the box
+        *excess = std::max({ 0.0f, b.lo[i1] - a1, a1 - b.hi[i1], b.lo[i2] - a2, a2 - b.hi[i2] });
+    bool clamped = false;
+    if (b.lo[i1] > a1) { a1 = b.lo[i1]; clamped = true; }
+    if (a1 > b.hi[i1]) { a1 = b.hi[i1]; clamped = true; }
+    if (b.lo[i2] > a2) { a2 = b.lo[i2]; clamped = true; }
+    if (a2 > b.hi[i2]) { a2 = b.hi[i2]; clamped = true; }
+    if (!clamped) return false;
+    auto rot = [](float deg, int axis) {        // right-handed, column vectors (Albam's Matrix.Rotation)
+        const glm::vec3 ax(axis == 0, axis == 1, axis == 2);
+        return glm::mat3(glm::rotate(glm::mat4(1.0f), glm::radians(deg), ax));
+    };
+    const glm::mat3 m = b.grid == 2 ? rot(a2, 1) * rot(a1, 0) : b.grid == 1 ? rot(a2, 2) * rot(a1, 0) : rot(a2, 2) * rot(a1, 1);
+    for (int i = 0; i < 3; ++i)                 // column i = the bone's axis i in the parent's frame
+        joint.r[i] = (m[i].x * pn[0] + m[i].y * pn[1] + m[i].z * pn[2]) * len[i];
+    return true;
+}
+
 // One tendril being solved: its chain's settings and its points, root..tail.
 struct Tendril {
     uintptr_t chain = 0, model = 0;
@@ -329,6 +374,10 @@ struct Tendril {
     uintptr_t character = 0;                    // the top of the model's parent chain (V2.9)
     float maxd[kSlots + 1];                     // max distance per node, <= 0 = none (V2.8)
     bool limited = false;                       // any node has one
+    BoneLimit bone_limit[kSlots];               // per joint, from the chain file (V2.11)
+    bool any_bone_limit = false;
+    Rows limit_parent[kSlots];                  // a limited joint's parent frame when it isn't the previous slot (the root's)
+    int current = 0;                            // the world pass's joint at prepare
     // air drag (V2.10): per node the rate, its per-substep share, the air's velocity (cm a frame, once a solve), and for a
     // sheet member the direction across the sheet at the node (set by solve_set each substep; zero = no sheet there)
     float drag_rate[kSlots + 1], drag_h[kSlots + 1];
@@ -351,6 +400,49 @@ struct Tendril {
     float lam_stiff[kSlots + 1], lam_pin[kSlots + 1], lam_stretch[kSlots + 1];
 
     uintptr_t jptr(int k) const { return at<uintptr_t>(model, kpJoint) + index[k] * kJointSize; }
+    // the joint's parent is the previous slot's joint (its frame comes from the solve)
+    bool chained(int k) const { return k > root && at<uint8_t>(jptr(k), kJParent) == index[k - 1]; }
+
+    // Joint k's solved frame (step 6 before the blend): F = its FK under `parent` (the solved previous joint) or A[k],
+    // the aim axis toward x[k + 1], the up axis F's made perpendicular, F's row lengths, at x[k]. `F_out` gets F.
+    Rows solved_frame(int k, const Rows* parent, Rows* F_out = nullptr) const {
+        Rows F = A[k];
+        if (parent && chained(k)) F = fk(jptr(k), *parent);
+        if (F_out) *F_out = F;
+        float len[3];
+        glm::vec3 fr[3], sr[3];
+        for (int i = 0; i < 3; ++i) { len[i] = glm::length(F.r[i]); fr[i] = safe_normalize(F.r[i], glm::vec3(i == 0, i == 1, i == 2)); }
+        const int ia = axis % 3;
+        const glm::vec3 aim = safe_normalize(x[k + 1] - x[k], axis_of(F, axis)) * (axis >= 3 ? -1.0f : 1.0f);
+        if (ia == up) {
+            for (int i = 0; i < 3; ++i) sr[i] = fr[i];
+        } else {
+            sr[ia] = aim;
+            sr[up] = safe_normalize(fr[up] - aim * glm::dot(fr[up], aim), fr[3 - ia - up]);
+            const int ic = 3 - ia - up;
+            sr[ic] = glm::cross(sr[(ic + 1) % 3], sr[(ic + 2) % 3]);
+        }
+        Rows o;
+        for (int i = 0; i < 3; ++i) o.r[i] = sr[i] * len[i];
+        o.t = x[k];
+        return o;
+    }
+
+    // Per-bone limits (V2.11) as a constraint: root to tip, each joint's solved frame under its solved parent, clamped
+    // like the game; a clamped joint's next point goes onto its rebuilt aim axis, at the same distance.
+    void bone_limits() {
+        Rows prev;
+        for (int k = root; k <= tip; ++k) {
+            const BoneLimit& b = bone_limit[k];
+            const bool ch = chained(k);
+            Rows S = solved_frame(k, ch ? &prev : nullptr);
+            if (b.on && clamp_bone(ch ? prev : limit_parent[k], S, b)) {
+                const glm::vec3 aim = safe_normalize(S.r[axis % 3], glm::vec3(0.0f, -1.0f, 0.0f)) * (axis >= 3 ? -1.0f : 1.0f);
+                x[k + 1] = x[k] + aim * glm::length(x[k + 1] - x[k]);
+            }
+            prev = S;
+        }
+    }
     int nodes() const { return tail - root; }   // after the root
     float weight(int k) const { return k == root ? 0.0f : 1.0f; }
     float radius_at(float u) const { return s.radius.unset() ? radius_auto : std::max(0.0f, s.radius.at(u)); }
@@ -365,7 +457,8 @@ struct Tendril {
     // Steps 1-4 of chain_solver.md: the animated pose (the root's FK as the world pass has it at joint `current`), the
     // points, the reset, the inertia carry (V2.3), the per-node settings (V2.2). False: a joint is missing (the tendril is
     // left to its FK).
-    bool prepare(uintptr_t chain_, uintptr_t model_, int root_, const Settings& s_, int current) {
+    bool prepare(uintptr_t chain_, uintptr_t model_, int root_, const Settings& s_, int current_) {
+        const int current = current_;
         chain = chain_; model = model_; root = root_; s = s_;
         st = state_of(chain);
         const uintptr_t joints = at<uintptr_t>(model, kpJoint);
@@ -381,6 +474,17 @@ struct Tendril {
             index[k] = i;
         }
         axis = s.axis >= 0 ? s.axis : std::clamp((int)at<uint32_t>(chain, kDir), 0, 5);
+        this->current = current_;
+        any_bone_limit = false;
+        for (int k = root; k <= tip; ++k) {
+            const uintptr_t bd = chain + kBoneData + k * 0x24;
+            BoneLimit& b = bone_limit[k];
+            b.on = at<uint8_t>(bd, 0x08) != 0;
+            if (!b.on) continue;
+            b.grid = std::clamp((int)at<uint32_t>(bd, 0x04), 0, 2);
+            for (int i = 0; i < 3; ++i) { b.lo[i] = at<float>(bd, 0x0C + 4 * i); b.hi[i] = at<float>(bd, 0x18 + 4 * i); }
+            any_bone_limit = true;
+        }
         character = model;
         for (int i = 0; i < 8; ++i) {
             const uintptr_t p = at<uintptr_t>(character, kCoordParent);
@@ -398,6 +502,13 @@ struct Tendril {
             A[tail].t = m.t + axis_of(m, axis) * at<float>(chain, kTailLength) * scale;
         }
         for (int k = root; k <= tail; ++k) a[k] = A[k].t;
+        if (any_bone_limit)
+            for (int k = root; k <= tip; ++k)
+                if (bone_limit[k].on && !chained(k)) {
+                    const uint8_t p = at<uint8_t>(jptr(k), kJParent);
+                    if (p != 0xFF && p < jnum) limit_parent[k] = fk_world(model, p, current);
+                    else limit_parent[k] = Rows::load(&at<float>(model, kModelWmat));
+                }
         for (int k = root; k < tail; ++k) L[k] = glm::length(a[k + 1] - a[k]);
 
         reset = !st->seen[root] || (at<uint8_t>(chain, kResetState) == 1 && !at<uint8_t>(chain, kDemoDriven))
@@ -747,6 +858,8 @@ struct Tendril {
             if (side == glm::vec3(0.0f)) continue;
             x[k] = x[k - 1] + (d * lim_cos[k] + side * lim_sin[k]) * len;
         }
+        static const bool skip_bone_pass = std::getenv("DMC4_CHAIN_NO_BONE_PASS") != nullptr;   // test runs: the drawn clamp only
+        if (any_bone_limit && !skip_bone_pass) bone_limits();
     }
 
     // Lengths last in each pass, root to tail: each child put on its parent's sphere. With mStretch a soft stretch
@@ -836,26 +949,29 @@ struct Tendril {
         for (int k = root; k <= tail; ++k) st->anim_prev[k] = a[k];
         const float blend = std::clamp(at<float>(chain, kBlend), 0.0f, 1.0f);
         for (int k = root; k <= tip; ++k) {
-            Rows F = A[k];
-            if (k > root && at<uint8_t>(jptr(k), kJParent) == index[k - 1]) F = fk(jptr(k), st->out[k - 1]);
-            const glm::vec3 pos = x[k];         // the root: its animated place, pushed out of the shapes
+            const bool ch = chained(k);
+            Rows F;
+            Rows S = solved_frame(k, ch ? &st->out[k - 1] : nullptr, &F);   // the root: its animated place, pushed out
+            const Rows& lp = ch ? st->out[k - 1] : limit_parent[k];
+            const BoneLimit& b = bone_limit[k];
+            if (b.on) {                         // the game clamps before the blend and after it (step j)
+                float ex = 0.0f;
+                clamp_bone(lp, S, b, &ex);
+                const int e = (int)(ex * 100.0f);
+                for (int cur = g_acc.bone_excess.load(); e > cur && !g_acc.bone_excess.compare_exchange_weak(cur, e);) {}
+            }
             float len[3];
             glm::vec3 fr[3], sr[3];
-            for (int i = 0; i < 3; ++i) { len[i] = glm::length(F.r[i]); fr[i] = safe_normalize(F.r[i], glm::vec3(i == 0, i == 1, i == 2)); }
-            const int ia = axis % 3;
-            const glm::vec3 aim = safe_normalize(x[k + 1] - pos, axis_of(F, axis)) * (axis >= 3 ? -1.0f : 1.0f);
-            if (ia == up) {
-                for (int i = 0; i < 3; ++i) sr[i] = fr[i];
-            } else {
-                sr[ia] = aim;
-                sr[up] = safe_normalize(fr[up] - aim * glm::dot(fr[up], aim), fr[3 - ia - up]);
-                const int ic = 3 - ia - up;
-                sr[ic] = glm::cross(sr[(ic + 1) % 3], sr[(ic + 2) % 3]);
+            for (int i = 0; i < 3; ++i) {
+                len[i] = glm::length(F.r[i]);
+                fr[i] = safe_normalize(F.r[i], glm::vec3(i == 0, i == 1, i == 2));
+                sr[i] = safe_normalize(S.r[i], fr[i]);
             }
             Rows o;
             quat_rows(glm::slerp(rows_quat(fr), rows_quat(sr), blend), o.r);
             for (int i = 0; i < 3; ++i) o.r[i] *= len[i];
-            o.t = glm::mix(F.t, pos, blend);
+            o.t = glm::mix(F.t, x[k], blend);
+            if (b.on) clamp_bone(lp, o, b);
             st->out[k] = o;
             st->out_valid[k] = true;
             o.store(&at<float>(chain, kMats + k * 0x40));
@@ -1340,6 +1456,7 @@ void frame_tick() {
     w.tendrils += g_acc.tendrils.exchange(0);
     w.steps += g_acc.steps.exchange(0);
     w.max_off = std::max(w.max_off, g_acc.max_off.exchange(0) * 0.01);
+    w.bone_excess = std::max(w.bone_excess, g_acc.bone_excess.exchange(0) * 0.01);
     w.other_segs += g_acc.other_segs.exchange(0);
     w.other_model_segs += g_acc.other_model_segs.exchange(0);
     w.other_pushes += g_acc.other_pushes.exchange(0);
@@ -1356,6 +1473,7 @@ void frame_tick() {
     g_second.tendrils = (float)(w.tendrils / n);
     g_second.steps = (float)(w.steps / n);
     g_second.max_off = (float)w.max_off;
+    g_second.bone_excess = (float)w.bone_excess;
     g_second.other_segs = (float)(w.other_segs / n);
     g_second.other_model_segs = (float)(w.other_model_segs / n);
     g_second.other_pushes = (float)(w.other_pushes / n);

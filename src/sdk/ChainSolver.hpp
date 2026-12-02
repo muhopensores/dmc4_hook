@@ -95,6 +95,7 @@ struct Stats {
     float frame_ms = 0.0f, peak_ms = 0.0f;
     float solves = 0.0f, tendrils = 0.0f, steps = 0.0f;   // sets solved, their tendrils, tendril substeps
     float prepare_ms = 0.0f, gather_ms = 0.0f, solve_ms = 0.0f, output_ms = 0.0f;   // where frame_ms went
+    float bone_excess = 0.0f;   // deg: the farthest a limited joint's solved frame sat outside its bone limits (V2.11)
     float max_off = 0.0f;       // cm: the farthest a point with a max distance sat beyond it (the second's worst, V2.8)
     float other_segs = 0.0f, other_model_segs = 0.0f, other_pushes = 0.0f;   // a frame: other chains' segments gathered
                                 // (those on other models), pushes from them (V2.9)

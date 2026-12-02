@@ -763,9 +763,9 @@ void frame() {
     if (log_stats && g_frame % 300 == 0) {
         const chain_solver::Stats s = chain_solver::stats();
         if (s.chains) spdlog::info("ChainSolver: {:.3f} ms a frame (worst {:.3f}): prepare {:.3f}, gather {:.3f}, solve {:.3f}, output {:.3f}; {:.1f} sets, {:.1f} tendrils, {:.0f} tendril substeps; "
-                                   "farthest beyond a max distance {:.2f} cm; other chains {:.0f} segments ({:.0f} on other models), {:.1f} pushes a frame ({:.0f} since the start); mean offset from the animation {:.2f} {:.2f} {:.2f} cm",
+                                   "farthest beyond a max distance {:.2f} cm, beyond a bone limit {:.2f} deg; other chains {:.0f} segments ({:.0f} on other models), {:.1f} pushes a frame ({:.0f} since the start); mean offset from the animation {:.2f} {:.2f} {:.2f} cm",
                                    s.frame_ms, s.peak_ms, s.prepare_ms, s.gather_ms, s.solve_ms, s.output_ms, s.solves, s.tendrils, s.steps,
-                                   s.max_off, s.other_segs, s.other_model_segs, s.other_pushes, s.pushes_ever, s.offset[0], s.offset[1], s.offset[2]);
+                                   s.max_off, s.bone_excess, s.other_segs, s.other_model_segs, s.other_pushes, s.pushes_ever, s.offset[0], s.offset[1], s.offset[2]);
     }
     if (++g_frame % kCheckEvery != 0) return;
     for (Spawned& s : g_spawned) if (chain_exists(s)) resolve_collision(s);
