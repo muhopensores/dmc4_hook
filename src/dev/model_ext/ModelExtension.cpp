@@ -2,6 +2,7 @@
 #include "../../sdk/PresentationRng.hpp"
 #include "../../sdk/LoadedFiles.hpp"
 #include "../../sdk/CnsChain.hpp"
+#include "../../sdk/ChainFileProps.hpp"
 #include "../../sdk/ChainLink.hpp"
 #include "../../sdk/ChainSolver.hpp"
 #include "../../sdk/ModelAttach.hpp"
@@ -150,6 +151,9 @@ std::vector<ShapeLive> g_shapes;
 struct PhysicsEntry {
     std::string model, clt;                     // normalized
     chain_solver::Settings settings;
+    uint32_t mask = 0;                          // the settings its attributes set (chain_file_props::Field): they win
+                                                // over the chain file's own, per setting
+    bool solver = true;                         // solver="false": this model's copy stays on the game's solver
     std::string source;
 };
 std::vector<PhysicsEntry> g_physics_entries;
@@ -158,8 +162,9 @@ std::vector<PhysicsEntry> g_physics_entries;
 // (setCltRes, setModel) looks it up again. Its own lock: the hooks never take g_lock.
 struct PhysicsCache {
     uintptr_t res, model;
-    int entry;                                  // -1: the game's solver
+    int entry;                                  // the <physics> entry, -1: none
     chain_solver::Settings settings;
+    bool on = false;                            // on our solver (the entry, or the chain file's mHkSolver)
 };
 std::mutex g_physics_lock;
 std::unordered_map<uintptr_t, PhysicsCache> g_physics_cache;
@@ -551,7 +556,7 @@ void update_links() {
     if (mod_enabled && !g_link_entries.empty()) {
         std::lock_guard<std::mutex> plock(g_physics_lock);
         for (const auto& [c, pc] : g_physics_cache)
-            if (pc.entry >= 0 && pc.model) solved.push_back({ pc.model, c - cns_chain::kChainInUnit });
+            if (pc.on && pc.model) solved.push_back({ pc.model, c - cns_chain::kChainInUnit });
     }
     if (mod_enabled)
         for (LinkEntry& le : g_link_entries)
@@ -596,7 +601,7 @@ void update_cloths() {
         {
             std::lock_guard<std::mutex> plock(g_physics_lock);
             for (const auto& [c, pc] : g_physics_cache)
-                if (pc.entry >= 0 && pc.model && *(uintptr_t*)(c + kCnsModel) == pc.model) solved.push_back({ c, pc.model, pc.settings });
+                if (pc.on && pc.model && *(uintptr_t*)(c + kCnsModel) == pc.model) solved.push_back({ c, pc.model, pc.settings });
         }
         for (ClothEntry& ce : g_cloth_entries)
             for (const auto& [m, p] : g_models) {
@@ -950,9 +955,11 @@ bool hidden(uintptr_t model) {
     return it != g_models.end() && is_hidden(it->second);
 }
 
-// `chain`'s <physics> settings into `out`; false: the game solves it.
+// `chain`'s settings for our solver into `out`; false: the game solves it. On our solver when a <physics> entry names its
+// .clt and model (unless solver="false"), or the chain file says mHkSolver; the settings are the defaults, then the chain
+// file's own properties (sdk/ChainFileProps), then the entry's attributes that are present, per setting.
 bool physics_for(uintptr_t chain, chain_solver::Settings& out) {
-    if (!mod_enabled || !g_any_physics.load(std::memory_order_acquire)) return false;
+    if (!mod_enabled || (!g_any_physics.load(std::memory_order_acquire) && !chain_file_props::any_solver())) return false;
     const uintptr_t res = *(uintptr_t*)(chain + kCnsCltRes), model = *(uintptr_t*)(chain + kCnsModel);
     std::lock_guard<std::mutex> lock(g_physics_lock);
     auto it = g_physics_cache.find(chain);
@@ -964,14 +971,27 @@ bool physics_for(uintptr_t chain, chain_solver::Settings& out) {
             for (size_t e = 0; e < g_physics_entries.size(); ++e)
                 if (g_physics_entries[e].clt == clt && g_physics_entries[e].model == path) {
                     c.entry = (int)e;
-                    c.settings = g_physics_entries[e].settings;
                     break;
                 }
+            chain_file_props::Props file;
+            const bool has_file = chain_file_props::get(res, file);
+            c.on = c.entry >= 0 ? g_physics_entries[c.entry].solver : has_file && file.solver;
+            if (c.on && c.entry < 0) {
+                static std::unordered_set<uint64_t> told;   // once per (file, model)
+                if (told.insert((uint64_t)res << 32 | model).second)
+                    spdlog::info("ModelExtension: {} on {}: the hook's solver (the chain file says so)", clt, path);
+            }
+            if (c.on) {
+                chain_solver::Settings s;
+                if (has_file) chain_file_props::merge(file.mask, file.settings, s);
+                if (c.entry >= 0) chain_file_props::merge(g_physics_entries[c.entry].mask, g_physics_entries[c.entry].settings, s);
+                c.settings = s;
+            }
         }
-        if (it != g_physics_cache.end() && it->second.entry >= 0) chain_solver::forget(chain);   // its points were another file's
+        if (it != g_physics_cache.end() && it->second.on) chain_solver::forget(chain);   // its points were another file's
         it = g_physics_cache.insert_or_assign(chain, c).first;
     }
-    if (it->second.entry < 0) return false;
+    if (!it->second.on) return false;
     out = it->second.settings;
     return true;
 }
@@ -1314,6 +1334,19 @@ void parse_physics(const pugi::xml_node c, const std::string& model, const std::
         s.axis = parse_axis(axis);
         if (s.axis < 0) { spdlog::warn("ModelExtension: {}: axis \"{}\" (x, y, z with + or -)", pe.source, axis); return; }
     }
+    // the settings this entry sets (they win over the chain file's own, per setting), and solver="false"
+    {
+        using namespace chain_file_props;
+        const std::pair<const char*, uint32_t> attrs[] = {
+            { "substeps", F_SUBSTEPS }, { "iterations", F_ITERATIONS }, { "stiffness", F_STIFFNESS }, { "pin", F_PIN },
+            { "limit", F_LIMIT }, { "damping", F_DAMPING }, { "radius", F_RADIUS }, { "gravity", F_GRAVITY },
+            { "inertia", F_INERTIA }, { "inertia_move", F_INERTIA_MOVE }, { "inertia_turn", F_INERTIA_TURN },
+            { "friction", F_FRICTION }, { "damp_to", F_DAMP_TO }, { "ground", F_GROUND }, { "self", F_SELF },
+            { "backstop", F_BACKSTOP }, { "axis", F_AXIS } };
+        for (const auto& [n, f] : attrs)
+            if (c.attribute(n)) pe.mask |= f;
+        pe.solver = c.attribute("solver").as_bool(true);
+    }
     if (std::any_of(g_physics_entries.begin(), g_physics_entries.end(), [&](const PhysicsEntry& o) { return o.model == model && o.clt == pe.clt; })) {
         spdlog::warn("ModelExtension: {}: {} on {} already has a <physics>; the first listed wins", pe.source, pe.clt, model);
         return;
@@ -1528,6 +1561,10 @@ std::optional<std::string> ModelExtension::on_initialize() {
     if (!install_hook_absolute(0x42DB00, hook_chain_move, &detour_chain_move, &orig_chain_move)
         || !install_hook_absolute(0x430A00, hook_chain_joint, &detour_chain_joint, &orig_chain_joint))
         spdlog::error("ModelExtension: failed to hook cCnsChain::move / calcJoint (0x42DB00 / 0x430A00): <physics> entries do nothing");
+    // the chain files' own solver settings (mHk* properties the game skips), read as they load
+    if (!install_hook_absolute(chain_file_props::kXfsLoad, hook_xfs_load, &chain_file_props::detour_xfs_load, &chain_file_props::orig_xfs_load)
+        || !install_hook_absolute(chain_file_props::kSkipProperty, hook_skip_property, &chain_file_props::detour_skip, &chain_file_props::orig_skip))
+        spdlog::error("ModelExtension: failed to hook the XFS load / skipProperty (0x466510 / 0x8CA480): chain file settings are ignored");
     reload();
     return Mod::on_initialize();
 }

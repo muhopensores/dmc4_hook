@@ -120,5 +120,6 @@ public:
 private:
     std::unique_ptr<FunctionHook> hook_set_model, hook_model_dtor, hook_chain_dtor, hook_joint_alloc, hook_world_matrix;
     std::unique_ptr<FunctionHook> hook_chain_move, hook_chain_joint;
+    std::unique_ptr<FunctionHook> hook_xfs_load, hook_skip_property;   // the chain files' own solver settings (sdk/ChainFileProps)
     std::unique_ptr<Patch> patch_table_store;
 };
