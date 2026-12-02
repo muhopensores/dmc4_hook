@@ -7,6 +7,8 @@
 #define _USE_MATH_DEFINES
 #include <math.h>
 #include "EnemyTracker.hpp"
+#include "../sdk/TestSwitch.hpp"
+#include <spdlog/spdlog.h>
 
 // static std::unique_ptr<FunctionHook> hurtboxHook;
 // static std::unique_ptr<FunctionHook> hitbox2hook;
@@ -17,43 +19,62 @@ static bool enemyStepSphereDebug;
 
 bool VisualizeHitbox::mod_enabled2 = false; // Visualize Hurtboxes
 uintptr_t VisualizeHitbox::jmp_ret_hurtboxes = NULL;
-static std::vector<HurtboxSnapshot> hurtDataList;
 
-static std::mutex hurtDataMutex;
-static void AddHurtDataPtr(void* worldData, void* data) { 
-    auto* wd = (hurtboxPos*)(worldData); // esi cCollision
-    auto* d  = (hurtboxData*)(data); // ebx kCollPrim
-    std::lock_guard<std::mutex> lock(hurtDataMutex);
-    hurtDataList.push_back({wd->pos + d->offset, d->radius});
+// The shapes cCollisionGroup::updateAABB (0x50A7A0) placed this frame, as it places them: a sphere at mMat0 x mPos0; a
+// capsule from mMat0 x mPos0 to mMat1 x mPos1 (each end on its own joint); a sphere of an attack group (flag 1, or grab 8
+// with kind <= 1) swept from last frame's place (mOldMat0 x mPos0) to this frame's, which the game tests as a capsule.
+// Radius x mScale. Both hooks sit in that function with esi = the cCollision, ebx = its kCollPrim. Boxes (type 1) go
+// through another branch and aren't drawn.
+struct ShapeSnapshot {
+    glm::vec3 a, b;      // the centre, or a capsule's two ends (game cm)
+    float radius;
+    bool capsule;
+    bool swept;          // a sphere swept from last frame's place (the game tests it as a capsule)
+    uint32_t attr;       // the group's flags: 1 attack, 2 damage (hurt), 4 push, 8 grab, 0x20 friendly attack
+};
+static std::vector<ShapeSnapshot> g_shapes;
+static std::mutex g_shapes_mutex;
+
+static glm::vec3 xform(const MtMatrix& m, const MtVector3& p) {   // a point through an MT (row-vector) matrix
+    const float* f = reinterpret_cast<const float*>(&m);
+    return p.x * glm::vec3(f[0], f[1], f[2]) + p.y * glm::vec3(f[4], f[5], f[6]) + p.z * glm::vec3(f[8], f[9], f[10]) +
+           glm::vec3(f[12], f[13], f[14]);
 }
+
+static void record_shape(cCollision* c, bool capsule_branch) {
+    if (!c || !c->mpCollPrim) return;
+    const kCollPrim* p = c->mpCollPrim;
+    ShapeSnapshot s{};
+    s.a = xform(c->mMat0, p->mPos0);
+    s.b = s.a;
+    s.radius = p->mRadius * c->mScale;
+    s.capsule = capsule_branch;
+    s.swept = capsule_branch && p->mType == PRIM_TYPE_SPHERE;   // the capsule branch also takes the swept spheres
+    if (capsule_branch) s.b = s.swept ? xform(c->mOldMat0, p->mPos0) : xform(c->mMat1, p->mPos1);
+    s.attr = c->mpCollisionGroup ? c->mpCollisionGroup->mAttr : 0;
+    std::lock_guard<std::mutex> lock(g_shapes_mutex);
+    g_shapes.push_back(s);
+}
+static void __cdecl record_sphere(cCollision* c) { record_shape(c, false); }
+static void __cdecl record_capsule(cCollision* c) { record_shape(c, true); }
 
 bool VisualizeHitbox::mod_enabled3 = false; // Visualize JC Spheres
 
 bool VisualizeHitbox::mod_enabled4 = false; // Visualize Hitboxes 2
 
 uintptr_t VisualizeHitbox::jmp_ret_hitboxes2 = NULL;
-static std::vector<HitboxSnapshot> hitDataList;
 
-static std::mutex hitDataMutex;
-static void AddHitDataPtr(cCollision* collision /*, kCollPrim* prim*/) {
-    if (!collision) return;
-    kCollPrim* prim = collision->mpCollPrim;
-    if (!prim) return;
-    glm::mat4 worldMatrix = glm::make_mat4((float*)&collision->mMat0);
-    glm::vec3 pos0 = glm::make_vec3((float*)&prim->mPos0);
-    glm::vec3 pos1 = glm::make_vec3((float*)&prim->mPos1);
-    glm::mat4 worldPos0 = glm::translate(worldMatrix, pos0);
-    glm::mat4 worldPos1 = glm::translate(worldMatrix, pos1);
-    glm::vec3 direction = glm::vec3(worldPos1[3]) - glm::vec3(worldPos0[3]);
-    float length = glm::length(direction);
-
-    std::lock_guard<std::mutex> lock(hitDataMutex);
-    if (length > 0.001f) { // Capsule
-        float rotationY = atan2(direction.x, direction.z);
-        float rotationX = atan2(sqrt(direction.x*direction.x + direction.z*direction.z), direction.y);
-        hitDataList.push_back(HitboxSnapshot(glm::vec3(worldPos0[3]), prim->mRadius, length, rotationX, rotationY));
-    } else { // Sphere
-        hitDataList.push_back(HitboxSnapshot(glm::vec3(worldPos0[3]), prim->mRadius));
+// One shape drawn: a capsule along a -> b, else a sphere at a.
+static void draw_shape(const ShapeSnapshot& s, ImU32 color) {
+    const glm::vec3 d = s.b - s.a;
+    const float length = glm::length(d);
+    if (s.capsule && length > 0.01f) {
+        // DrawWireframeCapsule's axis is +Y turned by X then Y: these angles put it along d
+        const float rotationY = atan2(d.x, d.z);
+        const float rotationX = atan2(sqrt(d.x * d.x + d.z * d.z), d.y);
+        w2s::DrawWireframeCapsule(s.a, s.radius, length, rotationX, rotationY, 0.0f, color, 16, 1.0f);
+    } else {
+        w2s::DrawWireframeSphere(s.a, s.radius, 0.0f, color, 32, 1.0f);
     }
 }
 
@@ -257,7 +278,7 @@ void VisualizeHitbox::on_frame(fmilliseconds& dt) {
                     float length = glm::length(pos2 - pos1);
                     length = (length > 0.00001f) ? length : 0.01f;
                     Matrix4x4 worldPos1 = glm::translate(worldMatrix, pos1);
-                    Matrix4x4 worldPos2 = glm::translate(worldMatrix, pos2);
+                    Matrix4x4 worldPos2 = glm::translate(glm::make_mat4((float*)&collision->mMat1), pos2);   // its own joint
                     Vector3f direction = glm::vec3(worldPos2[3]) - glm::vec3(worldPos1[3]);
                     float rotationY = atan2(direction.x, direction.z);
                     float rotationX = atan2(sqrt(direction.z * direction.z + direction.x * direction.x), direction.y);
@@ -272,11 +293,43 @@ void VisualizeHitbox::on_frame(fmilliseconds& dt) {
         }
     }
 
-    if (mod_enabled2) { // hurtboxes
-        for (const HurtboxSnapshot& snapshot : hurtDataList) {
-                w2s::DrawWireframeSphere(snapshot.pos , snapshot.radius, 0.0f, IM_COL32(0, 0, 255, 255), 32, 1.0f);
+    if (mod_enabled2 || mod_enabled4) { // hurtboxes / hitboxes: the frame's shapes, by their group's flags
+        std::vector<ShapeSnapshot> shapes;
+        {
+            std::lock_guard<std::mutex> lock(g_shapes_mutex);
+            shapes.swap(g_shapes);
         }
-        hurtDataList.clear();
+        static const bool stats = test_switch("DMC4_HITBOX_STATS") != nullptr;   // test runs: what was captured
+        static int stats_frame = 0, n_sphere = 0, n_capsule = 0, n_swept = 0, n_attack = 0, n_hurt = 0, n_push = 0, n_grab = 0;
+        if (stats) {
+            for (const ShapeSnapshot& s : shapes) {
+                (s.swept ? n_swept : s.capsule ? n_capsule : n_sphere)++;
+                if (s.attr & 0x21) n_attack++;
+                if (s.attr & 0x2) n_hurt++;
+                if (s.attr & 0x4) n_push++;
+                if (s.attr & 0x8) n_grab++;
+            }
+            if (++stats_frame % 300 == 0) {
+                spdlog::info("VisualizeHitbox: 300 frames: {} spheres, {} capsules, {} swept spheres, "
+                             "attack {} hurt {} push {} grab {}", n_sphere, n_capsule, n_swept, n_attack, n_hurt, n_push, n_grab);
+                n_sphere = n_capsule = n_swept = n_attack = n_hurt = n_push = n_grab = 0;
+            }
+        }
+        // most body groups carry several flags (hurt + push + grab = "can be hit, pushed, grabbed"), so: an attack is a
+        // hitbox; otherwise anything that can be hit or pushed is a hurtbox; a group that only grabs (the Snatch) is a hitbox
+        for (const ShapeSnapshot& s : shapes) {
+            const bool attack = (s.attr & (0x1 | 0x20)) != 0, hurt = (s.attr & 0x2) != 0, push = (s.attr & 0x4) != 0,
+                       grab = (s.attr & 0x8) != 0;
+            if (attack) {
+                if (mod_enabled4) draw_shape(s, IM_COL32(255, 0, 0, 255));                     // attacks red
+            } else if (hurt || push) {
+                if (mod_enabled2) draw_shape(s, hurt ? IM_COL32(0, 0, 255, 255) : IM_COL32(0, 200, 0, 255));   // hurt blue, push green
+            } else if (grab) {
+                if (mod_enabled4) draw_shape(s, IM_COL32(255, 220, 0, 255));                   // grabs yellow
+            } else if (mod_enabled2) {
+                draw_shape(s, IM_COL32(160, 160, 160, 255));                                    // anything else grey
+            }
+        }
     }
 
     if (mod_enabled3) { // enemy step
@@ -297,31 +350,41 @@ void VisualizeHitbox::on_frame(fmilliseconds& dt) {
             w2s::DrawWireframeCapsule(finalPos, 1.0f, 0.0f, 0.0f, player->rotation2, 0.0f, IM_COL32(0, 255, 0, 255), 16, 1.0f);
         }
     }
-    if (mod_enabled4) { // hitboxes2
-        for (const HitboxSnapshot& snapshot : hitDataList) {
-            //if (snapshot.type == 3) {
-                //w2s::DrawWireframeCapsule(glm::vec3(snapshot.pos), snapshot.radius, snapshot.length, snapshot.rotationX, snapshot.rotationY, 0.0f, IM_COL32(255, 0, 0, 255), 16, 1.0f);
-            //} else {
-                w2s::DrawWireframeSphere(snapshot.pos, snapshot.radius, 0.0f, IM_COL32(255, 0, 0, 255), 32, 1.0f);
-            //}
-        }
-        hitDataList.clear();
-    }
 }
 
-// This is missing some, likely those in the non enemies moveline
+// cCollisionGroup::updateAABB's sphere branch (0x50AF83): esi = the cCollision. The code after it keeps using xmm1-4
+// (the shape's box), so they're kept across the call.
 naked void detour_hurtboxes(void) {
     _asm {
             pushfd
             cmp byte ptr [VisualizeHitbox::mod_enabled2], 1
+            je capture
+            cmp byte ptr [VisualizeHitbox::mod_enabled4], 1
             jne originalcode
-
+        capture:
+            sub esp, 0x80
+            movups [esp+0x0*0x10], xmm0
+            movups [esp+0x1*0x10], xmm1
+            movups [esp+0x2*0x10], xmm2
+            movups [esp+0x3*0x10], xmm3
+            movups [esp+0x4*0x10], xmm4
+            movups [esp+0x5*0x10], xmm5
+            movups [esp+0x6*0x10], xmm6
+            movups [esp+0x7*0x10], xmm7
             pushad // 0x20
-            push ebx // radius and offset
-            push esi // hitbox location
-			call AddHurtDataPtr
-			add esp,0x8
-			popad
+            push esi // cCollision
+            call record_sphere
+            add esp,0x4
+            popad
+            movups xmm7, [esp+0x7*0x10]
+            movups xmm6, [esp+0x6*0x10]
+            movups xmm5, [esp+0x5*0x10]
+            movups xmm4, [esp+0x4*0x10]
+            movups xmm3, [esp+0x3*0x10]
+            movups xmm2, [esp+0x2*0x10]
+            movups xmm1, [esp+0x1*0x10]
+            movups xmm0, [esp+0x0*0x10]
+            add esp, 0x80
 
         originalcode:
             popfd
@@ -330,12 +393,16 @@ naked void detour_hurtboxes(void) {
     }
 }
 
+// cCollisionGroup::updateAABB's capsule branch (0x50A98C, capsules and swept attack spheres): esi = the cCollision.
 // This also gets non active hitboxes, e.g. echidna has some on her all the time
 naked void detour_hitboxes2(void) {
     _asm {
             pushfd
             cmp byte ptr [VisualizeHitbox::mod_enabled4], 1
+            je capture
+            cmp byte ptr [VisualizeHitbox::mod_enabled2], 1
             jne originalcode
+        capture:
 
             sub esp, 0x80
             movups [esp+0x0*0x10], xmm0 // only xmm0 has a vec3 but only backing this up would mean i have to do more simple addition
@@ -349,8 +416,8 @@ naked void detour_hitboxes2(void) {
             pushad // 0x20
             //push ebx // kCollPrim
             push esi // cCollision
-			call AddHitDataPtr // this screws like every xmm and breaks col
-			add esp,0x4
+            call record_capsule // calls clobber the xmm registers the game keeps using: saved above
+            add esp,0x4
 			popad
             movups xmm7, [esp+0x7*0x10]
             movups xmm6, [esp+0x6*0x10]
@@ -395,11 +462,12 @@ void VisualizeHitbox::on_gui_frame(int display) {
             mod_enabled = false;
         }
         ImGui::SameLine();
-        help_marker(_("Draw hitbox outlines in red"));
+        help_marker(_("Draw attack shapes in red and grab shapes in yellow (spheres and capsules; a fast attack sphere shows "
+                      "as the capsule it sweeps between frames)"));
 
         ImGui::Checkbox(_("Visualize Hurtboxes"), &mod_enabled2);
         ImGui::SameLine();
-        help_marker(_("Draw hurtbox outlines in blue"));
+        help_marker(_("Draw the shapes that can be hit in blue and body push shapes in green (spheres and capsules)"));
 
         ImGui::Checkbox(_("Visualize Enemy Step Spheres"), &mod_enabled3);
         ImGui::SameLine();

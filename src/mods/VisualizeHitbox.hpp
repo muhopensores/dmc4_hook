@@ -25,34 +25,3 @@ private:
     std::unique_ptr<FunctionHook> hurtboxHook;
     std::unique_ptr<FunctionHook> hitbox2hook;
 };
-
-struct hurtboxData {
-    char pad_0x0[0xC];
-    float radius; // 0xC-0x10
-    glm::vec3 offset; // 0x10
-};
-struct hurtboxPos {
-    char pad_0x0[0xF0];
-    glm::vec3 pos; // 0xF0
-};
-struct HurtboxSnapshot {
-    glm::vec3 pos;
-    float radius;
-};
-
-struct HitboxSnapshot {
-    glm::vec3 pos;
-    float radius;
-    bool isCapsule  = false;
-    float length    = 0.0f;
-    float rotationX = 0.0f;
-    float rotationY = 0.0f;
-
-    // sphere
-    HitboxSnapshot(glm::vec3 p, float r)
-        : pos(p), radius(r), isCapsule(false), length(0.0f), rotationX(0.0f), rotationY(0.0f) {}
-
-    // capsule
-    HitboxSnapshot(glm::vec3 p, float r, float len, float rotX, float rotY)
-        : pos(p), radius(r), isCapsule(true), length(len), rotationX(rotX), rotationY(rotY) {}
-};
