@@ -64,7 +64,50 @@ std::optional<std::string> DebugServer::on_initialize() {
     return Mod::on_initialize();
 }
 
-void DebugServer::on_frame(fmilliseconds&) { debug_server::screenshot_present(); }
+namespace {
+// Test switch DMC4_PRESENT_STATS: Present-to-Present times (this runs in the Present hook, on the render thread), every
+// 300 presents a line with their spread and the game frames (FRAME_END) counted meanwhile; a present over 40 ms at once.
+// For stutter that the game thread's own frame clock doesn't show (2026-12-01).
+void present_stats() {
+    static const bool on = test_switch("DMC4_PRESENT_STATS") != nullptr;
+    if (!on) return;
+    static LARGE_INTEGER freq{}, last{}, start{};
+    static std::vector<float> ms;
+    static uint64_t game0 = 0;
+    LARGE_INTEGER now;
+    QueryPerformanceCounter(&now);
+    if (!freq.QuadPart) {
+        QueryPerformanceFrequency(&freq);
+        last = start = now;
+        game0 = frame_hooks::frames();
+        ms.reserve(320);
+        return;
+    }
+    const float d = static_cast<float>(static_cast<double>(now.QuadPart - last.QuadPart) * 1000.0 / static_cast<double>(freq.QuadPart));
+    last = now;
+    ms.push_back(d);
+    if (d > 40.0f)
+        spdlog::info("PresentStats: present took {:.1f} ms at {:.1f} s", d,
+                     static_cast<double>(now.QuadPart - start.QuadPart) / static_cast<double>(freq.QuadPart));
+    if (ms.size() < 300) return;
+    std::vector<float> s = ms;
+    std::sort(s.begin(), s.end());
+    const auto pct = [&](double p) { return s[(std::min)(s.size() - 1, static_cast<size_t>(p * s.size()))]; };
+    int over20 = 0, over25 = 0, under12 = 0;
+    for (const float x : s) { over20 += x > 20.0f; over25 += x > 25.0f; under12 += x < 12.0f; }
+    const uint64_t g = frame_hooks::frames();
+    spdlog::info("PresentStats: {} presents, {} game frames: median {:.2f}, p5 {:.2f}, p95 {:.2f}, p99 {:.2f}, max {:.1f} ms; "
+                 "over 20 ms {}, over 25 ms {}, under 12 ms {}", s.size(), g - game0, pct(0.5), pct(0.05), pct(0.95), pct(0.99),
+                 s.back(), over20, over25, under12);
+    game0 = g;
+    ms.clear();
+}
+} // namespace
+
+void DebugServer::on_frame(fmilliseconds&) {
+    debug_server::screenshot_present();
+    present_stats();
+}
 
 void DebugServer::on_config_load(const utility::Config& cfg) {
     server_port = cfg.get<int>("debug_server_port").value_or(13350);
