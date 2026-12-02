@@ -5389,7 +5389,10 @@ static void run_simulation_tick(sDevil4Main* main, GekkoGameEvent* event, SimCtx
     // The measured fps is frame-time smoothing, per machine, and it feeds both the clock
     // increment below and the captured timing state (timing.fps on the wire). Only the locked
     // rate may drive a lockstep clock - both machines must run the same FPS lock setting.
-    if (main->mFPSlock > 0.0f) {
+    // Lockstep only (netplay or the probe): the plain game ticks here too, and with the game's variable frame rate
+    // (config FrameRate=2: lock 120, base mFps 60) the pin made every step 120 / fps instead of 60 / fps, the game at
+    // double speed (2026-12-02).
+    if (fixed_timing_wanted() && main->mFPSlock > 0.0f) {
         main->mFps = main->mFPSlock;
     }
     const bool replaying = (event && ctx.g_replaying_window) || g_probe_replay;
