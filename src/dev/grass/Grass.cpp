@@ -10,6 +10,7 @@
 #include "../../sdk/cUnit.hpp"
 #include "../../sdk/AttackShapes.hpp"
 #include "../../sdk/FrameHooks.hpp"
+#include "../../sdk/Wind.hpp"
 #include "../debug_server/Memory.hpp"
 #include "sdk/TestSwitch.hpp"
 #include <spdlog/spdlog.h>
@@ -68,10 +69,7 @@ template <class T> void release(T*& p) {
 struct Tuning {
     float height = 2.0f;          // blade height x (2: the user, 2026-12-01, so cuts show)
     float width = 1.0f;           // blade width x
-    float wind = 0.30f;           // rad
-    float wind_dir = 35.0f;       // degrees about up, from game +x
-    float wind_speed = 260.0f;    // cm/s: the gusts' travel
-    float wavelength = 1100.0f;   // cm between gusts
+    // the wind is the shared field's (sdk/Wind, Vibed\Wind\README.md): a room with grass sets kRoomWind as its wind
     float flutter = 0.05f;        // rad
     float flutter_rate = 7.0f;    // rad/s
     float push = 1.6f;            // rad at a character's feet (the bend stops at 1.45: flattened there)
@@ -668,7 +666,11 @@ IDirect3DTexture9*           g_copy = nullptr;    // default pool: released on r
 UINT                         g_copy_w = 0, g_copy_h = 0;
 D3DFORMAT                    g_copy_fmt = D3DFMT_UNKNOWN;
 IDirect3DStateBlock9*        g_state = nullptr;   // released on reset
-std::chrono::steady_clock::time_point g_start = std::chrono::steady_clock::now();
+// A grass room's wind (the shared field's global source, so cloth with drag sways with the grass): the breeze grass had
+// before the field (0.30 rad at 35 deg, gusts 1100 cm apart travelling 260 cm/s), the bend kBendPerCms per cm/s of air.
+constexpr wind::Global kRoomWind{ 35.0f, 300.0f, 1100.0f, 260.0f };
+constexpr float kBendPerCms = 0.001f;
+bool g_set_wind = false;          // this room's wind came from its grass (calm again when a room has none)
 
 // ---- the press map (render thread): where the grass was pressed flat, standing up again over time ----
 // A 512 x 512 target over kPressSize cm of ground round player 1 (game x -> u, z -> v), moved in whole texels as he moves.
@@ -1243,8 +1245,9 @@ void draw(IDirect3DDevice9* dev) {
     g_state->Capture();
     update_press(dev);
 
-    const float time = std::chrono::duration<float>(std::chrono::steady_clock::now() - g_start).count();
-    const float yaw = g_tune.wind_dir * 3.14159265f / 180.0f;
+    const float time = wind::time();             // the wind clock: the gusts and flutter stop with the game
+    const wind::Global air = wind::global();
+    const float yaw = air.yaw * 3.14159265f / 180.0f;
     float push[kMaxPush][4];
     int push_count = 0;
     {
@@ -1253,8 +1256,8 @@ void draw(IDirect3DDevice9* dev) {
         push_count = g_push_count;
     }
     const float c4[4] = { eye[0], eye[1], eye[2], time };
-    const float c5[4] = { std::cos(yaw), std::sin(yaw), g_tune.wind, 1.0f };
-    const float c6[4] = { g_tune.wavelength, g_tune.wind_speed, g_tune.flutter, g_tune.flutter_rate };
+    const float c5[4] = { std::cos(yaw), std::sin(yaw), air.speed * kBendPerCms, 1.0f };
+    const float c6[4] = { air.wavelength, air.travel, g_tune.flutter, g_tune.flutter_rate };
     const float c7[4] = { g_tune.fade_begin, g_tune.fade_end, g_tune.height, g_tune.width };
     const float c12[4] = { g_tune.push, 60.0f, 1.45f, g_tune.lean };
     const float c13[4] = { g_colour_dark[0], g_colour_dark[1], g_colour_dark[2], 0.0f };
@@ -1390,6 +1393,13 @@ void Grass::on_frame(fmilliseconds& dt) {
         if (room_no >= 0) {
             if (f->error.empty())
                 spdlog::info("Grass: {}: {} blades in {} clusters", f->path, f->vcount / 8, f->clusters.size());
+            // the room's wind: its grass's breeze, else calm (only undoing what grass set)
+            if (f->error.empty()) {
+                wind::set_global(kRoomWind);
+                g_set_wind = true;
+                spdlog::info("Grass: the room's wind: {:.0f} cm/s toward {:.0f} deg (shared with cloth)", kRoomWind.speed, kRoomWind.yaw);
+            }
+            else if (g_set_wind) { wind::Global calm = wind::global(); calm.speed = 0.0f; wind::set_global(calm); g_set_wind = false; }
             else if (f->error != "no file")
                 spdlog::error("Grass: {}: {}", f->path, f->error);
         }
@@ -1505,8 +1515,15 @@ void Grass::on_gui_frame(int display) {
     }
     ImGui::SliderFloat(_("Height"), &g_tune.height, 0.2f, 3.0f, "%.2f x");
     ImGui::SliderFloat(_("Width"), &g_tune.width, 0.2f, 3.0f, "%.2f x");
-    ImGui::SliderFloat(_("Wind"), &g_tune.wind, 0.0f, 1.2f, "%.2f");
-    ImGui::SliderFloat(_("Wind direction"), &g_tune.wind_dir, -180.0f, 180.0f, "%.0f deg");
+    {
+        wind::Global air = wind::global();
+        bool changed = ImGui::SliderFloat(_("Wind"), &air.speed, 0.0f, 1200.0f, "%.0f cm/s");
+        ImGui::SameLine();
+        help_marker(_("The room's wind, shared with cloth (chains with drag sway in it too). A room with grass starts with "
+                      "a light breeze."));
+        changed |= ImGui::SliderFloat(_("Wind direction"), &air.yaw, -180.0f, 180.0f, "%.0f deg");
+        if (changed) wind::set_global(air);
+    }
     ImGui::SliderFloat(_("Push by characters"), &g_tune.push, 0.0f, 2.5f, "%.2f");
     ImGui::Checkbox(_("Enemies push it too"), &g_tune.enemies);
     ImGui::Checkbox(_("Combat flattens the grass"), &g_tune.press);
