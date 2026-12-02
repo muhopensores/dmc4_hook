@@ -5,6 +5,7 @@
 #include "../../sdk/ChainFileProps.hpp"
 #include "../../sdk/ChainLink.hpp"
 #include "../../sdk/ChainSolver.hpp"
+#include "../../sdk/Wind.hpp"
 #include "../../sdk/ModelAttach.hpp"
 #include "../../sdk/ModelCns.hpp"
 #include "../../sdk/ModelShape.hpp"
@@ -749,13 +750,22 @@ void frame() {
     update_links();
     update_cloths();
     chain_solver::frame_tick();
+    wind::tick();
+    static const bool test_wind = [] {          // test runs: DMC4_TEST_WIND="<cm/s> [degrees]"
+        const char* e = std::getenv("DMC4_TEST_WIND");
+        if (!e) return false;
+        wind::Global w = wind::global();
+        if (std::sscanf(e, "%f %f", &w.speed, &w.yaw) >= 1) wind::set_global(w);
+        return true;
+    }();
+    (void)test_wind;
     static const bool log_stats = std::getenv("DMC4_CHAIN_STATS") != nullptr;   // test runs: the solver's cost in the log
     if (log_stats && g_frame % 300 == 0) {
         const chain_solver::Stats s = chain_solver::stats();
         if (s.chains) spdlog::info("ChainSolver: {:.3f} ms a frame (worst {:.3f}): prepare {:.3f}, gather {:.3f}, solve {:.3f}, output {:.3f}; {:.1f} sets, {:.1f} tendrils, {:.0f} tendril substeps; "
-                                   "farthest beyond a max distance {:.2f} cm; other chains {:.0f} segments ({:.0f} on other models), {:.1f} pushes a frame ({:.0f} since the start)",
+                                   "farthest beyond a max distance {:.2f} cm; other chains {:.0f} segments ({:.0f} on other models), {:.1f} pushes a frame ({:.0f} since the start); mean offset from the animation {:.2f} {:.2f} {:.2f} cm",
                                    s.frame_ms, s.peak_ms, s.prepare_ms, s.gather_ms, s.solve_ms, s.output_ms, s.solves, s.tendrils, s.steps,
-                                   s.max_off, s.other_segs, s.other_model_segs, s.other_pushes, s.pushes_ever);
+                                   s.max_off, s.other_segs, s.other_model_segs, s.other_pushes, s.pushes_ever, s.offset[0], s.offset[1], s.offset[2]);
     }
     if (++g_frame % kCheckEvery != 0) return;
     for (Spawned& s : g_spawned) if (chain_exists(s)) resolve_collision(s);
@@ -1349,9 +1359,9 @@ bool parse_curve(const pugi::xml_node c, const char* name, chain_solver::Curve& 
 }
 
 // <physics clt= [substeps=] [iterations=] [stiffness=] [pin=] [inertia=] [inertia_move=] [inertia_turn=] [limit=]
-// [friction=] [damping=] [damp_to=] [radius=] [gravity=] [ground=] [self=] [backstop=] [axis=] [max_distance=] [others=]/>;
-// stiffness, pin, limit, damping, radius, gravity and max_distance may be lists (chain_solver.md V2.2); damp_to = animation
-// (default) or world (V2.5); max_distance V2.8, others V2.9
+// [friction=] [damping=] [damp_to=] [radius=] [gravity=] [ground=] [self=] [backstop=] [axis=] [max_distance=] [others=]
+// [drag=]/>; stiffness, pin, limit, damping, radius, gravity, max_distance and drag may be lists (chain_solver.md V2.2);
+// damp_to = animation (default) or world (V2.5); max_distance V2.8, others V2.9, drag V2.10
 void parse_physics(const pugi::xml_node c, const std::string& model, const std::string& file) {
     PhysicsEntry pe;
     pe.model = model;
@@ -1364,7 +1374,8 @@ void parse_physics(const pugi::xml_node c, const std::string& model, const std::
     if (!parse_curve(c, "stiffness", s.stiffness, 0.0f, 1.0f, pe.source) || !parse_curve(c, "pin", s.pin, 0.0f, 1.0f, pe.source)
         || !parse_curve(c, "limit", s.limit, 0.0f, 180.0f, pe.source) || !parse_curve(c, "damping", s.damping, 0.0f, 1.0f, pe.source)
         || !parse_curve(c, "radius", s.radius, 0.0f, 1000.0f, pe.source) || !parse_curve(c, "gravity", s.gravity, -100.0f, 100.0f, pe.source)
-        || !parse_curve(c, "max_distance", s.max_distance, 0.0f, 1000.0f, pe.source))
+        || !parse_curve(c, "max_distance", s.max_distance, 0.0f, 1000.0f, pe.source)
+        || !parse_curve(c, "drag", s.drag, 0.0f, 1.0f, pe.source))
         return;
     if (c.attribute("inertia")) s.inertia = std::clamp(c.attribute("inertia").as_float(1.0f), 0.0f, 1.0f);
     if (c.attribute("inertia_move")) s.inertia_move = std::clamp(c.attribute("inertia_move").as_float(1.0f), 0.0f, 1.0f);
@@ -1392,7 +1403,8 @@ void parse_physics(const pugi::xml_node c, const std::string& model, const std::
             { "limit", F_LIMIT }, { "damping", F_DAMPING }, { "radius", F_RADIUS }, { "gravity", F_GRAVITY },
             { "inertia", F_INERTIA }, { "inertia_move", F_INERTIA_MOVE }, { "inertia_turn", F_INERTIA_TURN },
             { "friction", F_FRICTION }, { "damp_to", F_DAMP_TO }, { "ground", F_GROUND }, { "self", F_SELF },
-            { "backstop", F_BACKSTOP }, { "axis", F_AXIS }, { "max_distance", F_MAX_DISTANCE }, { "others", F_OTHERS } };
+            { "backstop", F_BACKSTOP }, { "axis", F_AXIS }, { "max_distance", F_MAX_DISTANCE }, { "others", F_OTHERS },
+            { "drag", F_DRAG } };
         for (const auto& [n, f] : attrs)
             if (c.attribute(n)) pe.mask |= f;
         pe.solver = c.attribute("solver").as_bool(true);
@@ -1727,6 +1739,9 @@ void draw_chain_tuner() {
     field(edit_curve(_("Max distance"), s.max_distance, 0.0f, 1000.0f, 0.1f, false,
                      _("cm: each point stays within this distance of its animated place (a skirt can't fly up through the "
                        "body). 0 = no limit.")), F_MAX_DISTANCE);
+    field(edit_curve(_("Drag"), s.drag, 0.0f, 1.0f, 0.005f, false,
+                     _("0-1 per frame: how much of its speed across the cloth a point gives up to the air's (the wind, or "
+                       "still air). A sheet's panels billow when it moves face-on and its edges cut through; 0 = off.")), F_DRAG);
     field(edit_auto_float(_("Inertia"), s.inertia,
                           _("0-1: how much of the model's motion the chain lags behind. Auto = 1, or 0 with a Local flag in the file.")), F_INERTIA);
     field(edit_auto_float(_("Inertia move"), s.inertia_move, _("The same for the model's travel only. Auto = Inertia.")), F_INERTIA_MOVE);
@@ -1987,6 +2002,22 @@ void ModelExtension::on_gui_frame(int display) {
                                   cs.frame_ms, cs.peak_ms, cs.tendrils, cs.steps);
                 ImGui::BulletText(_("  prepare %.3f, collision gather %.3f, substeps %.3f, output %.3f ms"),
                                   cs.prepare_ms, cs.gather_ms, cs.solve_ms, cs.output_ms);
+            }
+            {   // the shared wind (sdk/Wind): no room sets one yet, so it's calm unless tried here
+                wind::Global w = wind::global();
+                bool changed = false;
+                ImGui::SetNextItemWidth(150.0f);
+                changed |= ImGui::SliderFloat(_("Test wind"), &w.speed, 0.0f, 2000.0f, "%.0f cm/s");
+                ImGui::SameLine();
+                help_marker(_("The air's speed at a gust's peak, for trying chains' drag (and later grass, effects) in a "
+                              "wind. Rooms have none of their own yet: 0 = still air."));
+                ImGui::SetNextItemWidth(150.0f);
+                changed |= ImGui::SliderFloat(_("Wind direction##test_wind"), &w.yaw, -180.0f, 180.0f, "%.0f deg");
+                ImGui::SetNextItemWidth(150.0f);
+                changed |= ImGui::SliderFloat(_("Gust spacing##test_wind"), &w.wavelength, 100.0f, 5000.0f, "%.0f cm");
+                ImGui::SetNextItemWidth(150.0f);
+                changed |= ImGui::SliderFloat(_("Gust travel##test_wind"), &w.travel, 0.0f, 2000.0f, "%.0f cm/s");
+                if (changed) wind::set_global(w);
             }
             if (ImGui::Button(_("Record physics state"))) chain_solver::request_dump(kPhysicsDumpPath, g_record_frames);
             ImGui::SameLine();

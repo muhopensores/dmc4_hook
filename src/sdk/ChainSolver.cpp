@@ -1,5 +1,6 @@
 #include "ChainSolver.hpp"
 #include "Collision.hpp"
+#include "Wind.hpp"
 #include <glm/glm.hpp>
 #include <glm/gtc/quaternion.hpp>
 #include <algorithm>
@@ -197,6 +198,9 @@ struct Acc {
 };
 Acc g_acc;
 std::atomic<int64_t> g_pushes_ever{ 0 };        // other-chain pushes since the start (the stats)
+std::mutex g_offset_lock;                       // the stats: the points' offset from their animated places, summed
+glm::dvec3 g_offset_sum{ 0.0 };
+int64_t g_offset_n = 0;
 struct Window { double total = 0, prepare = 0, gather = 0, solve = 0, output = 0, peak = 0, solves = 0, tendrils = 0, steps = 0,
                 max_off = 0, other_segs = 0, other_model_segs = 0, other_pushes = 0; int frames = 0; };
 Window g_window;
@@ -325,6 +329,11 @@ struct Tendril {
     uintptr_t character = 0;                    // the top of the model's parent chain (V2.9)
     float maxd[kSlots + 1];                     // max distance per node, <= 0 = none (V2.8)
     bool limited = false;                       // any node has one
+    // air drag (V2.10): per node the rate, its per-substep share, the air's velocity (cm a frame, once a solve), and for a
+    // sheet member the direction across the sheet at the node (set by solve_set each substep; zero = no sheet there)
+    float drag_rate[kSlots + 1], drag_h[kSlots + 1];
+    bool has_drag = false;
+    glm::vec3 air_v[kSlots + 1], across[kSlots + 1];
     // bounding spheres (centre, radius with the shape's own radius), for skipping pairs that can't touch: a segment and a
     // shape whose spheres are apart can't overlap, so the skipped tests are exactly the ones that would find nothing
     std::vector<glm::vec4> shape_bounds, other_bounds;
@@ -483,12 +492,17 @@ struct Tendril {
             grav[k] = s.gravity.at(u);
             maxd[k] = s.max_distance.at(u);
             limited |= k > root && maxd[k] > 0.0f;
+            drag_rate[k] = std::clamp(s.drag.at(u), 0.0f, 1.0f);
+            has_drag |= k > root && drag_rate[k] > 0.0f;
+            across[k] = glm::vec3(0.0f);
         }
         return true;
     }
 
     // Before the substeps: the shapes, the ground under each point, the other tendrils' segments (self).
     void gather() {
+        if (has_drag)                           // the air at each point, once a solve (it changes slowly), cm a frame
+            for (int k = root + 1; k <= tail; ++k) air_v[k] = wind::air(x[k]) * (1.0f / 60.0f);
         shapes_to.clear();
         gather_shapes(chain, shapes_to);
         shapes_from = shapes_to;
@@ -593,7 +607,10 @@ struct Tendril {
             shape_bounds[i] = glm::vec4((shapes[i].a + shapes[i].b) * 0.5f, 0.5f * glm::length(shapes[i].b - shapes[i].a) + shapes[i].r);
         }
         if (keep_h_for != h) {
-            for (int k = root + 1; k <= tail; ++k) keep_h[k] = std::pow(keep[k], h);
+            for (int k = root + 1; k <= tail; ++k) {
+                keep_h[k] = std::pow(keep[k], h);
+                drag_h[k] = rate_per(drag_rate[k], h);
+            }
             keep_h_for = h;
         }
         old[root] = x[root];                    // where the root was (the shape step's side, V2.4)
@@ -615,6 +632,23 @@ struct Tendril {
             const glm::vec3 va = s.damp_world ? glm::vec3(0.0f) : (at_[k] - before[k]) / h;
             v[k] = va + (v[k] - va) * keep_h[k];
             v[k] += (g * grav[k] + wind) * h;
+            if (has_drag && drag_rate[k] > 0.0f) {
+                // air drag (V2.10): the speed relative to the air, across the cloth only, given up by drag_h; a sheet's
+                // across the surface's normal, a lone tendril's across its own direction (edges cut through the air)
+                const glm::vec3 r = air_v[k] - v[k];
+                const glm::vec3 along = x[std::min(k + 1, tail)] - x[k - 1];
+                const glm::vec3 n = glm::cross(along, across[k]);
+                const float nn = glm::dot(n, n);
+                glm::vec3 rn;
+                if (nn > 1e-8f) {
+                    const glm::vec3 u = n / std::sqrt(nn);
+                    rn = u * glm::dot(r, u);
+                } else {
+                    const glm::vec3 t = safe_normalize(along, glm::vec3(0.0f, -1.0f, 0.0f));
+                    rn = r - t * glm::dot(r, t);
+                }
+                v[k] += rn * drag_h[k];
+            }
             old[k] = x[k];
             x[k] += v[k] * h;
             touched[k] = false;
@@ -840,6 +874,11 @@ struct Tendril {
             for (int k = root + 1; k <= tail; ++k)
                 if (maxd[k] > 0.0f) off = std::max(off, (int)((glm::length(x[k] - a[k]) - maxd[k]) * 100.0f));
             for (int cur = g_acc.max_off.load(); off > cur && !g_acc.max_off.compare_exchange_weak(cur, off);) {}
+            glm::dvec3 sum(0.0);
+            for (int k = root + 1; k <= tail; ++k) sum += glm::dvec3(x[k] - a[k]);
+            std::lock_guard<std::mutex> ol(g_offset_lock);
+            g_offset_sum += sum;
+            g_offset_n += tail - root;
             p.frame = g_frame_no.load(std::memory_order_relaxed);
             p.points.assign(x + root, x + tail + 1);
             p.radii.assign(rad + root, rad + tail + 1);
@@ -915,7 +954,8 @@ void dump_set(const std::vector<Tendril>& before, const std::vector<Tendril>& af
         key("inertia_turn"); num(s.inertia_turn); o += ","; key("friction"); num(s.friction); o += ",";
         key("ground"); flag(s.ground); o += ","; key("self"); flag(s.self); o += ","; key("backstop"); flag(s.backstop); o += ",";
         key("damp_world"); flag(s.damp_world); o += ","; key("axis"); o += std::to_string(s.axis); o += ",";
-        key("max_distance"); curve(s.max_distance); o += ","; key("others"); flag(s.others); o += "},\n   ";
+        key("max_distance"); curve(s.max_distance); o += ","; key("others"); flag(s.others); o += ",";
+        key("drag"); curve(s.drag); o += "},\n   ";
         key("chain_values"); o += "{";
         key("g"); vec(t.g); o += ","; key("wind"); vec(t.wind); o += ","; key("max_speed"); num(t.max_speed); o += ",";
         key("floor_level"); num(t.floor_level); o += ","; key("blend"); num(at<float>(c, kBlend)); o += ",";
@@ -1049,6 +1089,22 @@ void solve_set(std::vector<Tendril>& set, const Cloth* cloth, float T) {
             }
         }
         for (int step = 1; step <= steps; ++step) {
+            if (cloth && set.size() > 1) {      // air drag: the direction across the sheet at each node (V2.10)
+                const int n = (int)set.size();
+                for (int i = 0; i < n; ++i) {
+                    Tendril& t = set[i];
+                    if (!t.has_drag) continue;
+                    const int prev = i > 0 ? i - 1 : (cloth->closed && n > 2 ? n - 1 : -1);
+                    const int next = i + 1 < n ? i + 1 : (cloth->closed && n > 2 ? 0 : -1);
+                    for (int d = 1; d <= t.nodes(); ++d) {
+                        const int k = t.root + d;
+                        const bool hp = prev >= 0 && d <= set[prev].nodes(), hn = next >= 0 && d <= set[next].nodes();
+                        const glm::vec3 a = hp ? set[prev].x[set[prev].root + d] : t.x[k];
+                        const glm::vec3 b = hn ? set[next].x[set[next].root + d] : t.x[k];
+                        t.across[k] = hp || hn ? b - a : glm::vec3(0.0f);
+                    }
+                }
+            }
             for (Tendril& t : set) t.begin_substep(h, (float)step / steps);
             for (Link& l : links) l.lam = 0.0f;
             for (int it = 0; it < iterations; ++it) {
@@ -1304,6 +1360,13 @@ void frame_tick() {
     g_second.other_model_segs = (float)(w.other_model_segs / n);
     g_second.other_pushes = (float)(w.other_pushes / n);
     g_second.pushes_ever = (double)g_pushes_ever.load();
+    {
+        std::lock_guard<std::mutex> ol(g_offset_lock);
+        const glm::vec3 m = g_offset_n ? glm::vec3(g_offset_sum / (double)g_offset_n) : glm::vec3(0.0f);
+        g_second.offset[0] = m.x; g_second.offset[1] = m.y; g_second.offset[2] = m.z;
+        g_offset_sum = glm::dvec3(0.0);
+        g_offset_n = 0;
+    }
     w = Window{};
 }
 

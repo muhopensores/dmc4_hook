@@ -552,6 +552,8 @@ set(SDK_SRC
     sdk/ChainFileProps.cpp
     sdk/ChainSolver.hpp
     sdk/ChainSolver.cpp
+    sdk/Wind.hpp
+    sdk/Wind.cpp
     sdk/ModelAttach.hpp
     sdk/ModelAttach.cpp
     sdk/ModelCns.hpp

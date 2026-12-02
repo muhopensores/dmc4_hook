@@ -59,6 +59,7 @@ struct Settings {
     int axis = -1;              // the axis aimed down the chain, 0-5 = +x +y +z -x -y -z; -1 = the .clt's mDir
     Curve max_distance = 0.0f;  // cm: each point stays within it of its animated place; <= 0 = no limit there (V2.8)
     bool others = false;        // the tendrils collide with the other chains on this solver on the same character (V2.9)
+    Curve drag = 0.0f;          // 0-1 per frame: speed across the cloth given up to the air's (sdk/Wind), V2.10
 };
 
 // A <cloth> sheet: tendrils of chains on one model (each on this solver), in order across the sheet, solved together and
@@ -98,6 +99,7 @@ struct Stats {
     float other_segs = 0.0f, other_model_segs = 0.0f, other_pushes = 0.0f;   // a frame: other chains' segments gathered
                                 // (those on other models), pushes from them (V2.9)
     double pushes_ever = 0.0;   // other-chain pushes since the game started
+    float offset[3] = {};       // cm: the solved points' mean offset from their animated places over the second
 };
 Stats stats();
 // Once a frame (main thread): closes the frame's solve totals; every 60 frames they become stats()'s second.
