@@ -6,7 +6,6 @@
 #include <atomic>
 #include <cstring>
 #include <fstream>
-#include <sstream>
 #include <string>
 
 namespace renderer_switch {
@@ -103,7 +102,10 @@ bool patch_module_import(HMODULE m, const char* dll, const char* fn, void* repl,
     return false;
 }
 
-// DXVK's window procedure kept off the game window (above). False when its imports weren't found.
+// DXVK's window procedure kept off the game window (above). False when its imports weren't found. This is also what
+// keeps fullscreen -> windowed from losing the GPU device: graphics pipeline libraries off had stopped that before
+// (7 of 7 hangs with them on), at the cost of a hitch whenever a new effect first drew; with this filter they stay on
+// (7 of 7 round trips fine, 2026-12-02, Vibed\DXVK\README.md).
 bool keep_dxvk_off_window(HMODULE m) {
     auto* base = reinterpret_cast<uint8_t*>(m);
     auto* nt = reinterpret_cast<IMAGE_NT_HEADERS*>(base + reinterpret_cast<IMAGE_DOS_HEADER*>(base)->e_lfanew);
@@ -116,22 +118,6 @@ bool keep_dxvk_off_window(HMODULE m) {
     if (ok_a) g_set_long_a = reinterpret_cast<decltype(g_set_long_a)>(a);
     if (ok_w) g_set_long_w = reinterpret_cast<decltype(g_set_long_w)>(w);
     return ok_a && ok_w;
-}
-
-// DXVK options this game needs, through DXVK_CONFIG (read after dxvk.conf, so it wins): graphics pipeline libraries off,
-// else switching fullscreen -> windowed lost the GPU device and hung the game, without dmc4_hook too (DXVK 3.1.1 on the
-// user's NVIDIA driver, 2026-12-02, Vibed\DXVK\README.md). Left alone when the game folder's dxvk.conf sets it, so a
-// deliberate choice there stands.
-void dxvk_defaults(const std::wstring& dir) {
-    std::ifstream conf(dir + L"dxvk.conf");
-    std::stringstream text;
-    text << conf.rdbuf();
-    if (text.str().find("enableGraphicsPipelineLibrary") != std::string::npos) return;
-    char old[4096] = {};
-    const DWORD n = GetEnvironmentVariableA("DXVK_CONFIG", old, sizeof old);
-    std::string value = n && n < sizeof old ? std::string(old) + "; " : std::string();
-    value += "dxvk.enableGraphicsPipelineLibrary = False";
-    SetEnvironmentVariableA("DXVK_CONFIG", value.c_str());
 }
 
 // The machine a DLL is built for (IMAGE_FILE_MACHINE_*), 0 when it can't be read.
@@ -231,7 +217,6 @@ void install_early() {
         g_fell_back = true;
         return;
     }
-    if (g_chosen == Kind::dxvk) dxvk_defaults(dir);
     // (startup_proc runs from the game's entry point, outside the loader lock: loading a DLL is fine here)
     const HMODULE m = LoadLibraryW(path.c_str());
     FARPROC create = m ? GetProcAddress(m, "Direct3DCreate9") : nullptr;

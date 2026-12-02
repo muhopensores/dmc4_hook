@@ -17,7 +17,8 @@ struct IDirect3DBaseTexture9;
 //     is 1 at the silhouette and 2 face-on). FresnelFactor f = 1 / ((1 + reach)^5 - 1) and FresnelBias -f give weight 1
 //     at the silhouette, 0 from cos = reach inward.
 //   - Materials without the specular term (NONE / MIRROR / POWMAP) take their SPECULAR_STANDARD twin through the key
-//     (+0x10, decoded at every draw; skinned materials only).
+//     (+0x10, decoded at every draw; skinned materials only), and skinned ones its unlit (LIGHTING_NONE) twin where the
+//     technique has it: same term, no lights, and the shader the game made (cel shading replaces the lit ones).
 //   - Clear inside: the albedo is a black texture, so diffuse and ambient add nothing; additive blending makes black
 //     invisible. The colour is the environment cube's: a 1x1 cube of the look's colour. The mask is white unless kept.
 //   - The textures are Direct3D textures made on the render thread behind copies of the game's system textures'
@@ -69,7 +70,8 @@ struct Cube {
 
 void build_render_state(uintptr_t mat);
 bool is_standard(uintptr_t mat);
-uint32_t glow_key(uint32_t key);
+uint32_t glow_key(uintptr_t mat, uint32_t key);
+bool has_permutation(uintptr_t mat, uint32_t key);
 
 // A material as it was before a look was put on it.
 struct Saved { uintptr_t mat; uint32_t flags, state_key; uintptr_t base, mask, env; float alpha, diffuse_w, color2_w; float fresnel[4]; };

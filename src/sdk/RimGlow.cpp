@@ -13,6 +13,7 @@ template <class T> inline T& at(uintptr_t base, uintptr_t off) { return *reinter
 constexpr uintptr_t fn_buildRenderState  = 0x00A61D00;   // cMaterial::buildRenderState(this@ecx): mRenderState0 / 1 from mFlags
 constexpr uintptr_t kMaterialStandardDTI = 0x00EAE1E4;   // cMaterialStandard::DTI
 constexpr uintptr_t kShader              = 0x00E55700;   // sShader::mpInstance
+constexpr uintptr_t kTechniques          = 0x4838;       // sShader: mpTechnique[], by the material's technique slot (+0x0C)
 constexpr uintptr_t kSysTextures         = 0x6868;       // sShader::mpSysTexture[6]: 0 NullWhite, 1 NullBlack, 2 NullNormal_NM, 3 DefaultCube_CM
 
 FakeTexture g_black, g_white;
@@ -130,11 +131,37 @@ bool is_standard(uintptr_t mat) {
 // static twins read one UV set more than the mesh may have. RIM (4) takes its twin too, whatever the skin: Albam's PBR
 // materials are RIM keys whose pixel shaders PbrMaterials replaces, and every RIM key's twin has the same vertex shader and
 // registers (Vibed\PBR\README.md).
-uint32_t glow_key(uint32_t key) {
+//
+// Then, skinned, the unlit twin (lighting 0 = LIGHTING_NONE) when the technique has it: its pixel shader has the same
+// environment / fresnel term without the lights (the albedo is black, so only their highlights go, which SpecularPow 200
+// already shrinks to points), and nothing replaces the unlit shaders: cel shading routes every lit skinned key to its own
+// pixel shader, which has no environment term, and the copies went dim with it on (2026-12-03).
+uint32_t glow_key(uintptr_t mat, uint32_t key) {
     const uint32_t specular = key / 140 % 5, skin = key % 7;
-    if (specular == 4) return key - 140 * 3;
-    if (specular == 1 || skin == 0) return key;
-    return key - 140 * specular + 140;
+    uint32_t k = key;
+    if (specular == 4) k = key - 140 * 3;
+    else if (specular != 1 && skin != 0) k = key - 140 * specular + 140;
+    const uint32_t lighting = k / 7 % 5;
+    if (skin == 0 || lighting == 0) return k;
+    const uint32_t unlit = k - 7 * lighting;
+    if (has_permutation(mat, unlit)) return unlit;
+    static int logged = 0;
+    if (logged < 8) {
+        ++logged;
+        spdlog::info("RimGlow: no unlit permutation for key {} (stays lit: cel shading takes it over)", k);
+    }
+    return k;
+}
+
+// `key` has a compiled pixel shader in the material's technique (its permutation table, as Cel / decodeStateKey read it)
+bool has_permutation(uintptr_t mat, uint32_t key) {
+    const uintptr_t shader = at<uintptr_t>(kShader, 0);
+    const uint32_t slot = at<uint32_t>(mat, 0x0C);
+    if (!shader || slot > 255) return false;
+    const uintptr_t tech = at<uintptr_t>(shader, kTechniques + 4 * slot);
+    const uint32_t* info = tech ? at<const uint32_t*>(tech, 0x10) : nullptr;
+    if (!info || !info[6] || key >= info[2]) return false;
+    return (reinterpret_cast<const uint32_t*>(info[6])[key] & 0xFFFF) < info[3];   // [2] permutations, [3] pixel shaders, [6] table
 }
 
 Saved save(uintptr_t mat) {
@@ -171,7 +198,7 @@ void put_look(const Saved& v, bool glow, Cube* cube, bool keep_mask, bool throug
     if (through_walls) f |= ZTHROUGH;
     if (glow && cube) {
         f = (f & ~(MODE_MASK | ALPHA_REF_MASK | BLEND_PICK_MASK)) | MODE_TRANSPARENT | BLEND_ADDITIVE;
-        at<uint32_t>(mat, mStateKey) = glow_key(v.state_key);
+        at<uint32_t>(mat, mStateKey) = glow_key(mat, v.state_key);
         at<uintptr_t>(mat, mpBaseTex) = black();
         if (!keep_mask) at<uintptr_t>(mat, mpMaskTex) = white();
         at<uintptr_t>(mat, mpEnvTex) = cube->ptr();
