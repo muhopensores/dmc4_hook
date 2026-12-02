@@ -19,6 +19,12 @@ HMODULE     d3d9_module();     // the d3d9.dll the game's Direct3DCreate9 comes 
 Kind        running();         // what this run draws with
 bool        decided();         // the choice was applied (false: a d3d9.dll in the game folder is in use)
 const char* name(Kind k);
+// The game window's WM_NCCALCSIZE answered with 0 (no frame) now: DXVK runs and the game is fullscreen. DXVK's own window
+// procedure did this, and it's kept off the window (RendererSwitch.cpp), so dmc4_hook's message hook does it instead.
+bool        borderless_now();
+// When borderless_now: has Windows ask the window's frame again (SWP_FRAMECHANGED), so the answer above applies to a
+// window set up before the message hook existed, and after each reset.
+void        refresh_frame(HWND wnd);
 
 } // namespace renderer_switch
 

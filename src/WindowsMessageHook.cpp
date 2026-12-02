@@ -5,6 +5,7 @@
 
 #include "WindowsMessageHook.hpp"
 #include "mods/BackgroundRendering.hpp" // laziness
+#include "dev/renderer/RendererSwitch.hpp"
 
 using namespace std;
 
@@ -33,6 +34,9 @@ LRESULT WINAPI window_proc(HWND wnd, UINT message, WPARAM w_param, LPARAM l_para
     auto bg_hook_result = background_rendering::on_message_wnd_proc_return(wnd, message, w_param, l_param);
     if (bg_hook_result != 0xDEADBEEF) { return bg_hook_result; }
 
+    // fullscreen on DXVK: no frame (DXVK's own window procedure did this; it's kept off the window, RendererSwitch.cpp)
+    if (message == WM_NCCALCSIZE && w_param && renderer_switch::borderless_now()) return 0;
+
     // Call the original message procedure.
     return CallWindowProc(g_windows_message_hook->get_original(), wnd, message, w_param, l_param);
 }
@@ -50,6 +54,7 @@ WindowsMessageHook::WindowsMessageHook(HWND wnd)
 
     // Set it to our "hook" procedure.
     SetWindowLongPtr(m_wnd, GWLP_WNDPROC, (LONG_PTR)&window_proc);
+    renderer_switch::refresh_frame(m_wnd);   // fullscreen on DXVK: the frame asked again, now that the hook answers it
 
     spdlog::info("Hooked Windows message handler");
 }

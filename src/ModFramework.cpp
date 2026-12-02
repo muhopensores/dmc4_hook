@@ -11,6 +11,7 @@
 
 // ours with XInput removed
 #include "fw-imgui/imgui_impl_win32.h"
+#include "dev/renderer/RendererSwitch.hpp"
 #include "fw-imgui/imgui_impl_dx9.h"
 #include "D3D9Hook.hpp"
 #include "XInputHook.hpp"
@@ -260,6 +261,7 @@ void ModFramework::on_reset() {
 
 void ModFramework::on_after_reset() {
     spdlog::info("After reset");
+    renderer_switch::refresh_frame(m_wnd);   // fullscreen on DXVK: no frame (WindowsMessageHook.cpp)
     if (m_initialized) { return; }
     const auto& mods = m_mods->get_mods();
     for (const auto& mod: mods) {
