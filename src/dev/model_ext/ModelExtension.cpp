@@ -164,11 +164,22 @@ struct PhysicsCache {
     uintptr_t res, model;
     int entry;                                  // the <physics> entry, -1: none
     chain_solver::Settings settings;
-    bool on = false;                            // on our solver (the entry, or the chain file's mHkSolver)
+    bool on = false;                            // on our solver (the tuner, the entry, or the chain file's mHkSolver)
+    uint32_t gen = 0;                           // chain_file_props::generation() it was worked out at
+    std::string clt, path;                      // its chain file and model (normalized), for the tuner
+    chain_solver::Settings base;                // the settings without the tuner's (defaults, file, entry)
+    uint32_t base_mask = 0;                     // the settings the file and the entry set
+    bool base_on = false;                       // on our solver without the tuner
 };
 std::mutex g_physics_lock;
 std::unordered_map<uintptr_t, PhysicsCache> g_physics_cache;
 std::atomic<bool> g_any_physics{ false };
+// The chain tuner (GUI, Physics node): while it's open every chain is cached, so it can list them; its edits are
+// chain_file_props live settings on the chosen chain file (rCnsChain resource).
+std::atomic<bool> g_tuner_open{ false };
+uintptr_t g_tuner_res = 0;                      // the chain file being tuned (GUI thread)
+chain_file_props::Props g_tuner;                // its settings as the tuner shows them
+std::string g_tuner_status;
 // <cloth roots= [closed=] [stretch=] [shear=] [bend=]/> inside a <model>: tendrils of the model's chains on our solver, in
 // order across a sheet, solved together and joined point by point (chain_solver.md "Sheets")
 struct ClothEntry {
@@ -178,6 +189,7 @@ struct ClothEntry {
     float stretch, shear, bend;
     std::string source;
     bool warned;
+    bool told = false;                          // its first live sheet was logged
 };
 std::vector<ClothEntry> g_cloth_entries;
 int g_cloths_live = 0;                          // for the readout
@@ -598,10 +610,14 @@ void update_cloths() {
     if (mod_enabled && !g_cloth_entries.empty()) {
         struct Solved { uintptr_t chain, model; chain_solver::Settings settings; };
         std::vector<Solved> solved;
+        std::unordered_set<uintptr_t> seen;   // models with a chain the hooks have looked at (moved at least once)
         {
             std::lock_guard<std::mutex> plock(g_physics_lock);
-            for (const auto& [c, pc] : g_physics_cache)
-                if (pc.on && pc.model && *(uintptr_t*)(c + kCnsModel) == pc.model) solved.push_back({ c, pc.model, pc.settings });
+            for (const auto& [c, pc] : g_physics_cache) {
+                if (!pc.model || *(uintptr_t*)(c + kCnsModel) != pc.model) continue;
+                seen.insert(pc.model);
+                if (pc.on) solved.push_back({ c, pc.model, pc.settings });
+            }
         }
         for (ClothEntry& ce : g_cloth_entries)
             for (const auto& [m, p] : g_models) {
@@ -627,10 +643,14 @@ void update_cloths() {
                     if (!found) { missing = root; break; }
                 }
                 if (missing >= 0) {
+                    // chains spawned this frame aren't in the cache until they first move: no verdict before then
+                    if (!seen.count(m)) continue;
                     if (!ce.warned) spdlog::warn("ModelExtension: {}: joint {} isn't the first joint of a tendril on the hook's solver (a <physics> chain on the model)", ce.source, missing);
                     ce.warned = true;
                     continue;
                 }
+                if (!ce.told) spdlog::info("ModelExtension: {}: live, {} tendril(s)", ce.source, cloth.members.size());
+                ce.told = true;
                 live.push_back(std::move(cloth));
             }
     }
@@ -957,38 +977,55 @@ bool hidden(uintptr_t model) {
 
 // `chain`'s settings for our solver into `out`; false: the game solves it. On our solver when a <physics> entry names its
 // .clt and model (unless solver="false"), or the chain file says mHkSolver; the settings are the defaults, then the chain
-// file's own properties (sdk/ChainFileProps), then the entry's attributes that are present, per setting.
+// file's own properties (sdk/ChainFileProps), then the entry's attributes that are present, per setting. The chain tuner's
+// live settings for the file win over all of them (its solver switch too).
 bool physics_for(uintptr_t chain, chain_solver::Settings& out) {
-    if (!mod_enabled || (!g_any_physics.load(std::memory_order_acquire) && !chain_file_props::any_solver())) return false;
+    if (!mod_enabled || (!g_any_physics.load(std::memory_order_acquire) && !chain_file_props::any_solver()
+                         && !chain_file_props::any_live() && !g_tuner_open.load(std::memory_order_acquire)))
+        return false;
     const uintptr_t res = *(uintptr_t*)(chain + kCnsCltRes), model = *(uintptr_t*)(chain + kCnsModel);
+    const uint32_t gen = chain_file_props::generation();
     std::lock_guard<std::mutex> lock(g_physics_lock);
     auto it = g_physics_cache.find(chain);
-    if (it == g_physics_cache.end() || it->second.res != res || it->second.model != model) {
+    if (it == g_physics_cache.end() || it->second.res != res || it->second.model != model || it->second.gen != gen) {
         PhysicsCache c{ res, model, -1, {} };
+        c.gen = gen;
         if (res && model) {
             const char* p = (const char*)(res + kResPath);
             const std::string clt = normalize(std::string(p, strnlen(p, 64))), path = model_path(model);
+            c.clt = clt;
+            c.path = path;
             for (size_t e = 0; e < g_physics_entries.size(); ++e)
                 if (g_physics_entries[e].clt == clt && g_physics_entries[e].model == path) {
                     c.entry = (int)e;
                     break;
                 }
-            chain_file_props::Props file;
+            chain_file_props::Props file, live;
             const bool has_file = chain_file_props::get(res, file);
-            c.on = c.entry >= 0 ? g_physics_entries[c.entry].solver : has_file && file.solver;
-            if (c.on && c.entry < 0) {
+            const bool has_live = chain_file_props::get_live(res, live);
+            c.base_on = c.entry >= 0 ? g_physics_entries[c.entry].solver : has_file && file.solver;
+            c.on = has_live && (live.mask & chain_file_props::F_SOLVER) ? live.solver : c.base_on;
+            if (c.on && c.entry < 0 && !has_live) {
                 static std::unordered_set<uint64_t> told;   // once per (file, model)
                 if (told.insert((uint64_t)res << 32 | model).second)
                     spdlog::info("ModelExtension: {} on {}: the hook's solver (the chain file says so)", clt, path);
             }
-            if (c.on) {
-                chain_solver::Settings s;
-                if (has_file) chain_file_props::merge(file.mask, file.settings, s);
-                if (c.entry >= 0) chain_file_props::merge(g_physics_entries[c.entry].mask, g_physics_entries[c.entry].settings, s);
-                c.settings = s;
+            chain_solver::Settings s;
+            if (has_file) {
+                chain_file_props::merge(file.mask, file.settings, s);
+                c.base_mask |= file.mask;
             }
+            if (c.entry >= 0) {
+                chain_file_props::merge(g_physics_entries[c.entry].mask, g_physics_entries[c.entry].settings, s);
+                c.base_mask |= g_physics_entries[c.entry].mask;
+            }
+            c.base = s;
+            if (has_live) chain_file_props::merge(live.mask, live.settings, s);
+            c.settings = s;
         }
-        if (it != g_physics_cache.end() && it->second.on) chain_solver::forget(chain);   // its points were another file's
+        // its points were another file's or model's, or it leaves our solver
+        if (it != g_physics_cache.end() && it->second.on && (!c.on || it->second.res != res || it->second.model != model))
+            chain_solver::forget(chain);
         it = g_physics_cache.insert_or_assign(chain, c).first;
     }
     if (!it->second.on) return false;
@@ -1536,6 +1573,211 @@ void write_example() {
 // ---------------------------------------------------------------------------------------------------------------
 using namespace model_extension;
 
+namespace {
+
+void tip(const char* text) {
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", text);
+}
+
+// a 1-8 value list: its count, then its values root to tail; `allow_auto` adds Auto (a single negative value)
+bool edit_curve(const char* label, chain_solver::Curve& c, float lo, float hi, float speed, bool allow_auto, const char* help) {
+    bool changed = false;
+    ImGui::PushID(label);
+    ImGui::TextUnformatted(label);
+    tip(help);
+    ImGui::SameLine(150.0f);
+    if (allow_auto) {
+        bool automatic = c.unset();
+        if (ImGui::Checkbox(_("Auto"), &automatic)) {
+            if (automatic) { c = chain_solver::Curve(-1.0f); }
+            else { c = chain_solver::Curve(std::clamp(0.1f, lo, hi)); }
+            changed = true;
+        }
+        tip(_("Auto: the setting's own default (see its tooltip)."));
+        if (automatic) { ImGui::PopID(); return changed; }
+        ImGui::SameLine();
+    }
+    int n = c.n;
+    ImGui::SetNextItemWidth(70.0f);
+    if (ImGui::InputInt(_("values"), &n)) {
+        n = std::clamp(n, 1, 8);
+        for (int i = c.n; i < n; ++i) c.v[i] = c.v[c.n - 1];   // new values continue the last
+        c.n = n;
+        changed = true;
+    }
+    tip(_("How many values the list holds (1-8): one is the whole tendril, more are spread from its root to its tail."));
+    for (int i = 0; i < c.n; ++i) {
+        if (i % 4) ImGui::SameLine(); else ImGui::Indent(150.0f);
+        ImGui::PushID(i);
+        ImGui::SetNextItemWidth(70.0f);
+        if (ImGui::DragFloat("##v", &c.v[i], speed, lo, hi, "%.3f")) { c.v[i] = std::clamp(c.v[i], lo, hi); changed = true; }
+        ImGui::PopID();
+        if (i % 4 == 3 || i == c.n - 1) ImGui::Unindent(150.0f);
+    }
+    ImGui::PopID();
+    return changed;
+}
+
+// a 0-1 value with Auto (< 0)
+bool edit_auto_float(const char* label, float& v, const char* help) {
+    bool changed = false;
+    ImGui::PushID(label);
+    ImGui::TextUnformatted(label);
+    tip(help);
+    ImGui::SameLine(150.0f);
+    bool automatic = v < 0.0f;
+    if (ImGui::Checkbox(_("Auto"), &automatic)) { v = automatic ? -1.0f : 1.0f; changed = true; }
+    if (!automatic) {
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(150.0f);
+        if (ImGui::SliderFloat("##v", &v, 0.0f, 1.0f, "%.2f")) changed = true;
+    }
+    ImGui::PopID();
+    return changed;
+}
+
+// The Physics node's chain tuner: pick a chain file that is out, change its solver settings live (they win over the file's
+// and any <physics> entry's until Reset or the file loads again), save them into the chain file when it is a loose .clt.
+void draw_chain_tuner() {
+    using namespace chain_file_props;
+    // the chain files out now, one row each (the cache holds every chain while the tuner is open)
+    struct Row { uintptr_t res; std::string clt, models; bool on, base_on; int entry; chain_solver::Settings base; uint32_t base_mask; };
+    std::vector<Row> rows;
+    {
+        std::lock_guard<std::mutex> lock(g_physics_lock);
+        for (const auto& [chain, pc] : g_physics_cache) {
+            if (!pc.res || pc.clt.empty()) continue;
+            auto r = std::find_if(rows.begin(), rows.end(), [&](const Row& x) { return x.res == pc.res; });
+            if (r == rows.end()) {
+                rows.push_back({ pc.res, pc.clt, pc.path, pc.on, pc.base_on, pc.entry, pc.base, pc.base_mask });
+            } else if (r->models.find(pc.path) == std::string::npos) {
+                r->models += ", " + pc.path;
+            }
+        }
+    }
+    std::sort(rows.begin(), rows.end(), [](const Row& a, const Row& b) { return a.clt < b.clt; });
+    if (rows.empty()) {
+        ImGui::TextWrapped(_("No chains are out. Chains appear here once their model is on screen."));
+        return;
+    }
+    auto cur = std::find_if(rows.begin(), rows.end(), [](const Row& r) { return r.res == g_tuner_res; });
+    if (cur == rows.end()) { g_tuner_res = 0; g_tuner_status.clear(); }
+    ImGui::SetNextItemWidth(-1.0f);
+    if (ImGui::BeginCombo("##tuner_chain", cur != rows.end() ? cur->clt.c_str() : _("pick a chain file"))) {
+        for (const Row& r : rows) {
+            char label[256];
+            std::snprintf(label, sizeof(label), "%s  (%s%s)", r.clt.c_str(), r.models.c_str(), r.on ? ", hook's solver" : "");
+            if (ImGui::Selectable(label, r.res == g_tuner_res)) {
+                g_tuner_res = r.res;
+                g_tuner_status.clear();
+                if (!get_live(r.res, g_tuner)) {   // start from what it runs with now
+                    g_tuner = Props{};
+                    g_tuner.version = 1;
+                    g_tuner.solver = r.base_on;
+                    g_tuner.mask = r.base_mask | F_SOLVER;
+                    g_tuner.settings = r.base;
+                }
+            }
+        }
+        ImGui::EndCombo();
+    }
+    tip(_("The chain files out now, with the models using them. A chain file is shared by every model that loads it: the "
+          "settings change on all of them."));
+    if (cur == rows.end()) return;
+    Props live;
+    const bool is_live = get_live(g_tuner_res, live);
+    if (cur->entry >= 0)
+        ImGui::TextWrapped(_("A <physics> entry names this chain (%s): its attributes win over the chain file's, so a "
+                             "saved setting it also sets doesn't show until the entry goes."), g_physics_entries[cur->entry].source.c_str());
+    chain_solver::Settings& s = g_tuner.settings;
+    bool changed = false;
+    auto field = [&](bool c, uint32_t f) { if (c) { g_tuner.mask |= f; changed = true; } };
+    field(ImGui::Checkbox(_("The hook's solver"), &g_tuner.solver), F_SOLVER);
+    tip(_("On: the chain runs on dmc4_hook's solver with the settings below, on every model using this file. Off: the game's "
+          "own solver (the settings below are kept in the file for when a <physics> entry turns it on)."));
+    ImGui::SetNextItemWidth(150.0f);
+    field(ImGui::SliderInt(_("Substeps"), &s.substeps, 1, 16), F_SUBSTEPS);
+    tip(_("Solver steps per 60 fps frame. More = stiffer and steadier, costs time."));
+    ImGui::SetNextItemWidth(150.0f);
+    field(ImGui::SliderInt(_("Iterations"), &s.iterations, 1, 8), F_ITERATIONS);
+    tip(_("Constraint passes per substep."));
+    field(edit_curve(_("Stiffness"), s.stiffness, 0.0f, 1.0f, 0.005f, false,
+                     _("0-1 per frame: each segment turns toward its animated direction.")), F_STIFFNESS);
+    field(edit_curve(_("Pin"), s.pin, 0.0f, 1.0f, 0.005f, false, _("0-1 per frame: each point moves toward its animated place.")), F_PIN);
+    field(edit_curve(_("Limit"), s.limit, 0.0f, 180.0f, 0.5f, false,
+                     _("Degrees a segment may leave its animated direction; 0 = no limit.")), F_LIMIT);
+    field(edit_curve(_("Damping"), s.damping, 0.0f, 1.0f, 0.005f, true,
+                     _("0-1 per frame: speed lost. Auto = 0.1, or 1 - the file's mDamping when that is more.")), F_DAMPING);
+    field(edit_curve(_("Radius"), s.radius, 0.0f, 1000.0f, 0.05f, true,
+                     _("The points' collision radius in cm. Auto = the file's mCollisionSize.")), F_RADIUS);
+    field(edit_curve(_("Gravity"), s.gravity, -100.0f, 100.0f, 0.01f, false, _("Times the file's mGravity.")), F_GRAVITY);
+    field(edit_auto_float(_("Inertia"), s.inertia,
+                          _("0-1: how much of the model's motion the chain lags behind. Auto = 1, or 0 with a Local flag in the file.")), F_INERTIA);
+    field(edit_auto_float(_("Inertia move"), s.inertia_move, _("The same for the model's travel only. Auto = Inertia.")), F_INERTIA_MOVE);
+    field(edit_auto_float(_("Inertia turn"), s.inertia_turn, _("The same for the model's turning only. Auto = Inertia.")), F_INERTIA_TURN);
+    ImGui::SetNextItemWidth(150.0f);
+    field(ImGui::SliderFloat(_("Friction"), &s.friction, 0.0f, 1.0f, "%.2f"), F_FRICTION);
+    tip(_("0-1 per frame: sliding speed lost on a contact."));
+    int damp_to = s.damp_world ? 1 : 0;
+    ImGui::SetNextItemWidth(150.0f);
+    if (ImGui::Combo(_("Damp toward"), &damp_to, "the animation\0the world (lags like the game's solver)\0")) {
+        s.damp_world = damp_to == 1;
+        field(true, F_DAMP_TO);
+    }
+    tip(_("What damping slows the points toward: the animated motion, or zero world speed (for animation that only follows "
+          "its parent rigidly and runs through the body, e.g. MMD skirts)."));
+    field(ImGui::Checkbox(_("Ground"), &s.ground), F_GROUND);
+    tip(_("Points stay above the stage floor (a line cast per point per frame)."));
+    ImGui::SameLine();
+    field(ImGui::Checkbox(_("Self"), &s.self), F_SELF);
+    tip(_("The chain's tendrils push each other apart."));
+    ImGui::SameLine();
+    field(ImGui::Checkbox(_("Backstop"), &s.backstop), F_BACKSTOP);
+    tip(_("A contact pushes toward the animated side of the shape: frees strips stuck behind a leg, throws long tails across "
+          "(not for coats)."));
+    int axis = s.axis + 1;
+    ImGui::SetNextItemWidth(150.0f);
+    if (ImGui::Combo(_("Axis"), &axis, "auto (the file's mDir)\0+x\0+y\0+z\0-x\0-y\0-z\0")) {
+        s.axis = axis - 1;
+        field(true, F_AXIS);
+    }
+    tip(_("The joint axis aimed down the chain."));
+    if (changed) {
+        set_live(g_tuner_res, g_tuner);
+        g_tuner_status.clear();
+    }
+    // reset, save
+    if (ImGui::Button(_("Reset"))) {
+        clear_live(g_tuner_res);
+        g_tuner = Props{};
+        g_tuner.version = 1;
+        g_tuner.solver = cur->base_on;
+        g_tuner.mask = cur->base_mask | F_SOLVER;
+        g_tuner.settings = cur->base;
+        g_tuner_status = _("back to the file's settings");
+    }
+    tip(_("Drops the tuner's settings: the chain runs as its file (and any <physics> entry) says again."));
+    ImGui::SameLine();
+    const std::string file = "nativePC\\" + cur->clt + ".clt";
+    std::error_code ec;
+    const bool loose = std::filesystem::is_regular_file(file, ec);
+    ImGui::BeginDisabled(!loose);
+    if (ImGui::Button(_("Save to the chain file"))) {
+        std::string error;
+        if (save_to_file(file, g_tuner, error)) g_tuner_status = "saved to " + file + " (the first save kept the old file as .clt.bak)";
+        else g_tuner_status = "not saved: " + error;
+    }
+    ImGui::EndDisabled();
+    tip(loose ? _("Writes these settings into the loose chain file as its mHk* properties (the stock game ignores them). "
+                  "Settings you haven't touched and the file didn't set stay out of the file (their defaults).")
+              : _("Only a loose chain file can be saved (nativePC\\<path>.clt): this one is read from an arc."));
+    ImGui::TextWrapped("%s", is_live ? _("Tuned live: these settings win until Reset or the file loads again.")
+                                     : _("Not tuned: these are the file's settings."));
+    if (!g_tuner_status.empty()) ImGui::TextWrapped("%s", g_tuner_status.c_str());
+}
+
+} // namespace
+
 std::optional<std::string> ModelExtension::on_initialize() {
     if (!install_hook_absolute(0x9E6D70, hook_set_model, &detour_set_model, &jmp_ret_set_model, 6)) {
         spdlog::error("ModelExtension: failed to hook uModel::setModel (0x9E6D70)");
@@ -1698,7 +1940,7 @@ void ModelExtension::on_gui_frame(int display) {
         int solved = 0;
         {
             std::lock_guard<std::mutex> plock(g_physics_lock);
-            for (const auto& [c, pc] : g_physics_cache) solved += pc.entry >= 0;
+            for (const auto& [c, pc] : g_physics_cache) solved += pc.on;
         }
         if (ImGui::TreeNode("Physics", _("%d physics entr(ies) listed, %d chain(s) on our solver"), (int)g_physics_entries.size(), solved)) {
             // a setting as listed: one value, or root..tip for a list; "auto" for the default of damping / radius
@@ -1749,6 +1991,12 @@ void ModelExtension::on_gui_frame(int display) {
                                        d.ref_move, d.ref_turn, moved, off);
                 }
             }
+            ImGui::TreePop();
+        }
+        const bool tuner = ImGui::TreeNode("Chain tuner", _("Chain tuner"));
+        g_tuner_open.store(tuner, std::memory_order_release);
+        if (tuner) {
+            draw_chain_tuner();
             ImGui::TreePop();
         }
         if (ImGui::TreeNode("Cloth", _("%d cloth sheet(s) listed, %d live"), (int)g_cloth_entries.size(), g_cloths_live)) {

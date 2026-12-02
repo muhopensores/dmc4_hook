@@ -1,11 +1,17 @@
 #include "ChainFileProps.hpp"
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
 #include <spdlog/spdlog.h>
 #include <algorithm>
 #include <atomic>
+#include <cstdio>
 #include <cstring>
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 namespace chain_file_props {
 
@@ -19,6 +25,9 @@ uintptr_t g_refill = 0x8C75F0;                 // MtDataReader::refill (esi = th
 std::mutex g_lock;
 std::unordered_map<uintptr_t, Props> g_props;  // rCnsChain resource -> its file's properties (guarded)
 std::atomic<int> g_solver_files{ 0 };          // files in g_props with mHkSolver true
+std::atomic<uint32_t> g_generation{ 1 };       // bumped on every change a per-chain cache must see
+std::unordered_map<uintptr_t, Props> g_live;   // the tuner's settings per resource (guarded)
+std::atomic<int> g_live_count{ 0 };
 
 thread_local uintptr_t t_obj = 0;              // the rCnsChain deserializing on this thread
 thread_local Props t_props;                    // its properties so far
@@ -89,7 +98,7 @@ uint32_t expected_size(Kind k) { return k == K_BOOL ? 1u : 4u; }
 
 void store(const Def& d, uint32_t count, const uint32_t* v, Props& p) {
     if (!std::strcmp(d.name, "mHkVersion")) { p.version = v[0]; return; }
-    if (!std::strcmp(d.name, "mHkSolver")) { p.solver = v[0] != 0; return; }
+    if (!std::strcmp(d.name, "mHkSolver")) { p.solver = v[0] != 0; p.mask |= F_SOLVER; return; }
     chain_solver::Settings& s = p.settings;
     const auto f = [&](int i) { return std::clamp(as_float(v[i]), d.lo, d.hi); };
     const auto n = [&](int i) { return std::clamp((int)v[i], (int)d.lo, (int)d.hi); };
@@ -169,6 +178,11 @@ bool __fastcall detour_xfs_load(uintptr_t obj, int edx, uintptr_t stream) {
         if (it != g_props.end()) {
             if (it->second.solver) --g_solver_files;
             g_props.erase(it);
+            ++g_generation;
+        }
+        if (g_live.erase(obj)) {
+            g_live_count = (int)g_live.size();
+            ++g_generation;
         }
     }
     const uintptr_t prev_obj = t_obj;
@@ -186,12 +200,13 @@ bool __fastcall detour_xfs_load(uintptr_t obj, int edx, uintptr_t stream) {
         }
         const char* path = reinterpret_cast<const char*>(obj + 4);   // cResource's path
         int n = 0;
-        for (uint32_t m = t_props.mask; m; m &= m - 1) ++n;
+        for (uint32_t m = t_props.mask & ~F_SOLVER; m; m &= m - 1) ++n;
         spdlog::info("ChainFileProps: {}: {} solver setting(s){}", std::string(path, strnlen(path, 64)), n,
                      t_props.solver ? ", the hook's solver on" : "");
         std::lock_guard<std::mutex> lock(g_lock);
         if (t_props.solver) ++g_solver_files;
         g_props[obj] = t_props;
+        ++g_generation;
     }
     t_obj = prev_obj;
     t_props = prev_props;
@@ -244,6 +259,297 @@ void merge(uint32_t mask, const chain_solver::Settings& src, chain_solver::Setti
     if (mask & F_SELF) dst.self = src.self;
     if (mask & F_BACKSTOP) dst.backstop = src.backstop;
     if (mask & F_AXIS) dst.axis = src.axis;
+}
+
+// ---- the tuner's live settings ----
+
+void set_live(uintptr_t res, const Props& p) {
+    if (!res) return;
+    {
+        std::lock_guard<std::mutex> lock(g_lock);
+        g_live[res] = p;
+        g_live_count = (int)g_live.size();
+    }
+    ++g_generation;
+}
+
+bool get_live(uintptr_t res, Props& out) {
+    std::lock_guard<std::mutex> lock(g_lock);
+    auto it = g_live.find(res);
+    if (it == g_live.end()) return false;
+    out = it->second;
+    return true;
+}
+
+void clear_live(uintptr_t res) {
+    {
+        std::lock_guard<std::mutex> lock(g_lock);
+        g_live.erase(res);
+        g_live_count = (int)g_live.size();
+    }
+    ++g_generation;
+}
+
+bool any_live() { return g_live_count.load(std::memory_order_acquire) > 0; }
+uint32_t generation() { return g_generation.load(std::memory_order_acquire); }
+
+// ---- writing the properties into a loose chain file (XFS v5; the layout as dmc4_xml's xfs.py reads it) ----
+
+namespace {
+
+struct XProp { std::string name; uint8_t type, attr; uint16_t size_word; uint32_t extra[4]; };   // extra: getter .. setcount
+struct XLayout { uint32_t dti; uint16_t word; uint16_t reserved; std::vector<XProp> props; };
+
+bool rd(const std::vector<uint8_t>& d, size_t at, uint32_t& v) {
+    if (at + 4 > d.size()) return false;
+    std::memcpy(&v, d.data() + at, 4);
+    return true;
+}
+
+bool cstring(const std::vector<uint8_t>& d, size_t& at, std::string* out) {
+    size_t e = at;
+    while (e < d.size() && d[e]) ++e;
+    if (e >= d.size()) return false;
+    if (out) out->assign((const char*)d.data() + at, e - at);
+    at = e + 1;
+    return true;
+}
+
+// the end of the chunk at `at` (u32 word, u32 size counted from the size field)
+bool chunk_end(const std::vector<uint8_t>& d, size_t at, size_t& end) {
+    uint32_t size;
+    if (!rd(d, at + 4, size)) return false;
+    end = at + 4 + size;
+    return end <= d.size();
+}
+
+// one property's data in an object (u32 count, then the items) from `at`: its end in `end`
+bool prop_span(const std::vector<uint8_t>& d, const XProp& p, size_t at, size_t& end) {
+    uint32_t n;
+    if (!rd(d, at, n)) return false;
+    at += 4;
+    for (uint32_t i = 0; i < n; ++i) {
+        if (p.type == 0x01 || p.type == 0x02) {          // objects: nested chunks
+            size_t e;
+            if (!chunk_end(d, at, e)) return false;
+            at = e;
+        } else if (p.type == 0x0E) {                     // string
+            if (!cstring(d, at, nullptr)) return false;
+        } else if (p.type == 0x3A) {                     // resource: a flag, then class and path when set
+            if (at >= d.size()) return false;
+            const uint8_t flag = d[at++];
+            if (flag && (!cstring(d, at, nullptr) || !cstring(d, at, nullptr))) return false;
+        } else {
+            at += p.size_word & 0x7FFF;
+        }
+        if (at > d.size()) return false;
+    }
+    end = at;
+    return true;
+}
+
+void put32(std::vector<uint8_t>& o, uint32_t v) { const uint8_t* b = (const uint8_t*)&v; o.insert(o.end(), b, b + 4); }
+void put16(std::vector<uint8_t>& o, uint16_t v) { const uint8_t* b = (const uint8_t*)&v; o.insert(o.end(), b, b + 2); }
+uint32_t fbits(float f) { uint32_t u; std::memcpy(&u, &f, 4); return u; }
+
+// our properties for `p` (definition + data), in kDefs order
+void build_props(const Props& p, std::vector<XProp>& props, std::vector<std::vector<uint8_t>>& data) {
+    const chain_solver::Settings& s = p.settings;
+    auto add = [&](const char* name, Kind k, const std::vector<uint32_t>& items) {
+        XProp x{ name, expected_type(k), (uint8_t)(k == K_LIST ? 0x20 : 0x00), (uint16_t)expected_size(k), { 0, 0, 0, 0 } };
+        std::vector<uint8_t> blob;
+        put32(blob, (uint32_t)items.size());
+        for (uint32_t v : items) {
+            if (k == K_BOOL) blob.push_back((uint8_t)(v != 0));
+            else put32(blob, v);
+        }
+        props.push_back(x);
+        data.push_back(std::move(blob));
+    };
+    auto list = [&](const chain_solver::Curve& c) {
+        std::vector<uint32_t> v;
+        if (c.unset()) return v;   // auto: no items
+        for (int i = 0; i < c.n; ++i) v.push_back(fbits(c.v[i]));
+        return v;
+    };
+    auto scalar = [&](float f) { return f < 0.0f ? std::vector<uint32_t>{} : std::vector<uint32_t>{ fbits(f) }; };
+    add("mHkVersion", K_U32, { 1u });
+    if (p.mask & F_SOLVER) add("mHkSolver", K_BOOL, { p.solver ? 1u : 0u });
+    if (p.mask & F_SUBSTEPS) add("mHkSubsteps", K_S32, { (uint32_t)s.substeps });
+    if (p.mask & F_ITERATIONS) add("mHkIterations", K_S32, { (uint32_t)s.iterations });
+    if (p.mask & F_STIFFNESS) add("mHkStiffness", K_LIST, list(s.stiffness));
+    if (p.mask & F_PIN) add("mHkPin", K_LIST, list(s.pin));
+    if (p.mask & F_LIMIT) add("mHkLimit", K_LIST, list(s.limit));
+    if (p.mask & F_DAMPING) add("mHkDamping", K_LIST, list(s.damping));
+    if (p.mask & F_RADIUS) add("mHkRadius", K_LIST, list(s.radius));
+    if (p.mask & F_GRAVITY) add("mHkGravity", K_LIST, list(s.gravity));
+    if (p.mask & F_INERTIA) add("mHkInertia", K_F32, scalar(s.inertia));
+    if (p.mask & F_INERTIA_MOVE) add("mHkInertiaMove", K_F32, scalar(s.inertia_move));
+    if (p.mask & F_INERTIA_TURN) add("mHkInertiaTurn", K_F32, scalar(s.inertia_turn));
+    if (p.mask & F_FRICTION) add("mHkFriction", K_F32, { fbits(s.friction) });
+    if (p.mask & F_DAMP_TO) add("mHkDampTo", K_S32, { s.damp_world ? 1u : 0u });
+    if (p.mask & F_GROUND) add("mHkGround", K_BOOL, { s.ground ? 1u : 0u });
+    if (p.mask & F_SELF) add("mHkSelf", K_BOOL, { s.self ? 1u : 0u });
+    if (p.mask & F_BACKSTOP) add("mHkBackstop", K_BOOL, { s.backstop ? 1u : 0u });
+    if (p.mask & F_AXIS) add("mHkAxis", K_S32, s.axis < 0 ? std::vector<uint32_t>{} : std::vector<uint32_t>{ (uint32_t)s.axis });
+}
+
+// `in` (an XFS file) with the root object's mHk* properties replaced by `p`'s
+bool rewrite(const std::vector<uint8_t>& in, const Props& p, std::vector<uint8_t>& out, std::string& error) {
+    if (in.size() < 0x10 || std::memcmp(in.data(), "XFS\0", 4) != 0) { error = "not an XFS file"; return false; }
+    uint32_t count, data_ofs;
+    std::memcpy(&count, in.data() + 8, 4);
+    std::memcpy(&data_ofs, in.data() + 12, 4);
+    if (count == 0 || count > 64 || 0x10 + 4 * (size_t)count > in.size()) { error = "bad class table"; return false; }
+    std::vector<XLayout> layouts(count);
+    for (uint32_t i = 0; i < count; ++i) {
+        uint32_t pos;
+        rd(in, 0x10 + 4 * i, pos);
+        size_t at = (size_t)pos + 0x10;
+        if (at + 8 > in.size()) { error = "bad layout offset"; return false; }
+        XLayout& l = layouts[i];
+        std::memcpy(&l.dti, in.data() + at, 4);
+        std::memcpy(&l.word, in.data() + at + 4, 2);
+        std::memcpy(&l.reserved, in.data() + at + 6, 2);
+        const int n = l.word & 0x7FFF;
+        for (int k = 0; k < n; ++k) {
+            const size_t q = at + 8 + 24 * (size_t)k;
+            if (q + 24 > in.size()) { error = "bad layout"; return false; }
+            XProp x;
+            uint32_t name_ofs;
+            std::memcpy(&name_ofs, in.data() + q, 4);
+            size_t na = (size_t)name_ofs + 0x10;
+            if (!cstring(in, na, &x.name)) { error = "bad property name"; return false; }
+            x.type = in[q + 4];
+            x.attr = in[q + 5];
+            std::memcpy(&x.size_word, in.data() + q + 6, 2);
+            std::memcpy(x.extra, in.data() + q + 8, 16);
+            l.props.push_back(x);
+        }
+    }
+    // the root object: each of its properties' data span
+    const size_t root = (size_t)data_ofs + 0x10;
+    uint32_t word;
+    size_t root_end;
+    if (!rd(in, root, word) || !chunk_end(in, root, root_end) || root_end != in.size()) { error = "bad root object"; return false; }
+    const uint32_t rl = (word >> 1) & 0x7FFF;
+    if (rl >= count) { error = "bad root layout"; return false; }
+    if (layouts[rl].dti != 0x4D990996) { error = "not a chain file (the root object isn't an rCnsChain)"; return false; }
+    std::vector<std::pair<size_t, size_t>> spans;
+    size_t at = root + 8;
+    for (const XProp& x : layouts[rl].props) {
+        size_t e;
+        if (!prop_span(in, x, at, e)) { error = "can't read the root object's " + x.name; return false; }
+        spans.push_back({ at, e });
+        at = e;
+    }
+    if (at != root_end) { error = "the root object's size doesn't match its properties"; return false; }
+    // keep everything but our old properties, then ours
+    std::vector<XProp> props;
+    std::vector<std::vector<uint8_t>> blobs;
+    for (size_t k = 0; k < layouts[rl].props.size(); ++k) {
+        if (layouts[rl].props[k].name.compare(0, 3, "mHk") == 0) continue;
+        props.push_back(layouts[rl].props[k]);
+        blobs.emplace_back(in.begin() + spans[k].first, in.begin() + spans[k].second);
+    }
+    std::vector<XProp> ours;
+    std::vector<std::vector<uint8_t>> our_blobs;
+    build_props(p, ours, our_blobs);
+    props.insert(props.end(), ours.begin(), ours.end());
+    blobs.insert(blobs.end(), our_blobs.begin(), our_blobs.end());
+    layouts[rl].props = props;
+    layouts[rl].word = (uint16_t)((layouts[rl].word & 0x8000) | (props.size() & 0x7FFF));
+    // names: one copy of each, in the order the layouts use them
+    std::vector<std::string> names;
+    std::vector<size_t> name_at;
+    size_t layouts_size = 0;
+    for (const XLayout& l : layouts) layouts_size += 8 + 24 * l.props.size();
+    const size_t names_base = 0x10 + 4 * (size_t)count + layouts_size;
+    std::vector<uint8_t> pool;
+    auto name_ofs = [&](const std::string& s) -> uint32_t {
+        for (size_t i = 0; i < names.size(); ++i)
+            if (names[i] == s) return (uint32_t)(names_base + name_at[i] - 0x10);
+        names.push_back(s);
+        name_at.push_back(pool.size());
+        pool.insert(pool.end(), s.begin(), s.end());
+        pool.push_back(0);
+        return (uint32_t)(names_base + name_at.back() - 0x10);
+    };
+    std::vector<uint32_t> ofs;
+    for (const XLayout& l : layouts)
+        for (const XProp& x : l.props) ofs.push_back(name_ofs(x.name));
+    while (pool.size() % 4) pool.push_back(0);
+    const size_t data_at = names_base + pool.size();
+    // write
+    out.clear();
+    out.insert(out.end(), in.begin(), in.begin() + 8);   // magic, version
+    put32(out, count);
+    put32(out, (uint32_t)(data_at - 0x10));
+    size_t lpos = 0x10 + 4 * (size_t)count;
+    for (const XLayout& l : layouts) {
+        put32(out, (uint32_t)(lpos - 0x10));
+        lpos += 8 + 24 * l.props.size();
+    }
+    size_t oi = 0;
+    for (const XLayout& l : layouts) {
+        put32(out, l.dti);
+        put16(out, l.word);
+        put16(out, l.reserved);
+        for (const XProp& x : l.props) {
+            put32(out, ofs[oi++]);
+            out.push_back(x.type);
+            out.push_back(x.attr);
+            put16(out, x.size_word);
+            for (uint32_t e : x.extra) put32(out, e);
+        }
+    }
+    out.insert(out.end(), pool.begin(), pool.end());
+    std::vector<uint8_t> body;
+    for (const auto& b : blobs) body.insert(body.end(), b.begin(), b.end());
+    put32(out, word);
+    put32(out, (uint32_t)(body.size() + 4));
+    out.insert(out.end(), body.begin(), body.end());
+    return true;
+}
+
+} // namespace
+
+bool save_to_file(const std::string& path, const Props& p, std::string& error) {
+    std::vector<uint8_t> in;
+    {
+        FILE* f = nullptr;
+        if (fopen_s(&f, path.c_str(), "rb") || !f) { error = "can't open " + path; return false; }
+        std::fseek(f, 0, SEEK_END);
+        const long n = std::ftell(f);
+        std::fseek(f, 0, SEEK_SET);
+        in.resize(n > 0 ? (size_t)n : 0);
+        const size_t got = in.empty() ? 0 : std::fread(in.data(), 1, in.size(), f);
+        std::fclose(f);
+        if (got != in.size()) { error = "can't read " + path; return false; }
+    }
+    std::vector<uint8_t> out;
+    if (!rewrite(in, p, out, error)) return false;
+    const std::string bak = path + ".bak";
+    if (FILE* b = nullptr; fopen_s(&b, bak.c_str(), "rb") || !b) {   // the first save keeps the original
+        FILE* w = nullptr;
+        if (fopen_s(&w, bak.c_str(), "wb") || !w) { error = "can't write " + bak; return false; }
+        std::fwrite(in.data(), 1, in.size(), w);
+        std::fclose(w);
+    } else {
+        std::fclose(b);
+    }
+    const std::string tmp = path + ".tmp";
+    FILE* w = nullptr;
+    if (fopen_s(&w, tmp.c_str(), "wb") || !w) { error = "can't write " + tmp; return false; }
+    const size_t put = std::fwrite(out.data(), 1, out.size(), w);
+    std::fclose(w);
+    if (put != out.size() || !MoveFileExA(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+        std::remove(tmp.c_str());
+        error = "can't replace " + path;
+        return false;
+    }
+    spdlog::info("ChainFileProps: saved {} ({} bytes)", path, out.size());
+    return true;
 }
 
 } // namespace chain_file_props

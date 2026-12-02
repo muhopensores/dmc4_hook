@@ -2,6 +2,7 @@
 
 #include "ChainSolver.hpp"
 #include <cstdint>
+#include <string>
 
 // The hook chain solver's settings stored in the chain file itself (2026-12-02; plan Vibed\ModelExt\chain_file_properties.md,
 // spec Vibed\ModelExt\schema.md "Chain file properties"). A .clt / .phs (rCnsChain, XFS) may carry extra properties named
@@ -20,6 +21,7 @@ enum Field : uint32_t {
     F_DAMPING = 1u << 5, F_RADIUS = 1u << 6, F_GRAVITY = 1u << 7, F_INERTIA = 1u << 8, F_INERTIA_MOVE = 1u << 9,
     F_INERTIA_TURN = 1u << 10, F_FRICTION = 1u << 11, F_DAMP_TO = 1u << 12, F_GROUND = 1u << 13, F_SELF = 1u << 14,
     F_BACKSTOP = 1u << 15, F_AXIS = 1u << 16,
+    F_SOLVER = 1u << 17,            // the solver switch is set (a file's mHkSolver, the tuner's checkbox)
 };
 
 struct Props {
@@ -35,6 +37,21 @@ bool get(uintptr_t res, Props& out);
 bool any_solver();
 // `src`'s settings named in `mask` over `dst`
 void merge(uint32_t mask, const chain_solver::Settings& src, chain_solver::Settings& dst);
+
+// The in-game tuner's settings for a chain file (rCnsChain resource), over everything else (the file's own, a <physics>
+// entry's) until cleared or the game closes. F_SOLVER in the mask: `solver` switches the hook's solver on or off. Any
+// thread.
+void set_live(uintptr_t res, const Props& p);
+bool get_live(uintptr_t res, Props& out);
+void clear_live(uintptr_t res);
+bool any_live();
+// Bumped whenever a file loads with properties or the tuner changes something: per-chain caches look again.
+uint32_t generation();
+
+// Writes `p`'s settings into the loose chain file `path` (a .clt on disk): mHk* properties already there are replaced,
+// everything else is kept byte for byte (layouts, nested objects); the first save keeps the original as `path`.bak. False
+// with `error` when the file can't be read, isn't an XFS chain, or can't be written.
+bool save_to_file(const std::string& path, const Props& p, std::string& error);
 
 // the hooks (installed by ModelExtension): the XFS load wrapper 0x466510 (thiscall: ecx the object, the stream; retn 4)
 // and MtSerializer::skipProperty 0x8CA480 (eax the reader, the property record; retn 4)
