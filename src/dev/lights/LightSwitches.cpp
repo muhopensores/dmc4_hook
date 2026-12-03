@@ -26,15 +26,16 @@ constexpr uintptr_t kArrayParams[2]  = {0xE556F4, 0xE55494};  // gXfLightParam, 
 constexpr int kStockRegister[2] = {0, 23};  // their registers in the stock material shaders (a draw without the binding)
 constexpr int kRegistersPerLight[2] = {4, 2};
 
-uintptr_t jmp_ret_bool = 0, jmp_ret_array = 0, jmp_ret_end = 0, jmp_ret_rank = 0;
+uintptr_t jmp_ret_bool = 0, jmp_ret_array = 0, jmp_ret_end = 0, jmp_ret_rank = 0, jmp_ret_rank_model = 0;
 
-// ---- strongest point lights first (sub_A66180) ----
+// ---- strongest lights first (sub_A66180 per mesh run, sub_A652B0 per model) ----
 constexpr uintptr_t kRankSite = 0xA66448;   // mov [esp+10h], ecx (the list) / mov [esp+2Ch], edx (its count): 8 bytes
-constexpr uintptr_t kShader   = 0xE55700;   // sShader::mpInstance; +0x68F8 = point light slots
+constexpr uintptr_t kRankModelSite = 0xA65570;  // sub_A652B0: mov [esp+0Ch], edi (the list) / mov [esp+24h], eax (count)
+constexpr uintptr_t kShader   = 0xE55700;   // sShader::mpInstance; +0x68F4 per-pixel light slots, +0x68F8 point light slots
 constexpr uint32_t  kMaxLights = 1024;      // the list's room: (+0x1020 - +0x20) / 4
 
-std::atomic<uint32_t> g_ranked{0};
-uint32_t g_shown_ranked = 0;
+std::atomic<uint32_t> g_ranked{0}, g_ranked_model{0};
+uint32_t g_shown_ranked = 0, g_shown_ranked_model = 0;
 
 struct RankScratch {
     void*    list[kMaxLights];
@@ -43,42 +44,67 @@ struct RankScratch {
     float    score[kMaxLights];
 };
 
-// What a point light gives a model: colour (as the loop reads it) x its falloff at the model's box.
+// What a light gives a model: colour (as the loops read it) x its falloff at the model's box. Directional lights (type 1)
+// have none; point lights (2) are at +0x40 with their range +0x50 / +0x54, spot lights (3) at +0x60 with +0x80 / +0x84 (as
+// the walks read them; the cone is left out).
 float light_score(const uint8_t* l, const float* box) {
     auto f = [l](int off) { return *reinterpret_cast<const float*>(l + off); };
+    const float colour = 0.3f * std::fabs(f(0x20)) + 0.59f * std::fabs(f(0x24)) + 0.11f * std::fabs(f(0x28));
+    const uint8_t type = l[0x19];
+    if (type == 1) return colour;
+    const int pos = type == 3 ? 0x60 : 0x40, range = type == 3 ? 0x80 : 0x50;
     float d2 = 0.0f;
     for (int i = 0; i < 3; ++i) {
-        const float p = f(0x40 + 4 * i), lo = box[i], hi = box[4 + i];
+        const float p = f(pos + 4 * i), lo = box[i], hi = box[4 + i];
         const float e = p < lo ? lo - p : (p > hi ? p - hi : 0.0f);
         d2 += e * e;
     }
     const float d = d2 > 0.0f ? std::sqrt(d2) : 0.0f;
-    const float start = f(0x50), end = f(0x54);
+    const float start = f(range), end = f(range + 4);
     float falloff;
     if (end > start) falloff = 1.0f - std::clamp((d - start) / (end - start), 0.0f, 1.0f);
     else falloff = d <= start ? 1.0f : 0.0f;
-    const float colour = 0.3f * std::fabs(f(0x20)) + 0.59f * std::fabs(f(0x24)) + 0.11f * std::fabs(f(0x28));
     return colour * falloff;
 }
 
-// sub_A66180's light list for this model: the game's, or a copy with the point lights strongest first
-void** __stdcall rank_lights(void** list, uint32_t count, const float* box, uint32_t group) {
-    if (!LightSwitches::rank_enabled || !list || !box || count < 2 || count > kMaxLights) return list;
+// A light list for one draw: the game's, or a copy with the lights that take slots strongest first. Those are the
+// per-pixel lights (attribute 0x8, types 1-3: gXfLightParam, sShader +0x68F4 places) and the point lights (0x10, type 2:
+// gXfLightSimple, +0x68F8 places); they're sorted together into the places they held, so each kind is in order of what
+// it gives the draw, and the walk's own tests then fill its slots with the strongest. `bounds`: sub_A66180's box (min
+// xyz, -, max xyz), or with `sphere` sub_A652B0's bounding sphere (centre, radius). Only when a kind has more lights
+// that pass the draw's light group and the unit tests the walks make (moving, drawn, visible) than it has places.
+void** rank_list(void** list, uint32_t count, const float* bounds, uint32_t group, bool sphere) {
+    if (!LightSwitches::rank_enabled || !list || !bounds || count < 2 || count > kMaxLights) return list;
     const uintptr_t shader = *reinterpret_cast<const uintptr_t*>(kShader);
     if (!shader) return list;
-    const uint32_t slots = *reinterpret_cast<const uint32_t*>(shader + 0x68F8);
+    const uint32_t pp_slots = *reinterpret_cast<const uint32_t*>(shader + 0x68F4);
+    const uint32_t pt_slots = *reinterpret_cast<const uint32_t*>(shader + 0x68F8);
+    float box[8];
+    if (sphere) {
+        const float r = std::isfinite(bounds[3]) && bounds[3] > 0.0f ? bounds[3] : 0.0f;
+        for (int i = 0; i < 3; ++i) { box[i] = bounds[i] - r; box[4 + i] = bounds[i] + r; }
+    } else {
+        std::memcpy(box, bounds, sizeof box);
+    }
     thread_local RankScratch s;
-    uint32_t n = 0;
+    uint32_t n = 0, pp = 0, pt = 0;
     for (uint32_t i = 0; i < count; ++i) {
         const uint8_t* l = static_cast<const uint8_t*>(list[i]);
-        if (!l || !(l[0x18] & 0x10) || l[0x19] != 2) continue;
+        if (!l) continue;
+        const uint8_t attr = l[0x18], type = l[0x19];
+        const bool per_pixel = (attr & 0x8) && type >= 1 && type <= 3, point = (attr & 0x10) && type == 2;
+        if (!per_pixel && !point) continue;
         if (!(*reinterpret_cast<const uint32_t*>(l + 0x1C) & group)) continue;
+        const uint32_t flags = *reinterpret_cast<const uint32_t*>(l + 0x04);
+        if ((flags & 7) != 2 || !((flags >> 10) & 2) || !((flags >> 10) & 0x10)) continue;
+        pp += per_pixel;
+        pt += point;
         s.at[n] = i;
         s.light[n] = list[i];
         s.score[n] = light_score(l, box);
         ++n;
     }
-    if (n <= slots) return list;  // they all fit: the game's order changes nothing
+    if (pp <= pp_slots && pt <= pt_slots) return list;  // they all fit: the game's order changes nothing
     // insertion sort, strongest first; equal scores keep the list order (stable)
     for (uint32_t i = 1; i < n; ++i) {
         void* l = s.light[i];
@@ -94,8 +120,16 @@ void** __stdcall rank_lights(void** list, uint32_t count, const float* box, uint
     }
     std::memcpy(s.list, list, count * sizeof(void*));
     for (uint32_t k = 0; k < n; ++k) s.list[s.at[k]] = s.light[k];
-    g_ranked.fetch_add(1, std::memory_order_relaxed);
+    (sphere ? g_ranked_model : g_ranked).fetch_add(1, std::memory_order_relaxed);
     return s.list;
+}
+
+void** __stdcall rank_lights(void** list, uint32_t count, const float* box, uint32_t group) {
+    return rank_list(list, count, box, group, false);
+}
+
+void** __stdcall rank_lights_model(void** list, uint32_t count, const float* sphere, uint32_t group) {
+    return rank_list(list, count, sphere, group, true);
 }
 
 // 0xA66448, 8 bytes: mov [esp+10h], ecx / mov [esp+2Ch], edx (ecx = the light list, edx = its count; ebp = sub_A66180's
@@ -134,6 +168,43 @@ naked void detour_rank() {
         mov [esp + 0x10], ecx
         mov [esp + 0x2C], edx
         jmp dword ptr [jmp_ret_rank]
+    }
+}
+
+// 0xA65570, 8 bytes: mov [esp+0Ch], edi / mov [esp+24h], eax (edi = the light list, eax = its count; ebp = sub_A652B0's
+// frame: +10h the model's bounding sphere, +14h its light group). The loop reads the list back from [esp+0Ch] at 0xA65578;
+// edi and eax are loaded again there. xmm4 / xmm5 (0, mSpeed) are live as in sub_A66180: all eight saved.
+naked void detour_rank_model() {
+    _asm {
+        pushad
+        sub esp, 0x80
+        movdqu [esp], xmm0
+        movdqu [esp + 0x10], xmm1
+        movdqu [esp + 0x20], xmm2
+        movdqu [esp + 0x30], xmm3
+        movdqu [esp + 0x40], xmm4
+        movdqu [esp + 0x50], xmm5
+        movdqu [esp + 0x60], xmm6
+        movdqu [esp + 0x70], xmm7
+        push dword ptr [ebp + 0x14]     // light group
+        push dword ptr [ebp + 0x10]     // the model's bounding sphere
+        push eax                        // count
+        push edi                        // list
+        call rank_lights_model          // __stdcall, the list to walk in eax
+        mov [esp + 0x80], eax           // pushad's edi
+        movdqu xmm0, [esp]
+        movdqu xmm1, [esp + 0x10]
+        movdqu xmm2, [esp + 0x20]
+        movdqu xmm3, [esp + 0x30]
+        movdqu xmm4, [esp + 0x40]
+        movdqu xmm5, [esp + 0x50]
+        movdqu xmm6, [esp + 0x60]
+        movdqu xmm7, [esp + 0x70]
+        add esp, 0x80
+        popad
+        mov [esp + 0x0C], edi
+        mov [esp + 0x24], eax
+        jmp dword ptr [jmp_ret_rank_model]
     }
 }
 uint32_t g_cache_disp = 0;  // the cache's offset from esp at the array site (0x1A0 in the DX9 exe)
@@ -277,6 +348,11 @@ bool rank_site_matches() {
     return std::memcmp(reinterpret_cast<const void*>(kRankSite), site, sizeof site) == 0;
 }
 
+bool rank_model_site_matches() {
+    static const uint8_t site[8] = {0x89, 0x7C, 0x24, 0x0C, 0x89, 0x44, 0x24, 0x24};
+    return std::memcmp(reinterpret_cast<const void*>(kRankModelSite), site, sizeof site) == 0;
+}
+
 } // namespace light_switches
 
 using namespace light_switches;
@@ -286,6 +362,11 @@ std::optional<std::string> LightSwitches::on_initialize() {
         spdlog::error("LightSwitches: failed to hook the light list walk (0xA66448); point lights keep the game's order");
         hook_rank.reset();
         rank_enabled = false;
+    }
+    if (!rank_model_site_matches() ||
+        !install_hook_absolute(kRankModelSite, hook_rank_model, &detour_rank_model, &jmp_ret_rank_model, 8)) {
+        spdlog::error("LightSwitches: failed to hook the per-model light walk (0xA65570); its lights keep the game's order");
+        hook_rank_model.reset();
     }
     if (!sites_match()) {
         spdlog::error("LightSwitches: sRender::dispatchCommands isn't the expected code (0x8F54FD / 0x8F569B / 0x8F56F8); "
@@ -312,6 +393,7 @@ void LightSwitches::on_frame(fmilliseconds& dt) {
     g_shown_blanked = g_blanked.exchange(0, std::memory_order_relaxed);
     g_shown_guessed = g_guessed.exchange(0, std::memory_order_relaxed);
     g_shown_ranked = g_ranked.exchange(0, std::memory_order_relaxed);
+    g_shown_ranked_model = g_ranked_model.exchange(0, std::memory_order_relaxed);
 }
 
 void LightSwitches::on_gui_frame(int display) {
@@ -319,13 +401,15 @@ void LightSwitches::on_gui_frame(int display) {
     if (hook_rank) {
         ImGui::Checkbox(_("Strongest lights first"), &rank_enabled);
         ImGui::SameLine();
-        help_marker(_("Stops the flicker when more than four effect lights are alive at once, such as rapid muzzle "
-                      "flashes.\n"
-                      "A model can take four point lights. The game gives those places to the oldest lights, so new "
-                      "flashes are left out while old ones fade, then pop in when one dies. With this on, each model "
-                      "takes the four that light it most."));
+        help_marker(_("Each model and stage piece is lit by the lights that light it most, instead of the first ones the "
+                      "game made.\n"
+                      "A draw can take four shaded lights (stage lamps, spot lights) and four simple point lights (effect "
+                      "flashes). The game hands those places out in the order the lights were made, so a dim lamp across "
+                      "the room can take a place from a flash next to you, and new flashes pop in only when old ones die. "
+                      "With this on, the strongest ones at each model get the places."));
         if (rank_enabled)
-            ImGui::TextDisabled(_("Last frame: %u models had more point lights than places"), g_shown_ranked);
+            ImGui::TextDisabled(_("Last frame: %u draws and %u models had more lights than places"), g_shown_ranked,
+                                g_shown_ranked_model);
     } else {
         ImGui::TextDisabled(_("Strongest lights first: not installed (see the log)"));
     }

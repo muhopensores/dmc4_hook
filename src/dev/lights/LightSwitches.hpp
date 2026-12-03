@@ -33,6 +33,9 @@
 // thread, with those lights in order of what they give the model (colour x falloff at the model's box: 1 up to +0x50,
 // 0 at +0x54, from position +0x40) in the places the point lights held, other lights where they were. Only when more
 // point lights pass the model's light group than there are slots; otherwise the game's own list.
+// Since 2026-12-03 (Vibed\Lighting\clustered_lights.md stage 1) the per-pixel lights (attribute 0x8: directional, point,
+// spot) are ranked with them, and the per-model walk sub_A652B0 (uModel::uploadSkinningConstants, with the bounding sphere;
+// site 0xA65570) too.
 class LightSwitches : public Mod {
 public:
     LightSwitches() = default;
@@ -49,5 +52,5 @@ public:
     void on_config_save(utility::Config& cfg) override;
 
 private:
-    std::unique_ptr<FunctionHook> hook_bool, hook_array, hook_end, hook_rank;
+    std::unique_ptr<FunctionHook> hook_bool, hook_array, hook_end, hook_rank, hook_rank_model;
 };

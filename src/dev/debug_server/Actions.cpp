@@ -9,6 +9,7 @@
 #include "../../sdk/Menus.hpp"
 #include "../../sdk/RoomClasses.hpp"
 #include "../../sdk/MissionMenu.hpp"
+#include "../../sdk/ChainSolver.hpp"
 #include <windows.h>
 #include <algorithm>
 #include <cstdio>
@@ -19,7 +20,8 @@
 #include <vector>
 
 // S2 tools (plan Vibed/GameMCP/README.md): write, call, enter_room, print_text, spawn, kill_unit. All change the game,
-// so all are `dev` (the panel's Dev tools switch). Game thread.
+// so all are `dev` (the panel's Dev tools switch). Game thread. And physics_record (ModelExtension's "Record physics
+// state" from a script; reads the game only, not dev).
 
 namespace debug_server {
 namespace {
@@ -398,6 +400,19 @@ void actions_frame() {
                    g_prints.end());
 }
 
+// The chain solver's state recording (chain_solver::request_dump): `frames` solves of every <physics> tendril / sheet
+// into a .json in the game folder. A plain file name only, so a call can't write elsewhere.
+static json physics_record(const json& a) {
+    if (a.value("status", false)) return json{{"status", chain_solver::dump_status()}};
+    const std::string path = a.value("path", std::string("dmc4_hook_physics_dump.json"));
+    const bool plain = !path.empty() && path.size() < 128 && path.find_first_of("\\/:") == std::string::npos &&
+                       path.find("..") == std::string::npos && path.size() > 5 && path.compare(path.size() - 5, 5, ".json") == 0;
+    if (!plain) throw ToolError("bad_path", "path must be a plain file name ending in .json (it goes in the game folder)");
+    const int frames = std::clamp(a.value("frames", 1), 1, 3600);
+    chain_solver::request_dump(path, frames);
+    return json{{"path", path}, {"frames", frames}, {"status", chain_solver::dump_status()}};
+}
+
 void register_actions() {
     json write_props = address_props();
     write_props["type"] = prop("string", "bytes (default; value = hex string) or u8 ... f64, ptr, vec3, vec4, mat4");
@@ -463,6 +478,16 @@ void register_actions() {
               obj({{"address", any_of("a unit's address (find_units)")}, {"class", prop("string", "DTI class")},
                    {"max", prop("integer", "units at most")}}),
               true, kill_unit, true});
+
+    add_tool({"physics_record",
+              "Record the chain solver's state (ModelExtension's Record physics state): the next `frames` solves of every "
+              "<physics> tendril and sheet (settings, targets, points and speeds before and after, the shapes) into a "
+              "JSON file in the game folder, written after the last frame (the game may hitch once then). status = true "
+              "only reports how the last recording stands.",
+              obj({{"frames", prop("integer", "frames to record (1-3600, default 1)")},
+                   {"path", prop("string", "file name in the game folder (default dmc4_hook_physics_dump.json)")},
+                   {"status", prop("boolean", "report the recording's state instead")}}),
+              true, physics_record, false});
 }
 
 } // namespace debug_server
