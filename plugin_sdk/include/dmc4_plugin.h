@@ -43,7 +43,7 @@ extern "C" {
 #endif
 
 #define DMC4_PLUGIN_ABI 1          /* breaking changes: a plugin built for another ABI isn't loaded */
-#define DMC4_PLUGIN_API_VERSION 9 /* additions: functions appended to dmc4_api (and to the tables it points to) */
+#define DMC4_PLUGIN_API_VERSION 10 /* additions: functions appended to dmc4_api (and to the tables it points to) */
 
 #define DMC4_PLUGIN_EXPORT DMC4_EXTERN_C __declspec(dllexport)
 #define DMC4_PLUGIN_ABI_EXPORT() DMC4_PLUGIN_EXPORT uint32_t dmc4_plugin_abi(void) { return DMC4_PLUGIN_ABI; }
@@ -189,6 +189,45 @@ typedef struct dmc4_game_api {
     uint32_t (*actor_status)(void* actor);
 } dmc4_game_api;
 
+/* ---- player classes (api->players, version 10): new characters made from the game's ----
+ *
+ * A class is a copy of a base character's class (Nero's or Dante's): the base's constructor builds the object, in
+ * memory with room for the class's own members after it (extra_size bytes, zeroed), and the object gets the class's
+ * vtable: the base's, with the class's slots replaced (and extra_slots new ones after the base's 184 / 222). What
+ * isn't replaced runs as the base character, so a class with no slots plays exactly as its base. The class is also a
+ * character: it has a name and file prefix (MoveDef's character=), and takes its base's role (the game's player number
+ * and room area byte, its save block and key bindings). Vibed/Vergil/README.md (V2).
+ *
+ * Slot functions are called by the game as thiscall (ecx = the player). In C write them as
+ *     void* __fastcall my_slot(void* player, void* edx_unused, <the slot's arguments>)
+ * __fastcall with an unused second argument has thiscall's registers and stack cleanup. players->base_slot gives the
+ * base's function to call from inside. A crash inside a slot function can't be caught (the game calls it): it takes
+ * the game down. Slot 0 (the deleting destructor) is the hook's unless replaced: it calls `destroy`, then the base's. */
+enum { DMC4_CHAR_NERO = 0, DMC4_CHAR_DANTE = 1 };
+
+typedef struct dmc4_player_slot {
+    int index;      /* vtable slot, 0-based */
+    void* fn;       /* the class's function (thiscall, see above) */
+} dmc4_player_slot;
+
+typedef struct dmc4_player_class {
+    uint32_t size;                   /* sizeof(dmc4_player_class) where the plugin was built */
+    const char* name;                /* the character's name ("Vergil"), unique */
+    const char* file;                /* its file prefix ("pl030"), unique, or NULL */
+    int base;                        /* DMC4_CHAR_NERO / DMC4_CHAR_DANTE: the class it copies and the role it takes */
+    const char* parent;              /* a character whose MoveDef moves it also runs (same base), NULL = none */
+    uint32_t extra_size;             /* bytes of the class's own members after the base's object */
+    const dmc4_player_slot* slots;   /* the replaced (and new) slots; copied */
+    int slot_count;
+    int extra_slots;                 /* new slots after the base's; their functions come from `slots` */
+    const char* archive;             /* the player archive loaded for it (set_player1), NULL = the base's */
+    /* after the object is built (fields = its extra_size bytes) / before the base's destructor runs. Game thread; a
+     * crash in them stops the plugin. */
+    void (*create)(void* player, void* fields, void* user);
+    void (*destroy)(void* player, void* fields, void* user);
+    void* user;
+} dmc4_player_class;
+
 /* ---- the players (api->players, version 3): which player is which, with and without co-op ---- */
 typedef struct dmc4_players_api {
     uint32_t size;   /* sizeof(dmc4_players_api) in the hook: functions are only appended */
@@ -209,6 +248,24 @@ typedef struct dmc4_players_api {
      * another player's context is active (inside a hook on a player's update: there, the running player is current()).
      * Game thread only. A crash in fn stops the plugin and still puts the context back. */
     int (*run_as)(dmc4_plugin* self, void* player, dmc4_callback fn, void* user);
+
+    /* ---- version 10: characters and player classes (see dmc4_player_class above) ---- */
+
+    /* the characters: the game's two (DMC4_CHAR_NERO, DMC4_CHAR_DANTE), then every registered one */
+    int (*character_count)(void);
+    const char* (*character_name)(int character);            /* NULL past the list */
+    int (*find_character)(const char* name_or_file);         /* by name or file prefix, case-insensitive; -1 = none */
+    int (*character_of)(void* player);                       /* a uPlayer's character, -1 for NULL */
+    int (*character_base)(int character);                    /* DMC4_CHAR_NERO / DMC4_CHAR_DANTE, -1 past the list */
+    /* a new player class (call from dmc4_plugin_init): its character number, -1 = refused (logged) */
+    int (*register_class)(dmc4_plugin* self, const dmc4_player_class* cls);
+    /* the base's function in slot `slot` of a registered class (to run the base's step from a replaced slot), 0 = none */
+    uintptr_t (*base_slot)(int character, int slot);
+    /* the class's own memory in one of its players (extra_size bytes), NULL for any other player */
+    void* (*class_fields)(void* player);
+    /* player 1 of the rooms built from now on: that character (its archive is loaded first, then every room makes it),
+     * -1 = the game's own choice again. Game thread (on_frame), not from init. */
+    void (*set_player1)(int character);
 } dmc4_players_api;
 
 /* ---- rooms (api->rooms, version 4): new room classes, derived from the game's ----
@@ -491,7 +548,8 @@ typedef struct dmc4_api {
 
     /* ---- version 3 ---- */
 
-    /* the players: count, each one, who has the keyboard, running code in a player's context (dmc4_players_api above) */
+    /* the players: count, each one, who has the keyboard, running code in a player's context (dmc4_players_api above);
+     * from version 10 also the characters and new player classes */
     const dmc4_players_api* players;
 
     /* ---- version 4 ---- */

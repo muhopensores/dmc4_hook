@@ -13,13 +13,13 @@ namespace {
     }
 }
 
-bool register_move(int character, uint32_t id, const bool* enabled, StateFn fn) {
+bool register_move(int character, uint32_t id, const bool* enabled, StateFn fn, Gate gate, void* gate_ctx) {
     int i = find(character, id);
     if (i < 0) {
         if (g_count >= kMaxMoves) return false;
         i = g_count++;
     }
-    g_entries[i] = Entry{ character, id, enabled, fn };
+    g_entries[i] = Entry{ character, id, enabled, fn, gate, gate_ctx };
     return true;
 }
 
@@ -35,6 +35,14 @@ bool __stdcall id_allowed(int character, uint32_t id) {
     if (i < 0) return false;
     const Entry& e = g_entries[i];
     return !e.enabled || *e.enabled;
+}
+
+bool __stdcall id_allowed_for(int character, uint32_t id, uintptr_t player) {
+    const int i = find(character, id);
+    if (i < 0) return false;
+    const Entry& e = g_entries[i];
+    if (e.enabled && !*e.enabled) return false;
+    return !e.gate || e.gate(player, e.gate_ctx);
 }
 
 void __stdcall dispatch(int character, uint32_t id, uintptr_t player) {

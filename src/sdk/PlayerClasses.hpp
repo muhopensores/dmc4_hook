@@ -1,0 +1,59 @@
+#pragma once
+// player_classes - new player classes made from the game's (Vibed/Vergil/README.md V2, "Class registration").
+//
+// A class is a copy of a base character's class: the object is built by the base's constructor (uPlayerDante 0x7B2150
+// or uPlayerNero 0x7E1B30) in memory sized for the base plus the class's own members (extra_size bytes after the base's
+// object, zeroed), then gets the class's vtable: a copy of the base's with the class's slot overrides, and extra_slots
+// new slots after the base's. Whatever the class doesn't override runs as the base character, so a class with no
+// overrides plays exactly as its base (the placeholder of Decision 1). Each class is also a character in the registry
+// (sdk/PlayerTypes): `is` = its vtable, make() builds it, its base is the role it takes.
+//
+// The vtable is copied the first time the class is built, after every mod has started, so slot patches mods make at
+// start-up (SpineAim's slot 13, GuardianDevil's slot 83) are in the copy. A slot patched later goes through patch_slot,
+// which also updates every copy that still holds the base's function there.
+//
+// Slot functions are thiscall (ecx = the player). From C or a plugin, write them as
+//     void* __fastcall my_slot(void* player, void* edx_unused, <the slot's arguments>)
+// (__fastcall with an unused second argument has thiscall's registers and stack cleanup).
+//
+// Slot 0 (the deleting destructor) is the class's own unless overridden: it calls `destroy`, then the base's slot 0.
+#include <cstdint>
+#include <string>
+
+namespace player_classes {
+
+struct Slot {
+    int index;        // vtable slot (0-based)
+    uintptr_t fn;     // the class's function (thiscall)
+};
+
+struct ClassDesc {
+    const char* name;            // registry name ("Vergil"); copied
+    const char* file;            // file prefix ("pl030"); copied, may be null
+    int base;                    // player_types::kNero / kDante: the class it copies, and the role it takes
+    int parent;                  // registry parent (MoveDef moves it also runs), -1 none
+    uint32_t extra_size;         // bytes of the class's own members after the base object
+    const Slot* slots;           // overrides (copied)
+    int slot_count;
+    int extra_slots;             // new slots after the base's (0 = none); their functions come from `slots`
+    const char* archive;         // player archive for set_player1, null = the base's; copied
+    // after the object is built (fields = its extra memory) / before the base's destructor runs. Game thread.
+    void (*create)(uintptr_t player, void* fields, void* user);
+    void (*destroy)(uintptr_t player, void* fields, void* user);
+    void* user;
+};
+
+// Registers a class and its character. Returns the character number, -1 (why says what was wrong).
+int add(const ClassDesc& d, std::string* why = nullptr);
+
+int class_of(uintptr_t player);            // the character number of a registered class's player, -1 otherwise
+void* fields(uintptr_t player);            // its extra memory, nullptr for any other player
+uintptr_t base_slot(int character, int slot);   // the base class's function in that slot (to call from an override)
+uintptr_t vtable(int character);           // the class's vtable, 0 until it has been built once
+int slot_count(int character);             // the class's vtable length
+
+// Writes fn into slot `slot` of the base vtable at base_vtable, and into every class copy of it that still holds the
+// base's previous function there. Returns the previous function. For mods that patch player vtables.
+uintptr_t patch_slot(uintptr_t base_vtable, int slot, uintptr_t fn);
+
+} // namespace player_classes

@@ -21,16 +21,75 @@
 // A mod installs the hook once:
 //     if (!player_types::hook_installed) { install_hook_absolute(player_types::kSite, hook, &player_types::detour,
 //         &player_types::jmp_ret, 6); player_types::hook_installed = true; }
+//
+// The table is also the character registry everything per-character asks (2026-12-04; MoveDef was the first: its
+// character= names any character here, Vibed/Vergil/README.md). Each character has a BASE, one of the two game
+// characters, whose machinery it runs on: the move table (MoveTable rows), the move dispatch and id numbering
+// (sdk/MoveRegistry), the input-command bits (sdk/InputCommand) and the motion banks (sdk/MotionRegistry) are per base.
+// Nero and Dante are their own bases. A character added later (a plugin's player class, built on a copy of Dante's or
+// Nero's) names its base, how to recognise its players (`is`), and optionally a `parent` whose MoveDef moves it also
+// runs (a variant of that character); without one it runs only its own.
 #include <cstdint>
 
 namespace player_types {
 
 constexpr int kNero = 0;
 constexpr int kDante = 1;
+constexpr int kMaxCharacters = 16;
 
 int count();
 const char* name(int character);   // nullptr past the table
 void* make(int character);         // a new player unit, or nullptr
+
+// ---- the registry -------------------------------------------------------------------------------------------------
+typedef bool (*IsFn)(uintptr_t player, void* ctx);   // does this uPlayer object belong to the character?
+
+struct Character {
+    const char* name;          // "Nero", "Dante", "Vergil": matched case-insensitively (MoveDef character=)
+    const char* file;          // "pl000": its file prefix (Collision\pl000, chartbl\pl000), also accepted as its name
+    int base;                  // kNero / kDante: whose move table, dispatch, command bits and motion banks it uses
+    int parent;                // -1, or the character whose MoveDef moves also run on it
+    IsFn is;                   // recognises its players (nullptr for the bases: they go by uPlayer::mPlayerID)
+    void* ctx;
+    uintptr_t new_instance;    // its DTI newInstance (make()); 0 = can't be made here
+    const char* archive;       // its player archive (set_player1); nullptr = the base's
+    uint8_t area_type;         // the room area's player byte the game's own code reads for it (its base's)
+    // A plugin player class (sdk/PlayerClasses): make() calls this instead of new_instance.
+    void* (*make_fn)(int character);
+    // The object isn't its base's class (Vibed/Vergil/README.md Decision 1's end state: an own uPlayer subclass). The
+    // base is then only its ROLE (mPlayerID, area byte, save block, bindings), and code that reads the base class's
+    // members for that role must skip it (has_base_object).
+    bool own_object;
+};
+
+// Adds a character at start-up, before the mods that read the registry load their files (MoveDef reads its files at
+// initialisation and retries the ones naming an unknown character when one is added). Strings must outlive the
+// registry. Returns its number, or -1 (the table is full, the name or file is taken, the base or parent is wrong).
+int add(const Character& c);
+// Called with the new character's number after every add (MoveDef loads the files that named it).
+void on_added(void (*fn)(int character));
+
+int find(const char* name_or_file);      // the character with that name or file prefix (case-insensitive), -1 none
+const char* file(int character);         // "pl000", nullptr past the table
+int base(int character);                 // kNero / kDante, -1 past the table
+int parent(int character);               // -1 none
+// The character of a uPlayer object: the last added character whose `is` says yes, else the base by mPlayerID
+// (uPlayer +0x1494: 1 Nero, else Dante). Cheap: called from per-row and per-tick checks.
+int of(uintptr_t player);
+// A move of `move_character` runs on a player of `player_character`: the same character, or `move_character` is up its
+// parent chain.
+bool runs_on(int move_character, int player_character);
+
+// The role of a uPlayer object (uPlayer::mPlayerID +0x1494: 0 Dante, 1 Nero; the game's own numbering, the opposite
+// of this registry's kNero 0 / kDante 1). Use these instead of comparing numbers: a rewrite of `mPlayerID == 1` into
+// `base(of(pl)) == 1` would invert the test (Vibed/RE/character_assumptions_hook.md "Numbering trap").
+bool dante_role(uintptr_t player);
+bool nero_role(uintptr_t player);
+bool is_dante_base(int character);
+bool is_nero_base(int character);
+// The object is its base's class (Nero, Dante, or a plugin class still built on the base's object): code may read the
+// base class's members. False for an own-object class (Character::own_object).
+bool has_base_object(uintptr_t player);
 
 // Player 1's character for the rooms built from now on (its archive requested now); -1: the game's own choice.
 void set_player1(int character);
@@ -44,5 +103,7 @@ constexpr uintptr_t kSite = 0x0040D899;   // `mov edx, sArea::mpInstance` (6 byt
 extern uintptr_t jmp_ret;
 extern bool hook_installed;
 void detour();
+// Installs the hook above if no one has (a mod can still install it itself, as before). True when it's in.
+bool install_hook();
 
 } // namespace player_types

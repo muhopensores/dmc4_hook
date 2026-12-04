@@ -43,6 +43,12 @@ C++20. Never construct these classes or define their virtual functions; read and
   the game records its area classes; later is too late). Use room numbers 900-999. A room callback that replaces a
   step (`init`, `final`, `load`) calls `api->rooms->base` to run the room's own step. Event script text is checked
   with `api->rooms->check_script`. The example registers room 901.
+- **Player classes** (`api->players`, version 10): `register_class` in `dmc4_plugin_init` makes a new character from
+  Nero's or Dante's class (a copy of its vtable with the plugin's slots, and memory of its own after the base object);
+  `set_player1` makes it player 1 of the rooms built from then on (game thread, not init). Slot functions are thiscall:
+  write them `__fastcall (void* player, void* edx_unused, ...)`, and call `base_slot` for the base's step. A crash in a
+  slot function takes the game down (the game calls it, nothing can guard it). First user: the Vergil plugin (its own
+  repo, `D:\dmc4_vergil`).
 - **Crashes:** a plugin that crashes in a callback is stopped and the menu shows where (module + offset). Its DLL
   stays loaded, so restart the game after fixing it.
 - **Versions:** `api->version` tells which functions exist (each one says the version that added it in the header).

@@ -1,6 +1,7 @@
 #include "XmlMove.hpp"
 #include "../../sdk/Enums_Internal.hpp"   // CANCEL_NO
 #include "../../sdk/LoadedFiles.hpp"
+#include "../../sdk/PlayerTypes.hpp"   // character= names any registered character
 #include <pugixml.hpp>
 #include <spdlog/spdlog.h>
 #include <algorithm>
@@ -144,7 +145,9 @@ bool resolve_attack(const char* path, const File& f, Shell& s) {
 }
 
 void parse_shell(const pugi::xml_node& n, int character, Shell& s) {
-    const char* atk = n.attribute("atk").as_string(character == 1 ? "Collision\\pl006" : "Collision\\pl000");
+    const char* own = player_types::file(character);       // the character's own .atk: Collision\<file prefix>
+    const std::string fallback = std::string("Collision\\") + (own && *own ? own : "pl000");
+    const char* atk = n.attribute("atk").as_string(fallback.c_str());
     strncpy_s(s.atk, atk, sizeof s.atk - 1);
     s.entry       = 0;
     if (n.attribute("entry")) parse_entry(n.attribute("entry"), s.entry, s.entry_name, sizeof s.entry_name);
@@ -197,14 +200,14 @@ bool load(const char* path, File& out) {
             return false;
         }
         out.commands_only = true;
-        const char* lch = lib.attribute("character").as_string();
-        if (ieq(lch, "pl000") || ieq(lch, "nero")) out.character = 0;
-        else if (ieq(lch, "pl006") || ieq(lch, "dante")) out.character = 1;
+        out.character_name = lib.attribute("character").as_string();
+        out.character = player_types::find(out.character_name.c_str());
         for (pugi::xml_node c : lib.children("command")) {
             Command cm;
             if (parse_command(path, c, cm)) out.shared_commands.push_back(cm);
         }
-        spdlog::info("MoveDef: {} : {} shared command(s) for {}", path, out.shared_commands.size(), out.character == 0 ? "Nero" : out.character == 1 ? "Dante" : "?");
+        spdlog::info("MoveDef: {} : {} shared command(s) for {}", path, out.shared_commands.size(),
+                     out.character >= 0 ? player_types::name(out.character) : ("'" + out.character_name + "' (not registered)").c_str());
         return true;
     }
     out.name      = move.attribute("name").as_string();
@@ -220,13 +223,15 @@ bool load(const char* path, File& out) {
             if (!out.id) out.id = v; else if (v != out.id) out.extra_ids.push_back(v);
         }
     }
-    const char* ch = move.attribute("character").as_string();
-    if (ieq(ch, "pl000") || ieq(ch, "nero")) out.character = 0;
-    else if (ieq(ch, "pl006") || ieq(ch, "dante")) out.character = 1;
+    out.character_name = move.attribute("character").as_string();
+    out.character = player_types::find(out.character_name.c_str());   // any registered character: name or file prefix
 
     if (pugi::xml_node l = move.child("lmt")) {
         out.lmt.bank = (int)num(l.attribute("bank"), -1);
         out.lmt.path = l.attribute("path").as_string();
+        out.lmt.coat = l.attribute("coat").as_string();
+        out.lmt.weapon = l.attribute("weapon").as_string();
+        out.lmt.weapon_class = l.attribute("weapon_class").as_string();
     }
 
     if (pugi::xml_node tb = move.child("table")) {
@@ -366,6 +371,7 @@ bool load(const char* path, File& out) {
             else if (ieq(el.name(), "finish_effect")) e.kind = FxEvent::FINISH;
             else if (ieq(el.name(), "shape"))         e.kind = FxEvent::SHAPE;
             else if (ieq(el.name(), "shape_stop"))    e.kind = FxEvent::SHAPE_STOP;
+            else if (ieq(el.name(), "weapon_motion")) e.kind = FxEvent::WEAPON_MOTION;
             else continue;
             e.frame  = fnum(el.attribute("frame"), 0.0f);
             e.repeat = ieq(el.attribute("repeat").as_string(), "loop");
@@ -390,10 +396,20 @@ bool load(const char* path, File& out) {
                 e.loop       = el.attribute("loop").as_bool(false);
                 e.hold       = el.attribute("hold").as_bool(false);
                 const char* on = el.attribute("on").as_string("body");
-                e.on = ieq(on, "face") ? 1 : ieq(on, "coat") ? 2 : ieq(on, "body") ? 0 : -1;
-                if (e.on < 0) { spdlog::warn("MoveDef: {}: <{} on='{}'>: body, face or coat", path, el.name(), on); continue; }
+                e.on = ieq(on, "face") ? 1 : ieq(on, "coat") ? 2 : ieq(on, "weapon") ? 3 : ieq(on, "body") ? 0 : -1;
+                if (e.on < 0) { spdlog::warn("MoveDef: {}: <{} on='{}'>: body, face, coat or weapon", path, el.name(), on); continue; }
                 if (e.shape_list < 0 || e.shape_list > 3) { spdlog::warn("MoveDef: {}: <{}> list= 0-3", path, el.name()); continue; }
                 if (e.kind == FxEvent::SHAPE && e.shw.empty()) { spdlog::warn("MoveDef: {}: <shape> needs shw=", path); continue; }
+            }
+            if (e.kind == FxEvent::WEAPON_MOTION) {
+                e.weapon_block  = (int)num(el.attribute("block"), -1);
+                e.weapon_motion = el.attribute("motion") ? parse_motion(el.attribute("motion").as_string()) : -1;
+                if (e.weapon_motion < 0 && el.attribute("motion")) e.weapon_motion = (int)num(el.attribute("motion"), -1);   // a plain number = bank 0
+                e.weapon_class  = el.attribute("weapon_class").as_string();
+                e.start         = fnum(el.attribute("start"), 0.0f);
+                e.loop          = el.attribute("loop").as_bool(false);
+                if ((e.weapon_block < 0) == (e.weapon_motion < 0)) { spdlog::warn("MoveDef: {}: <weapon_motion> needs block= or motion= (one of them)", path); continue; }
+                if (e.weapon_block > 255 || e.weapon_motion > 0xFFF) { spdlog::warn("MoveDef: {}: <weapon_motion> block= 0-255, motion= bank 0-15", path); continue; }
             }
             s.fx.push_back(e);
         }
@@ -475,7 +491,7 @@ bool load(const char* path, File& out) {
     }
 
     spdlog::info("MoveDef: {} '{}' {} id {:#x}: table {}, command {}, lmt {} '{}', {} stage(s)", path, out.name,
-                 out.character == 0 ? "Nero" : out.character == 1 ? "Dante" : "?", out.id,
+                 out.character >= 0 ? player_types::name(out.character) : "?", out.id,
                  out.table.present ? "yes" : "no", out.command.present ? out.command.name : "none",
                  out.lmt.bank >= 0 ? "bank " + std::to_string(out.lmt.bank) : std::string(out.lmt.path.empty() ? "none" : "auto"),
                  out.lmt.path, out.stages.size());

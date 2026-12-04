@@ -118,7 +118,12 @@ struct Next {                                           // <next ... to=>: a sta
 
 struct FxEvent {                                        // <effect> / <se> / <kill_effect> / <finish_effect> / <shape> / <shape_stop>
                                                         // in a <stage>: fired by frame
-    enum Kind { EFFECT = 0, SE = 1, KILL = 2, FINISH = 3, SHAPE = 4, SHAPE_STOP = 5 } kind = EFFECT;
+    enum Kind { EFFECT = 0, SE = 1, KILL = 2, FINISH = 3, SHAPE = 4, SHAPE_STOP = 5, WEAPON_MOTION = 6 } kind = EFFECT;
+    // WEAPON_MOTION (<weapon_motion frame= block= | motion= [weapon_class=] [start=] [loop=]>): plays a motion on the held
+    // weapon: block N of the <lmt weapon=> file, or motion= (bank:slot) of the weapon's own banks; the mirroring of
+    // <lmt weapon=> stops for the rest of the entry. start= / loop= as for <shape>.
+    int weapon_block = -1, weapon_motion = -1;
+    std::string weapon_class;                           // "" = any held weapon (motion=), else that DTI class or derived
     float frame = 0.0f;
     bool repeat = false;                                // repeat="loop": re-armed when the motion frame wraps (a looping block)
     int list = -1, index = 0;                           // EFFECT by list / index of the effect table ...
@@ -136,7 +141,8 @@ struct FxEvent {                                        // <effect> / <se> / <ki
     bool loop = false;                                  // loop="true": keeps playing after the move
     bool hold = false;                                  // hold="true" (with loop false): keeps its last frame's weights; else
                                                         // the list is stopped at its end (ModelExtension's runner)
-    int on = 0;                                         // on= 0 body (the player), 1 face (mpFaceMdl), 2 coat (mpCoatMdl)
+    int on = 0;                                         // on= 0 body (the player), 1 face (mpFaceMdl), 2 coat (mpCoatMdl),
+                                                        // 3 weapon (the held weapon unit, a uModel)
 };
 
 struct Fx {                                             // <effect stay> / <se> inside <launch>
@@ -184,8 +190,15 @@ struct Stage {
     std::vector<Shell> shells;                          // in the stage and in its <launch>
 };
 
-struct Lmt { int bank = -1; std::string path; };        // <lmt path= [bank=]>: no bank = placed by the motion registry
-                                                        // (sdk/MotionRegistry.hpp); bank 10-14 = loaded into that bank
+struct Lmt {                                            // <lmt path= [coat=] [weapon= weapon_class=] [bank=]>
+    int bank = -1;                                      // no bank = placed by the motion registry (sdk/MotionRegistry.hpp);
+    std::string path;                                   // bank 10-14 = loaded into that bank
+    std::string coat;                                   // the coat's LMT, block j playing with block j of path (the game
+                                                        // mirrors the body's motion word onto the coat; Dante's DT coat too)
+    std::string weapon;                                 // the held weapon's LMT, block j played on the weapon while the
+    std::string weapon_class;                           // stage plays block j of path, when the held weapon is of this class
+                                                        // (DTI name, derived classes too: "uPlWpGilgamesh")
+};
 
 struct File {
     std::string source;                                 // the file path
@@ -194,7 +207,8 @@ struct File {
     std::vector<uint32_t> extra_ids;                    // ids="28 29": further vanilla ids an overlay covers (a move with several rows)
     std::vector<Command> shared_commands;               // its <command>s (also any extra <command>s of a move file)
     std::string name;
-    int character = -1;                                 // 0 Nero (pl000), 1 Dante (pl006)
+    std::string character_name;                         // character= as written ("pl000", "dante", "pl030")
+    int character = -1;                                 // its sdk/PlayerTypes number (0 Nero, 1 Dante, then added ones); -1 unknown
     uint32_t id = 0;                                    // atckId
     int version = 2;
     Lmt lmt;

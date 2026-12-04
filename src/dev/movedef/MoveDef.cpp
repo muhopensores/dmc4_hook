@@ -9,7 +9,9 @@
 #include "../../sdk/MoveRegistry.hpp"
 #include "../../sdk/MotionRegistry.hpp"
 #include "../../sdk/MtMath.hpp"
+#include "../../sdk/MtDTI.hpp"        // the held weapon's class (<lmt weapon_class=>)
 #include "../../sdk/ModelShape.hpp"
+#include "../../sdk/PlayerTypes.hpp"  // the characters: character= names any of them, each runs on a base's machinery
 #include "../../sdk/uPlayer.hpp"      // kAtckDefTbl
 #include <algorithm>
 #include <cfloat>
@@ -42,7 +44,13 @@ constexpr int PHASE_ENTRY = 0, PHASE_WAIT = 1, PHASE_AIRBORNE = 2;   // the game
 
 constexpr uintptr_t fn_setActionLand    = 0x007AA6A0;   // uPlayer::setActionLand(this@ecx)
 constexpr uintptr_t fn_checkEmJumpBegin = 0x00804970;   // uPlayer::checkEmJumpBegin, __usercall this@edi, result@al
-constexpr uintptr_t MIN_ID[2] = { 0x34, 0x6C };          // first free atckId: Nero (moveActAtckU ends at 0x33), Dante (vanilla ends at 0x6B)
+constexpr uintptr_t MIN_ID[2] = { 0x34, 0x6C };          // first free atckId by base: Nero (moveActAtckU ends at 0x33), Dante (vanilla ends at 0x6B)
+
+// A file's character (sdk/PlayerTypes) and the base whose table, dispatch, command bits and banks its moves use: Nero and
+// Dante are their own bases; a character added by a plugin runs on one of them and shares its ids (one id space per base).
+int base_of(int character) { return player_types::base(character); }
+uintptr_t min_id(int character) { return MIN_ID[base_of(character)]; }
+const char* character_name(int character) { const char* n = player_types::name(character); return n ? n : "?"; }
 
 // ---- game helpers (Gerb's / DanteAirDodge's) -------------------------------------------------------------------
 void set_action_land(uintptr_t pl) { ((void(__fastcall*)(uintptr_t, int))fn_setActionLand)(pl, 0); }
@@ -74,7 +82,9 @@ bool lmt_file_exists(const std::string& game_path) {
     return !game_path.empty() && std::filesystem::exists(".\\nativePC\\" + game_path + ".lmt");
 }
 
-int character_of(uintptr_t pl) { return at<int>(pl, pl::mPlayerID) == 1 ? move_registry::NERO : move_registry::DANTE; }   // uPlayer::mPlayerID 0x1494: 0 Dante, 1 Nero
+// The player's character (sdk/PlayerTypes: a registered character's `is`, else Nero / Dante by uPlayer::mPlayerID).
+// A file's moves run on it when player_types::runs_on(file's character, this) holds.
+int character_of(uintptr_t pl) { return player_types::of(pl); }
 
 // The player's orientation with its up leaned `tilt` degrees toward the level part of `dir`, then rolled `roll` degrees
 // about its forward (180 = upside down, Gerb's dive), as an MT quaternion (mt_basis_quat, MtMath.hpp).
@@ -173,6 +183,12 @@ struct PlayerState {                   // what the phase word can't hold, per pl
     ctn::BasicScript<1024> script;     // the in-memory .ctn script (its bytes must outlive the motion); room for an overlay's
                                        // merge with a vanilla script (those run up to 825 bytes)
     const uint8_t* refused_top = nullptr;   // overlays: the vanilla script the merge refused (not retried every tick)
+    int body_word = -1;                // the body motion this entry requested (the held weapon follows while it plays)
+    int weapon_word = -1;              // <lmt weapon=>: the weapon motion mirroring it, -1 none
+    bool weapon_started = false;       // requested on the weapon this entry
+    bool weapon_override = false;      // a <weapon_motion> took the weapon over: no more mirroring this entry
+    uintptr_t weapon_unit = 0;         // the weapon a motion was put on this entry (restore_weapon), 0 none
+    int weapon_prev = -1;              // its motion before (0xFFFF = none: it goes back to none when the move ends)
 };
 constexpr uint32_t kIdleButtons[4] = { 0x1, 0x2, 0x4, 0x200 };
 
@@ -216,6 +232,8 @@ struct Move {
 };
 
 std::vector<std::unique_ptr<Move>>& moves() { static std::vector<std::unique_ptr<Move>> v; return v; }
+// files whose character= isn't registered yet (paths): loaded when it is (on_character_added)
+std::vector<std::string>& waiting() { static std::vector<std::string> v; return v; }
 
 // A <command> defined for sharing (a <commands> file, or a move file's second and later <command>s): its own flag bit,
 // always on while the mod is; its predicate can only be the stick test with the command's own side_angle.
@@ -228,8 +246,10 @@ struct SharedCommand {
 };
 std::vector<std::unique_ptr<SharedCommand>>& shared_commands() { static std::vector<std::unique_ptr<SharedCommand>> v; return v; }
 
+// The character's own shared command, else one of a character up its parent chain (whose moves it runs too).
 SharedCommand* find_shared(int character, const std::string& name) {
-    for (auto& c : shared_commands()) if (c->character == character && c->def.name == name) return c.get();
+    for (int c = character, depth = 0; c >= 0 && depth < player_types::kMaxCharacters; c = player_types::parent(c), ++depth)
+        for (auto& sc : shared_commands()) if (sc->character == c && sc->def.name == name) return sc.get();
     return nullptr;
 }
 
@@ -264,7 +284,7 @@ void note(const char* fmt, ...) {
 
 // ---- the row ---------------------------------------------------------------------------------------------------
 void apply_row(Move& m) {
-    kAtckDefTbl* row = MoveTable::row(m.def.character, m.row_marker);
+    kAtckDefTbl* row = MoveTable::row(base_of(m.def.character), m.row_marker);
     if (!row) return;
     const bool on = mod_enabled && m.enabled;
     row->command.buffer = (m.cmd_id & 0xFF) | (on ? 0u : 0x100u);     // byte 1 = 1 keeps the row unmatchable
@@ -299,10 +319,11 @@ std::string bank_text(const Move& m) { return m.motion_set >= 0 ? std::string("a
 void register_lmt(Move& m) {
     if (m.def.overlay || m.def.lmt.path.empty()) return;
     const std::string owner = "MoveDef " + m.def.name;
-    if (m.def.lmt.bank >= 0) { motion_registry::reserve(owner.c_str(), m.def.character, m.def.lmt.bank); return; }
+    if (m.def.lmt.bank >= 0) { motion_registry::reserve(owner.c_str(), base_of(m.def.character), m.def.lmt.bank); return; }
     motion_registry::SetDesc d;
     d.owner = owner;
-    d.body[m.def.character] = m.def.lmt.path;
+    d.body[base_of(m.def.character)] = m.def.lmt.path;   // the registry places per base: every player of the base gets it
+    d.coat[base_of(m.def.character)] = m.def.lmt.coat;   // "" = none: the coat keeps its pose on these blocks
     m.motion_set = motion_registry::add(d);
 }
 
@@ -356,6 +377,7 @@ bool stick_sideways(uintptr_t pl, float side_angle) {
 
 bool shared_predicate(uintptr_t pl, void* ctx) {
     const SharedCommand& c = *(SharedCommand*)ctx;
+    if (!player_types::runs_on(c.character, character_of(pl))) return false;   // the bit is per base: not this character's
     if (c.def.predicate == "stick_sideways") return stick_sideways(pl, c.def.side_angle);
     return true;
 }
@@ -374,7 +396,13 @@ bool can_start(Move& m, uintptr_t pl) {
     return true;
 }
 
-bool predicate_thunk(uintptr_t pl, void* ctx) { return can_start(*(Move*)ctx, pl); }
+bool runs_on_player(const Move& m, uintptr_t pl) { return player_types::runs_on(m.def.character, character_of(pl)); }
+
+bool predicate_thunk(uintptr_t pl, void* ctx) { return runs_on_player(*(Move*)ctx, pl) && can_start(*(Move*)ctx, pl); }
+
+// The move registry's per-player gate on the row: characters on one base share its table, so the row of one character's
+// move is locked for the other characters' players (sdk/MoveRegistry.hpp).
+bool __stdcall move_gate(uintptr_t pl, void* ctx) { return runs_on_player(*(Move*)ctx, pl); }
 
 // the steps of the command the row's <input> names: the move's own, or a shared one
 const std::vector<xmlmove::CommandStep>* input_steps(const Move& m) {
@@ -413,7 +441,7 @@ bool __stdcall suppress_air_hike(uintptr_t pl) {
     const int character = character_of(pl);
     for (auto& up : moves()) {
         Move& m = *up;
-        if (!m.enabled || m.def.character != character || !m.stage().air_jump.suppress_air_hike) continue;
+        if (!m.enabled || !player_types::runs_on(m.def.character, character) || !m.stage().air_jump.suppress_air_hike) continue;
         if (!command_uses(m, 0x4)) continue;
         const uint32_t mask = condition_mask(input_condition(m));
         if (mask && !(on & mask)) continue;
@@ -520,13 +548,164 @@ void eat_held_press(const xmlmove::Stage& st, PlayerState& s, uintptr_t pl) {
 }
 
 // ---- the runtime timeline (<effect> / <se> / <kill_effect> / <finish_effect> / <shape> / <shape_stop>) ------------
-// <shape on=>: the player's body, or its face / coat model (uPlayer::mpFaceMdl / mpCoatMdl, members, not units)
+// <shape on=>: the player's body, its face / coat model (uPlayer::mpFaceMdl / mpCoatMdl, members, not units), or the held
+// weapon (a weapon unit is a uModel: its setup sets its own model and motion list, uPlWpBlueRose 0x831E40); null = none held
 uintptr_t shape_model(int on, uintptr_t pl) {
+    if (on == 3) return (uintptr_t)devil4_sdk::held_weapon((void*)pl);
     return on == 1 ? at<uintptr_t>(pl, 0x20C0) : on == 2 ? at<uintptr_t>(pl, 0x20C4) : pl;
 }
 
-void fire_fx(const xmlmove::FxEvent& e, uintptr_t pl) {
+// ---- the held weapon's motion (<lmt weapon=>, <weapon_motion>; 2026-12-04, RE in RE/player_move_pipeline.md "Weapon
+// motions") ----------------------------------------------------------------------------------------------------------
+// A weapon unit is a uModel with its own 16 motion banks (its setup puts motion\wpNNN\wpNNN in bank 0). Gilgamesh,
+// Coyote-A and Lucifer take a motion from the player's code through a pending number (+0x13A0, -1 = none) that their main
+// plays once, recording the body's motion (+0x13A4 = player cMotionCtrl[0].mMotionNo); with nothing pending they drop to
+// their idle as soon as the body's motion differs from the recorded one (Gilgamesh 12, Coyote-A 6, Lucifer 0 / 1).
+// Dante's attack code writes the pending number (0x7D0EE0 ... 0x7D7042). The other weapons play their motions from their
+// own code (Blue Rose's shot, Ebony & Ivory, Pandora's +0x17B8 pair), so a motion is set on them directly.
+constexpr uintptr_t fn_setMotionEx   = 0x009F9FD0;   // uModel::setMotionEx: eax motion, edx controller, xmm1 blend frames,
+                                                     // xmm3 speed; stack this, start frame, attr; retn 0Ch
+constexpr uintptr_t kModelMotionNo   = 0x334;        // uModel::MotionArray[0].mMotionNo (u16)
+constexpr uintptr_t kWpPending       = 0x13A0;       // Gilgamesh / Coyote-A / Lucifer: the motion to play (-1 none)
+constexpr uintptr_t kWpSeenBody      = 0x13A4;       // ... the body motion it was played with
+constexpr uintptr_t kGilgaStart      = 0x13A8;       // Gilgamesh: the pending motion's start frame (float)
+constexpr uintptr_t kGilgaLoop       = 0x13AD;       // Gilgamesh: 1 = looping (attr NONE), 0 = A_LOOP_OFF
+constexpr uintptr_t kVtCoyoteAce     = 0x00BE9B08, kVtGilgamesh = 0x00BE9EF0, kVtLucifer = 0x00BEA128;
+constexpr uint32_t  A_LOOP_OFF       = 0x4;
+constexpr int kWeaponBankLast = 14, kWeaponBankFirst = 8;   // banks the move files' weapon LMTs use (weapons fill 0 and up)
+
+void set_motion_ex(uintptr_t model, uint32_t motion, uint32_t attr, float start) {
+    uintptr_t fn = fn_setMotionEx;
+    const float blend = 0.0f, speed_ = 1.0f;
+    __asm {
+        pushad
+        push attr
+        push start
+        push model
+        mov eax, motion
+        xor edx, edx
+        movss xmm1, blend
+        movss xmm3, speed_
+        call fn
+        popad
+    }
+}
+
+bool takes_pending(uintptr_t wp) {
+    const uintptr_t vt = at<uintptr_t>(wp, 0);
+    return vt == kVtCoyoteAce || vt == kVtGilgamesh || vt == kVtLucifer;
+}
+
+// The weapon's class is `name` or derives from it ("" = any).
+bool weapon_is(uintptr_t wp, const std::string& name) {
+    if (name.empty()) return true;
+    for (MtDTI* d = devil4_sdk::get_DTI((void*)wp); d; d = d->mp_parent)
+        if (d->m_name && _stricmp(d->m_name, name.c_str()) == 0) return true;
+    return false;
+}
+
+void weapon_play(PlayerState& s, uintptr_t wp, int word, float start, bool loop) {
+    if (s.weapon_unit != wp) { s.weapon_unit = wp; s.weapon_prev = at<uint16_t>(wp, kModelMotionNo); }
+    if (takes_pending(wp)) {
+        at<int32_t>(wp, kWpPending) = word;
+        if (at<uintptr_t>(wp, 0) == kVtGilgamesh) { at<float>(wp, kGilgaStart) = start; at<uint8_t>(wp, kGilgaLoop) = loop ? 1 : 0; }
+    } else {
+        set_motion_ex(wp, (uint32_t)word, loop ? 0u : A_LOOP_OFF, start);
+    }
+}
+
+// Each distinct <lmt weapon=> file gets its own bank (14 down to 8), loaded into a weapon model the first time a move
+// plays it there; a bank holding something else is left alone (reported once).
+struct WeaponBank { std::string path; int bank; };
+std::vector<WeaponBank>& weapon_banks() { static std::vector<WeaponBank> v; return v; }
+struct WeaponLoad { uintptr_t weapon; int bank; uintptr_t rsrc; bool refused; };
+std::vector<WeaponLoad>& weapon_loads() { static std::vector<WeaponLoad> v; return v; }
+
+int weapon_bank_for(const std::string& path) {
+    for (const WeaponBank& w : weapon_banks()) if (_stricmp(w.path.c_str(), path.c_str()) == 0) return w.bank;
+    const int bank = kWeaponBankLast - (int)weapon_banks().size();
+    if (bank < kWeaponBankFirst) return -1;
+    weapon_banks().push_back({ path, bank });
+    return bank;
+}
+
+bool ensure_weapon_bank(const Move& m, uintptr_t wp, int bank) {
+    const uintptr_t existing = devil4_sdk::get_motion_bank((void*)wp, bank);
+    WeaponLoad* entry = nullptr;
+    for (WeaponLoad& w : weapon_loads()) if (w.weapon == wp && w.bank == bank) { entry = &w; break; }
+    if (existing && entry && existing == entry->rsrc) return true;
+    if (existing) {
+        if (!entry) { weapon_loads().push_back({ wp, bank, 0, true }); entry = &weapon_loads().back(); }
+        if (!entry->refused) {
+            entry->refused = true;
+            spdlog::warn("MoveDef: {}: bank {} of weapon {:#x} already holds another LMT; its weapon motion is skipped", m.def.name, bank, wp);
+        }
+        return false;
+    }
+    if (!lmt_file_exists(m.def.lmt.weapon)) { note("%s: nativePC\\%s.lmt not found", m.def.name.c_str(), m.def.lmt.weapon.c_str()); return false; }
+    if (!devil4_sdk::load_motion_bank((void*)wp, m.def.lmt.weapon.c_str(), bank)) return false;
+    const uintptr_t rsrc = devil4_sdk::get_motion_bank((void*)wp, bank);
+    if (entry) *entry = { wp, bank, rsrc, false }; else weapon_loads().push_back({ wp, bank, rsrc, false });
+    spdlog::info("MoveDef: {}: '{}' -> bank {} of weapon {:#x}", m.def.name, m.def.lmt.weapon, bank, wp);
+    return true;
+}
+
+// Every tick of the stage: while the body plays the entry's block, the held weapon (of the file's weapon_class) plays the
+// same block of the <lmt weapon=> file. The pending weapons' recorded body motion is kept in step meanwhile, so they don't
+// drop to their idle under the move; once the body leaves the block (a cancel, a hand-off, the move's end) they do.
+void drive_weapon(const Move& m, PlayerState& s, uintptr_t pl) {
+    if (s.weapon_word < 0 || s.weapon_override) return;
+    if ((int)at<uint32_t>(pl, pl::mMotionCtrl0No) != s.body_word) return;
+    const uintptr_t wp = (uintptr_t)devil4_sdk::held_weapon((void*)pl);
+    if (!wp || !weapon_is(wp, m.def.lmt.weapon_class)) return;
+    if (!ensure_weapon_bank(m, wp, s.weapon_word >> 8)) return;
+    if (!s.weapon_started) {
+        weapon_play(s, wp, s.weapon_word, 0.0f, false);
+        s.weapon_started = true;
+    }
+    if (takes_pending(wp) && at<int32_t>(wp, kWpPending) == -1) at<uint32_t>(wp, kWpSeenBody) = at<uint32_t>(pl, pl::mMotionCtrl0No);
+}
+
+void fire_weapon_motion(const Move& m, PlayerState& s, const xmlmove::FxEvent& e, uintptr_t pl) {
+    const uintptr_t wp = (uintptr_t)devil4_sdk::held_weapon((void*)pl);
+    if (!wp) return;
+    const std::string& cls = e.weapon_block >= 0 && e.weapon_class.empty() ? m.def.lmt.weapon_class : e.weapon_class;
+    if (!weapon_is(wp, cls)) return;
+    int word = e.weapon_motion;
+    if (e.weapon_block >= 0) {
+        const int bank = m.def.lmt.weapon.empty() ? -1 : weapon_bank_for(m.def.lmt.weapon);
+        if (bank < 0 || !ensure_weapon_bank(m, wp, bank)) return;
+        word = (bank << 8) | e.weapon_block;
+    }
+    weapon_play(s, wp, word, e.start, e.loop);
+    s.weapon_override = true;
+    if (takes_pending(wp)) at<uint32_t>(wp, kWpSeenBody) = at<uint32_t>(pl, pl::mMotionCtrl0No);
+}
+
+// After every player tick: an entry that put a motion on a weapon and that the player has left (another attack, the body
+// off the entry's block: a cancel, the end, a hand-off). A weapon that played nothing before (0xFFFF: Red Queen,
+// Rebellion, Yamato, every weapon without motions of its own) goes back to nothing, so it doesn't keep the move's last
+// pose; the pending weapons drop to their idle by themselves, and the others' own code sets their next motion.
+void restore_weapons(uintptr_t pl) {
+    const uint32_t atck = at<uint32_t>(pl, pl::mAtckId);
+    const int body = (int)at<uint32_t>(pl, pl::mMotionCtrl0No);
+    for (auto& up : moves()) {
+        const Move& m = *up;
+        for (PlayerState& s : up->states) {
+            if (s.player != pl || !s.weapon_unit) continue;
+            if (covers(m, atck) && (m.def.overlay || body == s.body_word)) continue;      // still in the entry
+            const uintptr_t wp = s.weapon_unit;
+            s.weapon_unit = 0;
+            if (takes_pending(wp) || s.weapon_prev != 0xFFFF) continue;
+            if ((uintptr_t)devil4_sdk::held_weapon((void*)pl) != wp) continue;           // put away: it may be gone
+            set_motion_ex(wp, 0xFFFF, A_LOOP_OFF, 0.0f);
+        }
+    }
+}
+
+void fire_fx(const Move& m, PlayerState& s, const xmlmove::FxEvent& e, uintptr_t pl) {
     switch (e.kind) {
+    case xmlmove::FxEvent::WEAPON_MOTION: fire_weapon_motion(m, s, e, pl); return;
     case xmlmove::FxEvent::SHAPE: {
         model_shape::List l;
         l.shw = e.shw;
@@ -558,7 +737,7 @@ void fire_fx(const xmlmove::FxEvent& e, uintptr_t pl) {
 
 // Once per entry (or per loop with repeat="loop"), when the motion frame passes the event's frame: prev < frame <= cur.
 // The first tick after the request has prev = -1, so events at or before the start frame fire then.
-void run_fx(const xmlmove::Stage& st, PlayerState& s, uintptr_t pl) {
+void run_fx(const Move& m, const xmlmove::Stage& st, PlayerState& s, uintptr_t pl) {
     if (st.fx.empty()) return;
     const uint32_t motion = at<uint32_t>(pl, pl::mMotionCtrl0No);
     const float cur = at<float>(pl, pl::mMotionFrame0);
@@ -570,7 +749,7 @@ void run_fx(const xmlmove::Stage& st, PlayerState& s, uintptr_t pl) {
     for (size_t i = 0; i < st.fx.size() && i < 64; ++i) {
         const uint64_t bit = 1ull << i;
         if (s.fx_fired & bit) continue;
-        if (s.fx_prev < st.fx[i].frame && st.fx[i].frame <= cur) { s.fx_fired |= bit; fire_fx(st.fx[i], pl); }
+        if (s.fx_prev < st.fx[i].frame && st.fx[i].frame <= cur) { s.fx_fired |= bit; fire_fx(m, s, st.fx[i], pl); }
     }
     s.fx_prev = cur;
 }
@@ -749,6 +928,14 @@ void run_stage(Move& m, uintptr_t pl) {
         if (st.air_jump.cost > 0) at<char>(pl, pl::mWJumpCnt) += (char)st.air_jump.cost;
         if (st.ctn_bank >= 0) devil4_sdk::borrow_ctn((void*)pl, (uint32_t)st.ctn_bank, (uint32_t)st.ctn_slot);
         request_motion(pl, motion, st.attr, st.interp, st.start, st.speed);
+        {   // the held weapon mirrors the block of the move's own LMT (<lmt weapon=>): drive_weapon from the next tick
+            const xmlmove::Slot* sl = slot_for(st, dir);
+            const int block = sl ? sl->block : st.block;
+            const int wbank = !m.def.lmt.weapon.empty() && block >= 0 ? weapon_bank_for(m.def.lmt.weapon) : -1;
+            s.body_word = motion;
+            s.weapon_word = wbank >= 0 ? (wbank << 8) | block : -1;
+            s.weapon_started = s.weapon_override = false;
+        }
         s.script_set = false;
         s.jump_held = st.eat_press != 0;
         s.wait_ticks = s.stuck_ticks = 0; s.last_frame = -1.0f;
@@ -766,7 +953,8 @@ void run_stage(Move& m, uintptr_t pl) {
         eat_held_press(st, s, pl);
         arm_script(st, s, pl);
         open_cancel_gate(st, pl);
-        run_fx(st, s, pl);
+        run_fx(m, st, s, pl);
+        drive_weapon(m, s, pl);
         run_shells(m, s, pl);
         if (st.enemy_step && !gate_open(st, pl) && check_enemy_step(pl)) return;      // stepped: action 25 took over
         if (run_nexts(m, pl)) return;
@@ -808,7 +996,8 @@ void run_stage(Move& m, uintptr_t pl) {
         eat_held_press(st, s, pl);
         arm_script(st, s, pl);
         open_cancel_gate(st, pl);
-        run_fx(st, s, pl);
+        run_fx(m, st, s, pl);
+        drive_weapon(m, s, pl);
         run_shells(m, s, pl);
         if (st.enemy_step && !gate_open(st, pl) && check_enemy_step(pl)) return;
         if (run_nexts(m, pl)) return;
@@ -837,14 +1026,18 @@ void run_stage(Move& m, uintptr_t pl) {
 // ---- loading ---------------------------------------------------------------------------------------------------
 bool validate(const xmlmove::File& f) {
     if (f.name.empty())            { spdlog::error("MoveDef: {}: <move> needs a name", f.source); return false; }
-    if (f.character < 0)           { spdlog::error("MoveDef: {}: character must be pl000 or pl006", f.source); return false; }
+    if (f.character < 0) {
+        spdlog::error("MoveDef: {}: character '{}' is no registered character (nero / pl000, dante / pl006, or one a plugin adds)",
+                      f.source, f.character_name);
+        return false;
+    }
     if (f.stages.empty())          { spdlog::error("MoveDef: {}: no <stage>", f.source); return false; }
     if (f.stages[0].motion > 0xFFF) {  // the bank is one nibble; .ctn banks 10-29 (Buster grabs) play from motion bank 15
         spdlog::error("MoveDef: {}: motion= bank {} is past 15 (motion banks are 0-15; a Buster grab plays from bank 15)", f.source, f.stages[0].motion >> 8);
         return false;
     }
     if (f.overlay) {               // a vanilla move's overlay: its <next>s, its runtime timeline, its script changes
-        if (f.id == 0 || f.id >= MIN_ID[f.character]) { spdlog::error("MoveDef: {}: an overlay's id must be a vanilla atckId (below {:#x})", f.source, MIN_ID[f.character]); return false; }
+        if (f.id == 0 || f.id >= min_id(f.character)) { spdlog::error("MoveDef: {}: an overlay's id must be a vanilla atckId (below {:#x})", f.source, min_id(f.character)); return false; }
         const xmlmove::Stage& st = f.stages[0];
         const bool script = !st.cancels.empty() || !st.triggers.empty();
         if (st.nexts.empty() && st.fx.empty() && !script) {
@@ -857,9 +1050,23 @@ bool validate(const xmlmove::File& f) {
         }
         return true;
     }
-    if (f.id < MIN_ID[f.character]) { spdlog::error("MoveDef: {}: id {:#x} is below the first free id {:#x} for that character", f.source, f.id, MIN_ID[f.character]); return false; }
+    if (f.id < min_id(f.character)) { spdlog::error("MoveDef: {}: id {:#x} is below the first free id {:#x} for that character", f.source, f.id, min_id(f.character)); return false; }
     // no <table> = a hand-off-only move: no row, reached through another move's <next to=> (it still gets its id)
     if (f.lmt.bank >= 0 && (f.lmt.bank < 10 || f.lmt.bank > 14)) { spdlog::error("MoveDef: {}: <lmt bank> must be 10-14", f.source); return false; }
+    if (!f.lmt.coat.empty() && f.lmt.bank >= 0) { spdlog::error("MoveDef: {}: <lmt coat=> needs the registry form (leave bank= out)", f.source); return false; }
+    if (!f.lmt.weapon.empty() && f.lmt.weapon_class.empty()) {
+        spdlog::error("MoveDef: {}: <lmt weapon=> needs weapon_class= (the weapon the file was made for, e.g. uPlWpGilgamesh)", f.source);
+        return false;
+    }
+    if (!f.lmt.weapon.empty() && weapon_bank_for(f.lmt.weapon) < 0) {
+        spdlog::error("MoveDef: {}: more than {} different <lmt weapon=> files: no weapon bank left", f.source, kWeaponBankLast - kWeaponBankFirst + 1);
+        return false;
+    }
+    for (const xmlmove::FxEvent& e : f.stages[0].fx)
+        if (e.kind == xmlmove::FxEvent::WEAPON_MOTION && e.weapon_block >= 0 && f.lmt.weapon.empty()) {
+            spdlog::error("MoveDef: {}: <weapon_motion block=> plays a block of <lmt weapon=>, which the file doesn't have", f.source);
+            return false;
+        }
     const xmlmove::Stage& st = f.stages[0];
     if (st.slots.empty() && st.block < 0 && st.motion < 0) { spdlog::error("MoveDef: {}: the stage needs <slot>s, block= or motion=", f.source); return false; }
     if (st.block >= 0 && st.motion >= 0) { spdlog::error("MoveDef: {}: block= and motion= on one stage: block= plays the move's own LMT, motion= a vanilla motion", f.source); return false; }
@@ -868,7 +1075,7 @@ bool validate(const xmlmove::File& f) {
     // motion= in a runtime bank (the motion registry's: 10-14, Nero's 4 / 6-9) plays whatever was put there, unless it
     // is this file's own fixed bank
     const int mb = st.motion >= 0 ? (st.motion >> 8) & 0xF : -1;
-    if (mb >= 0 && mb != f.lmt.bank && (mb >= 10 && mb <= 14 || (f.character == 0 && (mb == 4 || (mb >= 6 && mb <= 9))))) {
+    if (mb >= 0 && mb != f.lmt.bank && (mb >= 10 && mb <= 14 || (base_of(f.character) == player_types::kNero && (mb == 4 || (mb >= 6 && mb <= 9))))) {
         spdlog::error("MoveDef: {}: motion= names runtime bank {}, whose blocks belong to the motion registry: use block= for the move's own <lmt>", f.source, mb);
         return false;
     }
@@ -946,18 +1153,19 @@ void add_move(xmlmove::File&& f, const std::vector<xmlmove::File>& pending) {
     auto up = std::make_unique<Move>();
     Move& m = *up;
     m.def = std::move(f);
+    const int base = base_of(m.def.character);   // the SDK services below are per base (sdk/PlayerTypes.hpp)
     if (m.def.overlay) {               // no row, no registry entry, no bank: the vanilla tick finds it by id
         moves().push_back(std::move(up));
-        spdlog::info("MoveDef: loaded overlay '{}' on vanilla id {:#x} ({})", moves().back()->def.name, moves().back()->def.id, moves().back()->def.character == 0 ? "Nero" : "Dante");
+        spdlog::info("MoveDef: loaded overlay '{}' on vanilla id {:#x} ({})", moves().back()->def.name, moves().back()->def.id, character_name(moves().back()->def.character));
         return;
     }
     // the command
     if (m.def.command.present) {
         build_command(m);
-        const int bit = input_commands::next_free_bit(m.def.character);   // per character: move_registry's numbering
-        if (bit < 0 || !input_commands::add_for(m.def.character, m.cmd.head(), bit, &m.enabled, &predicate_thunk, &m)) {
+        const int bit = input_commands::next_free_bit(base);   // per base: move_registry's numbering
+        if (bit < 0 || !input_commands::add_for(base, m.cmd.head(), bit, &m.enabled, &predicate_thunk, &m)) {
             spdlog::error("MoveDef: {}: no free command bit ({}'s 85-95 all taken); the move is not loaded", m.def.name,
-                          m.def.character == 0 ? "Nero" : "Dante");
+                          character_name(base));
             return;
         }
         m.cmd_bit = bit;
@@ -971,19 +1179,19 @@ void add_move(xmlmove::File&& f, const std::vector<xmlmove::File>& pending) {
         const uint32_t info = (t.start ? 1u : 0u) | (t.cancel ? 2u : 0u) | (t.repeat ? 4u : 0u);
         const uint32_t words[14] = { t.attr, m.def.id, t.level, info, (m.cmd_id & 0xFF) | 0x100u, (uint32_t)t.weapon, (uint32_t)t.style,
                                      t.etc, t.air, cw[0], cw[1], cw[2], cw[3], cw[4] };
-        m.row_marker = MoveTable::add_row(m.def.character, words);
+        m.row_marker = MoveTable::add_row(base, words);
     }
-    move_registry::register_move(m.def.character, m.def.id, &m.enabled, &run_move);
+    move_registry::register_move(base, m.def.id, &m.enabled, &run_move, &move_gate, &m);
     register_lmt(m);
     moves().push_back(std::move(up));
     apply_row(*moves().back());
     spdlog::info("MoveDef: loaded '{}' ({}, id {:#x}, row marker {} (0 = hand-off only), command bit {})", moves().back()->def.name,
-                 moves().back()->def.character == 0 ? "Nero" : "Dante", moves().back()->def.id, moves().back()->row_marker, moves().back()->cmd_bit);
+                 character_name(moves().back()->def.character), moves().back()->def.id, moves().back()->row_marker, moves().back()->cmd_bit);
 }
 
 void add_shared_commands(const xmlmove::File& f) {
     for (const xmlmove::Command& c : f.shared_commands) {
-        if (f.character < 0) { spdlog::error("MoveDef: {}: shared <command> '{}' needs a character", f.source, c.name); continue; }
+        if (f.character < 0) { spdlog::error("MoveDef: {}: shared <command> '{}' needs a registered character ('{}' isn't one)", f.source, c.name, f.character_name); continue; }
         if (find_shared(f.character, c.name)) { spdlog::error("MoveDef: {}: shared command '{}' is already defined", f.source, c.name); continue; }
         auto up = std::make_unique<SharedCommand>();
         SharedCommand& sc = *up;
@@ -993,25 +1201,27 @@ void add_shared_commands(const xmlmove::File& f) {
             if (s.type == 1) sc.cmd.button(s.btn, s.mode, s.timer);
             else             sc.cmd.lever(s.lever, s.mode, s.timer);
         }
-        const int bit = input_commands::next_free_bit(f.character);
-        if (bit < 0 || !input_commands::add_for(f.character, sc.cmd.head(), bit, &mod_enabled, &shared_predicate, &sc)) {
+        const int base = base_of(f.character);
+        const int bit = input_commands::next_free_bit(base);
+        if (bit < 0 || !input_commands::add_for(base, sc.cmd.head(), bit, &mod_enabled, &shared_predicate, &sc)) {
             spdlog::error("MoveDef: {}: no free command bit for shared command '{}'", f.source, c.name);
             continue;
         }
         sc.bit = bit;
         shared_commands().push_back(std::move(up));
-        spdlog::info("MoveDef: shared command '{}' ({}) on bit {}", c.name, f.character == 0 ? "Nero" : "Dante", bit);
+        spdlog::info("MoveDef: shared command '{}' ({}) on bit {}", c.name, character_name(f.character), bit);
     }
 }
 
 // The dispatch detours call this for every tick of a vanilla move (MoveRegistry::vanilla_tick): an overlay with that id
 // evaluates its <next>s, on the stage's motion only when motion= is given. True = a hand-off happened and the game's
 // function must not run this tick (its phase word now belongs to the new move).
-bool __stdcall overlay_tick(int character, uint32_t id, uintptr_t pl) {
+bool __stdcall overlay_tick(int base, uint32_t id, uintptr_t pl) {
     if (!mod_enabled) return false;
+    const int character = character_of(pl);   // `base` is the dispatch's (Nero's or Dante's code); the player may be another character on it
     for (auto& up : moves()) {
         Move& m = *up;
-        if (!m.def.overlay || !m.enabled || m.def.character != character) continue;
+        if (!m.def.overlay || !m.enabled || base_of(m.def.character) != base || !player_types::runs_on(m.def.character, character)) continue;
         if (!covers(m, id)) continue;
         const xmlmove::Stage& st = m.stage();
         if (st.motion >= 0 && (int)at<uint32_t>(pl, pl::mMotionCtrl0No) != st.motion) continue;
@@ -1021,7 +1231,7 @@ bool __stdcall overlay_tick(int character, uint32_t id, uintptr_t pl) {
         ++s.stage_ticks;
         count_idle(s, pl);
         if (!st.cancels.empty()) open_cancel_gate(st, pl);   // the game's function may open it later than the file's first cancel
-        run_fx(st, s, pl);
+        run_fx(m, st, s, pl);
         if (run_nexts(m, pl)) { ++m.entries; return true; }
     }
     return false;
@@ -1094,6 +1304,7 @@ bool build_overlay_script(const xmlmove::Stage& st, const uint8_t* game, PlayerS
 
 // After updateMotion: a lower-half script that hasn't run yet, on an attack an overlay covers, on the motion it names.
 void __stdcall after_update_motion(uintptr_t pl) {
+    if (pl) restore_weapons(pl);                       // every tick, whatever the action: leaving the move restores
     if (!mod_enabled || !pl || at<uint32_t>(pl, pl::mBdyActionLowerNo) != 12) return;
     const uintptr_t mgr = pl + kLowerCharTblMgr;
     const uint8_t* top = at<const uint8_t*>(mgr, 0x0C);
@@ -1103,7 +1314,7 @@ void __stdcall after_update_motion(uintptr_t pl) {
     const int character = character_of(pl);
     for (auto& up : moves()) {
         Move& m = *up;
-        if (!m.def.overlay || !m.enabled || m.def.character != character || !covers(m, id)) continue;
+        if (!m.def.overlay || !m.enabled || !player_types::runs_on(m.def.character, character) || !covers(m, id)) continue;
         const xmlmove::Stage& st = m.stage();
         if (st.motion != motion || (st.cancels.empty() && st.triggers.empty())) continue;
         PlayerState& s = m.state_for(pl);
@@ -1168,17 +1379,43 @@ void load_all() {
     for (const fs::directory_entry& e : fs::directory_iterator(folder))
         if (e.is_regular_file() && _stricmp(e.path().extension().string().c_str(), ".xml") == 0) files.push_back(e.path().string());
     std::sort(files.begin(), files.end());
-    // pass 1: parse everything, so names resolve whatever the file order
+    // pass 1: parse everything, so names resolve whatever the file order; a file naming a character nobody has
+    // registered yet waits for it (a plugin adds its characters at start-up, after this: on_character_added)
     std::vector<xmlmove::File> parsed;
     for (const std::string& p : files) {
         xmlmove::File f;
-        if (xmlmove::load(p.c_str(), f)) parsed.push_back(std::move(f));
+        if (!xmlmove::load(p.c_str(), f)) continue;
+        if (f.character < 0 && !f.character_name.empty()) {
+            waiting().push_back(p);
+            spdlog::info("MoveDef: {}: character '{}' isn't registered yet; the file loads when it is", p, f.character_name);
+            continue;
+        }
+        parsed.push_back(std::move(f));
     }
     // pass 2: the shared commands (a move's <input> may name one from another file)
     for (const xmlmove::File& f : parsed) add_shared_commands(f);
     // pass 3: the moves, with every parsed file in reach for <follows move=> names
     for (xmlmove::File& f : parsed) if (!f.commands_only) add_move(std::move(f), parsed);
     spdlog::info("MoveDef: {} move(s), {} shared command(s) loaded from {}", moves().size(), shared_commands().size(), folder);
+}
+
+// sdk/PlayerTypes' listener: a character was added (a plugin's, at start-up): load the waiting files that name it, the
+// same three passes as load_all over them. Their rows go in before the game hands its tables to a player (plugins add
+// characters while dmc4_hook starts).
+void on_character_added(int character) {
+    std::vector<xmlmove::File> parsed;
+    std::vector<std::string> still;
+    for (const std::string& p : waiting()) {
+        xmlmove::File f;
+        if (!xmlmove::load(p.c_str(), f)) continue;
+        if (f.character < 0) { still.push_back(p); continue; }
+        parsed.push_back(std::move(f));
+    }
+    waiting() = std::move(still);
+    if (parsed.empty()) return;
+    for (const xmlmove::File& f : parsed) add_shared_commands(f);
+    for (xmlmove::File& f : parsed) if (!f.commands_only) add_move(std::move(f), parsed);
+    spdlog::info("MoveDef: character {} registered: its waiting files are in ({} move(s) loaded in all)", character_name(character), moves().size());
 }
 
 // Re-read every loaded move's file: tunables, slots, cancels, launch, command steps change in place; the id, the row
@@ -1192,6 +1429,7 @@ void reload() {
         if (!e.is_regular_file() || _stricmp(e.path().extension().string().c_str(), ".xml") != 0) continue;
         xmlmove::File f;
         if (!xmlmove::load(e.path().string().c_str(), f)) continue;
+        if (f.character < 0 && !f.character_name.empty()) continue;   // its character isn't registered: still waiting
         if (f.commands_only) {
             for (const xmlmove::Command& c : f.shared_commands)
                 if (SharedCommand* sc = find_shared(f.character, c.name)) {
@@ -1217,7 +1455,7 @@ void reload() {
         m->def = std::move(f);
         m->motion_set = -1;
         if (old_reserved && (old_owner != "MoveDef " + m->def.name || m->def.lmt.bank < 0))
-            motion_registry::reserve(old_owner.c_str(), old_character, -1);
+            motion_registry::reserve(old_owner.c_str(), base_of(old_character), -1);
         register_lmt(*m);
         if (old_set >= 0) motion_registry::remove(old_set);
         if (m->def.command.present && had_cmd) build_command(*m);          // the steps are read in place by the game
@@ -1252,7 +1490,8 @@ void write_example() {
            "     To try it: delete the line right after this comment (it opens the comment around the move) and the last\n"
            "     line of the file (it closes it), save, restart the game, and look for my_first_move under Moves in the\n"
            "     panel. Then copy this file under a new name and make it your own:\n"
-           "     every file needs its own name and id (Nero 0x34 and up, Dante 0x6C and up). -->\n"
+           "     every file needs its own name and id (Nero 0x34 and up, Dante 0x6C and up). character= is pl000 / nero,\n"
+           "     pl006 / dante, or a character a plugin adds (its name or file prefix; it shares its base's ids). -->\n"
            "<!--\n"
            "<move name=\"my_first_move\" character=\"pl000\" id=\"0x60\" version=\"2\">\n"
            "  <table attr=\"command\" air=\"ground\" start=\"true\" cancel=\"true\">\n"
@@ -1304,6 +1543,7 @@ using namespace movedef;
 std::optional<std::string> MoveDef::on_initialize() {
     rollback::add("MoveDef states", &movedef::save_rollback, &movedef::load_rollback);
     load_all();
+    player_types::on_added(&on_character_added);   // files naming a character added later (a plugin's) load then
     move_registry::set_vanilla_tick(&overlay_tick);
     if (!input_commands::hook_installed) {       // Gerb installs the same hook when it is built in; one installer only
         if (!install_hook_absolute(0x7A83B5, hook_cmd, &input_commands::detour, &input_commands::jmp_ret, 8)) {
@@ -1328,7 +1568,7 @@ void MoveDef::on_frame(fmilliseconds& dt) {
     uPlayer_old* pl = devil4_sdk::get_local_player();
     if (!pl) return;
     const int character = character_of((uintptr_t)pl);
-    for (auto& m : moves()) if (m->enabled && m->def.character == character) ensure_bank(*m, (uintptr_t)pl);
+    for (auto& m : moves()) if (m->enabled && player_types::runs_on(m->def.character, character)) ensure_bank(*m, (uintptr_t)pl);
 }
 
 void MoveDef::on_gui_frame(int display) {
@@ -1361,10 +1601,10 @@ void MoveDef::on_gui_frame(int display) {
             if (ImGui::Checkbox(m.def.name.c_str(), &m.enabled)) apply_row(m);
             ImGui::SameLine();
             if (m.def.overlay)
-                ImGui::Text("%s overlay on vanilla id %#x | hand-offs %d | scripts %d", m.def.character == 0 ? "Nero" : "Dante", m.def.id, m.entries, m.scripts);
+                ImGui::Text("%s overlay on vanilla id %#x | hand-offs %d | scripts %d", character_name(m.def.character), m.def.id, m.entries, m.scripts);
             else
                 ImGui::Text("%s id %#x | lmt '%s' %s | command bit %d (row cmd %u) | entries %d",
-                            m.def.character == 0 ? "Nero" : "Dante", m.def.id, m.def.lmt.path.c_str(),
+                            character_name(m.def.character), m.def.id, m.def.lmt.path.c_str(),
                             m.motion_set >= 0 ? motion_registry::describe(m.motion_set, (uintptr_t)devil4_sdk::get_local_player()).c_str()
                                               : ("bank " + std::to_string(m.def.lmt.bank)).c_str(),
                             m.cmd_bit, m.cmd_id, m.entries);

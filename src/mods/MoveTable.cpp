@@ -52,7 +52,7 @@ int MoveTable::backForwardQuickDrive = 0;
 static uint8_t s_id_allowed = 0;
 static bool __stdcall id_allowed_thunk(uint32_t id, uintptr_t player) {   // a plain name for the asm
     const int character = *(int*)(player + 0x1494) == 1 ? move_registry::NERO : move_registry::DANTE;   // uPlayer::mPlayerID
-    return move_registry::id_allowed(character, id);
+    return move_registry::id_allowed_for(character, id, player);   // the entry's gate: a move of another character on this base
 }
 naked void detour0(void) { // MoveTable toggle() function
     _asm {

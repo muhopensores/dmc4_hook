@@ -568,6 +568,8 @@ set(SDK_SRC
     sdk/EnemyStep.cpp
     sdk/PlayerTypes.hpp
     sdk/PlayerTypes.cpp
+    sdk/PlayerClasses.hpp
+    sdk/PlayerClasses.cpp
     sdk/BossMoves.hpp
     sdk/BossMoves.cpp
     sdk/PlayerExt.hpp

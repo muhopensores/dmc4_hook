@@ -1,18 +1,23 @@
 #include "PlayerTypes.hpp"
+#include "../utility/FunctionHook.hpp"
+#include <cstring>
+#include <memory>
 
 namespace player_types {
 namespace {
 
-struct Type {
-    const char* name;
-    uintptr_t new_instance;   // the class's DTI newInstance: allocates from the Unit heap and constructs
-    const char* archive;      // its player archive (what aMission::load requests for it)
-    uint8_t area_type;        // the room area's player byte the game's own code reads for it (+0x28: 1 Nero, 0 Dante)
+// new_instance: the class's DTI newInstance (allocates from the Unit heap and constructs); archive: its player archive
+// (what aMission::load requests for it); area_type: the room area's player byte the game's own code reads for it
+// (+0x28: 1 Nero, 0 Dante).
+Character kTypes[kMaxCharacters] = {
+    {"Nero", "pl000", kNero, -1, nullptr, nullptr, 0x007E1A70, "rom\\player\\uPlayerNero", 1},     // uPlayerNero::newInstance (0xD680 bytes)
+    {"Dante", "pl006", kDante, -1, nullptr, nullptr, 0x007B2130, "rom\\player\\uPlayerDante", 0},  // uPlayerDante::newInstance (0x152F0 bytes)
 };
-constexpr Type kTypes[] = {
-    {"Nero", 0x007E1A70, "rom\\player\\uPlayerNero", 1},     // uPlayerNero::newInstance (0xD680 bytes)
-    {"Dante", 0x007B2130, "rom\\player\\uPlayerDante", 0},   // uPlayerDante::newInstance (0x152F0 bytes)
-};
+int g_count = 2;
+
+constexpr int kMaxListeners = 8;
+void (*g_listeners[kMaxListeners])(int) = {};
+int g_listener_count = 0;
 
 constexpr uintptr_t kResourceInstance = 0x00E552D0;   // sDevil4Resource*
 constexpr uintptr_t kResCreate = 0x008DF530;          // sResource::create: eax = instance; DTI, path, flags; retn 0Ch
@@ -89,7 +94,7 @@ bool hook_installed = false;
 
 int count()
 {
-    return (int)(sizeof kTypes / sizeof kTypes[0]);
+    return g_count;
 }
 
 const char* name(int character)
@@ -102,7 +107,124 @@ void* make(int character)
     if (character < 0 || character >= count()) {
         return nullptr;
     }
+    if (kTypes[character].make_fn) {
+        return kTypes[character].make_fn(character);
+    }
+    if (!kTypes[character].new_instance) {
+        return nullptr;
+    }
     return ((void* (*)())kTypes[character].new_instance)();
+}
+
+int add(const Character& c)
+{
+    if (g_count >= kMaxCharacters || !c.name || !*c.name) {
+        return -1;
+    }
+    if (find(c.name) >= 0 || (c.file && *c.file && find(c.file) >= 0)) {
+        return -1;
+    }
+    if (c.base != kNero && c.base != kDante) {
+        return -1;
+    }
+    if (c.parent >= g_count || (c.parent >= 0 && base(c.parent) != c.base)) {
+        return -1;   // a parent's moves run on its base's machinery: the same base only
+    }
+    Character& t = kTypes[g_count];
+    t = c;
+    if (!t.archive) {
+        t.archive = kTypes[c.base].archive;
+    }
+    t.area_type = kTypes[c.base].area_type;
+    const int n = g_count++;
+    for (int i = 0; i < g_listener_count; ++i) {
+        g_listeners[i](n);
+    }
+    return n;
+}
+
+void on_added(void (*fn)(int character))
+{
+    if (fn && g_listener_count < kMaxListeners) {
+        g_listeners[g_listener_count++] = fn;
+    }
+}
+
+int find(const char* name_or_file)
+{
+    if (!name_or_file || !*name_or_file) {
+        return -1;
+    }
+    for (int i = 0; i < g_count; ++i) {
+        if (_stricmp(kTypes[i].name, name_or_file) == 0 || (kTypes[i].file && _stricmp(kTypes[i].file, name_or_file) == 0)) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+const char* file(int character)
+{
+    return character >= 0 && character < count() ? kTypes[character].file : nullptr;
+}
+
+int base(int character)
+{
+    return character >= 0 && character < count() ? kTypes[character].base : -1;
+}
+
+int parent(int character)
+{
+    return character >= 0 && character < count() ? kTypes[character].parent : -1;
+}
+
+int of(uintptr_t player)
+{
+    if (!player) {
+        return -1;
+    }
+    for (int i = g_count - 1; i >= 2; --i) {
+        if (kTypes[i].is && kTypes[i].is(player, kTypes[i].ctx)) {
+            return i;
+        }
+    }
+    return *(const int*)(player + 0x1494) == 1 ? kNero : kDante;   // uPlayer::mPlayerID
+}
+
+bool dante_role(uintptr_t player)
+{
+    return player && *(const int*)(player + 0x1494) != 1;
+}
+
+bool nero_role(uintptr_t player)
+{
+    return player && *(const int*)(player + 0x1494) == 1;
+}
+
+bool is_dante_base(int character)
+{
+    return base(character) == kDante;
+}
+
+bool is_nero_base(int character)
+{
+    return base(character) == kNero;
+}
+
+bool has_base_object(uintptr_t player)
+{
+    const int c = of(player);
+    return c >= 0 && !kTypes[c].own_object;
+}
+
+bool runs_on(int move_character, int player_character)
+{
+    for (int c = player_character, depth = 0; c >= 0 && depth < kMaxCharacters; c = parent(c), ++depth) {
+        if (c == move_character) {
+            return true;
+        }
+    }
+    return false;
 }
 
 void set_player1(int character)
@@ -140,6 +262,22 @@ void enforce()
 bool player1_ready()
 {
     return g_player1 >= 0 && archive_loaded();
+}
+
+bool install_hook()
+{
+    static std::unique_ptr<FunctionHook> hook;
+    if (hook_installed) {
+        return true;
+    }
+    hook = std::make_unique<FunctionHook>(kSite, (uintptr_t)&detour);
+    if (!hook->create()) {
+        hook.reset();
+        return false;
+    }
+    jmp_ret = kSite + 6;
+    hook_installed = true;
+    return true;
 }
 
 // aRoom::setRoom 0x40D899 (ebx = 0 there, the code after reads only eax): our player 1 goes to 0x40D90C, past the
