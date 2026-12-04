@@ -3,6 +3,8 @@
 #include "DanteAirDodge.hpp"
 #include "sdk/Devil4.hpp"
 #include "sdk/MoveRegistry.hpp"
+#include "sdk/PlayerClasses.hpp"
+#include "sdk/PlayerTypes.hpp"
 #include "sdk/StringData.hpp"
 #include "sdk/sRender.hpp"
 // mods that require this:
@@ -46,13 +48,20 @@ int MoveTable::backForwardQuickDrive = 0;
 }*/
 
 // 0x803C67 in uPlayer::checkAtck: `test [ecx+eax*4+18h], edx` is the unlocked-moves bitset test (ebx = atckId,
-// eax = atckId / 32, edx = 1 << (atckId % 32), esi = the uPlayer); a row whose id has no bit is skipped. A registered
-// id of the player's character whose mod is enabled is let through (sdk/MoveRegistry.hpp); every other id takes the
-// game's test. (The character matters: Nero's custom ids are Dante vanilla ids, which stay locked until bought.)
+// eax = atckId / 32, edx = 1 << (atckId % 32), esi = the uPlayer); a row whose id has no bit is skipped. The answer by
+// the registry (sdk/MoveRegistry.hpp), keyed by the owner of the player's table:
+//   1 allow: a registered id whose mod is enabled and whose gate lets this player through;
+//   2 deny: a registered id refused (mod off, or a move of another character on this base), and on a player class with
+//     a table of its own (sdk/PlayerClasses) every id it hasn't registered (its ids aren't its base's: no save bits);
+//   0 the game's test: an unregistered id of a base table (vanilla moves, bought or not).
+// (The character matters: Nero's custom ids are Dante vanilla ids, which stay locked until bought.)
 static uint8_t s_id_allowed = 0;
-static bool __stdcall id_allowed_thunk(uint32_t id, uintptr_t player) {   // a plain name for the asm
+static uint8_t __stdcall id_allowed_thunk(uint32_t id, uintptr_t player) {   // a plain name for the asm
+    const int owner = player_classes::table_owner(player_types::of(player));
+    if (owner >= 0) return move_registry::id_allowed_for(owner, id, player) ? 1 : 2;
     const int character = *(int*)(player + 0x1494) == 1 ? move_registry::NERO : move_registry::DANTE;   // uPlayer::mPlayerID
-    return move_registry::id_allowed_for(character, id, player);   // the entry's gate: a move of another character on this base
+    if (!move_registry::registered(character, id)) return 0;
+    return move_registry::id_allowed_for(character, id, player) ? 1 : 2;
 }
 naked void detour0(void) { // MoveTable toggle() function
     _asm {
@@ -62,8 +71,10 @@ naked void detour0(void) { // MoveTable toggle() function
             call id_allowed_thunk                 // __stdcall: pops it; result in al
             mov byte ptr [s_id_allowed], al
             popad
-            cmp byte ptr [s_id_allowed], 0
-            jne retcode
+            cmp byte ptr [s_id_allowed], 1
+            je retcode
+            cmp byte ptr [s_id_allowed], 2
+            je jecode
             test [ecx+eax*4+0x18], edx
             je jecode
         retcode:

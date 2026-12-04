@@ -167,6 +167,10 @@ struct AirJump {                                        // <air_jump cost= requi
     int per_air = 0;                                    // starts between landings, 0 = no cap
 };
 
+struct SpeedRange {                                     // <speed from= to= value=>: the motion's speed while its frame is in [from, to)
+    float from = 0.0f, to = 0.0f, value = 1.0f;
+};
+
 struct Stage {
     std::string name;
     int motion = -1;                                    // motion="bank:slot" as a word, when no <slot>s (a vanilla motion)
@@ -180,6 +184,8 @@ struct Stage {
     bool enemy_step = true;                             // the enemy step can interrupt from frame 0 (checkEmJumpBegin)
     uint32_t eat_press = 0;                             // eat_press="jump": button bits eaten until released after entry
     int watchdog = 60;                                  // ticks without motion progress before the move bails out
+    float lockon_turn = -1.0f;                          // lockon_turn="deg": at entry, turn toward the lock-on target (or the stick) at that many degrees a frame; < 0 = no
+    std::vector<SpeedRange> speeds;                     // sorted by from at load
     std::vector<Slot> slots;
     std::vector<Cancel> cancels;                        // sorted by frame at load
     std::vector<Trigger> triggers;                      // sorted by frame at load

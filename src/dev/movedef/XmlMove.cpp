@@ -321,6 +321,16 @@ bool load(const char* path, File& out) {
         s.enemy_step  = bnum(st.attribute("enemy_step"), true);
         s.eat_press   = button_bits(st.attribute("eat_press").as_string());
         s.watchdog    = (int)num(st.attribute("watchdog"), 60);
+        s.lockon_turn = fnum(st.attribute("lockon_turn"), -1.0f);
+        for (pugi::xml_node sp : st.children("speed")) {
+            SpeedRange r;
+            r.from  = fnum(sp.attribute("from"), 0.0f);
+            r.to    = fnum(sp.attribute("to"), 0.0f);
+            r.value = fnum(sp.attribute("value"), -1.0f);
+            if (r.value <= 0.0f || r.to <= r.from) { spdlog::warn("MoveDef: {}: <speed> needs from < to and value > 0", path); continue; }
+            s.speeds.push_back(r);
+        }
+        std::stable_sort(s.speeds.begin(), s.speeds.end(), [](const SpeedRange& a, const SpeedRange& b) { return a.from < b.from; });
         for (pugi::xml_node sl : st.children("slot")) {
             Slot slot;
             slot.dir   = dir_from_name(sl.attribute("dir").as_string());

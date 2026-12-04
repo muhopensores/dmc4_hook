@@ -13,7 +13,10 @@
 // hid every later mod's id, and Dante's dispatch gated on one mod froze players with that mod off (2026-10-22/24).
 //
 // Registration is static data (plain arrays), so a mod may register from its on_initialize whatever the mod order.
-// Ids are per character (Nero's new ids start at 0x34, Dante's at 0x6C), and so is the gate: Nero's custom ids overlap
+// `character` is the owner of the attack table the row is in: a base (NERO / DANTE: their tables, MoveTable) or a
+// player class with a table of its own (sdk/PlayerClasses table_owner; its ids are its own, from 1, and its slot 156
+// dispatches them here; ids it hasn't registered are refused by checkAtck's gate).
+// Ids are per character (Nero's new ids start at 0x34, Dante's at 0x6D), and so is the gate: Nero's custom ids overlap
 // Dante's vanilla ones (Gerb 0x40 / 0x41, FreeRide 0x42), and a character-agnostic gate unlocked those Dante moves
 // whenever the Nero mod was on (until 2026-11-04).
 namespace move_registry {
@@ -23,7 +26,7 @@ namespace move_registry {
     // the state function MoveTable calls every tick while the move is the current attack: (player, atckId)
     typedef void (__stdcall *StateFn)(uintptr_t player, uint32_t atck_id);
 
-    constexpr int kMaxMoves = 32;
+    constexpr int kMaxMoves = 256;   // a ported character brings its whole move list (SE Vergil: 67 rows)
 
     // A per-player gate (optional): false keeps the id locked for that player. `character` here is the BASE whose table
     // holds the row (sdk/PlayerTypes.hpp); characters built on that base share its rows and ids, so a move of one of
@@ -44,6 +47,7 @@ namespace move_registry {
     // read by MoveTable's detours
     bool __stdcall id_allowed(int character, uint32_t id);                        // an enabled entry of this character + id
     bool __stdcall id_allowed_for(int character, uint32_t id, uintptr_t player); // ... whose gate lets this player through
+    bool registered(int character, uint32_t id);                                 // an entry exists (enabled or not)
     void __stdcall dispatch(int character, uint32_t id, uintptr_t player);        // run the entry's fn if enabled
 
     // A tick on a VANILLA move (MoveDef overlays): called by the dispatch detours before the game's own state function

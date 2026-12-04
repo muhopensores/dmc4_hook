@@ -7,6 +7,7 @@
 #include "../../sdk/InputCommand.hpp"
 #include "../../sdk/CtnScript.hpp"
 #include "../../sdk/MoveRegistry.hpp"
+#include "../../sdk/PlayerClasses.hpp"
 #include "../../sdk/MotionRegistry.hpp"
 #include "../../sdk/MtMath.hpp"
 #include "../../sdk/MtDTI.hpp"        // the held weapon's class (<lmt weapon_class=>)
@@ -44,12 +45,18 @@ constexpr int PHASE_ENTRY = 0, PHASE_WAIT = 1, PHASE_AIRBORNE = 2;   // the game
 
 constexpr uintptr_t fn_setActionLand    = 0x007AA6A0;   // uPlayer::setActionLand(this@ecx)
 constexpr uintptr_t fn_checkEmJumpBegin = 0x00804970;   // uPlayer::checkEmJumpBegin, __usercall this@edi, result@al
-constexpr uintptr_t MIN_ID[2] = { 0x34, 0x6C };          // first free atckId by base: Nero (moveActAtckU ends at 0x33), Dante (vanilla ends at 0x6B)
+// first free atckId by base: Nero (moveActAtckU ends at 0x33), Dante (moveActAtckL 0x7CD1A1 switches on id - 1 up to
+// 0x6B, so 0x6C is still a vanilla case: 0x6D; until 2026-12-04 this said 0x6C)
+constexpr uintptr_t MIN_ID[2] = { 0x34, 0x6D };
 
 // A file's character (sdk/PlayerTypes) and the base whose table, dispatch, command bits and banks its moves use: Nero and
 // Dante are their own bases; a character added by a plugin runs on one of them and shares its ids (one id space per base).
 int base_of(int character) { return player_types::base(character); }
-uintptr_t min_id(int character) { return MIN_ID[base_of(character)]; }
+// Whose attack table a character's rows go into, and whose ids they are (sdk/MoveRegistry's key): a player class with a
+// table of its own (sdk/PlayerClasses table_owner), else the base. own_table: the former.
+int move_key(int character) { const int owner = player_classes::table_owner(character); return owner >= 0 ? owner : base_of(character); }
+bool own_table(int character) { return player_classes::table_owner(character) >= 0; }
+uintptr_t min_id(int character) { return own_table(character) ? 1 : MIN_ID[base_of(character)]; }
 const char* character_name(int character) { const char* n = player_types::name(character); return n ? n : "?"; }
 
 // ---- game helpers (Gerb's / DanteAirDodge's) -------------------------------------------------------------------
@@ -255,9 +262,14 @@ SharedCommand* find_shared(int character, const std::string& name) {
 
 bool shared_predicate(uintptr_t pl, void* ctx);   // below
 
-Move* find_move(uint32_t id) {
-    for (auto& m : moves()) if (m->def.id == id) return m.get();
+// a move by its registry key (move_key) and id: own-table characters' ids are their own, so ids repeat across keys
+Move* find_move(int key, uint32_t id) {
+    for (auto& m : moves()) if (m->def.id == id && move_key(m->def.character) == key) return m.get();
     return nullptr;
+}
+Move* find_move_for(uintptr_t pl, uint32_t id) {   // the move a player's attack id means
+    const int character = player_types::of(pl);
+    return character >= 0 ? find_move(move_key(character), id) : nullptr;
 }
 Move* find_overlay(const std::string& source) {    // overlays share vanilla ids: a reload finds them by file
     for (auto& m : moves()) if (m->def.overlay && _stricmp(m->def.source.c_str(), source.c_str()) == 0) return m.get();
@@ -283,8 +295,13 @@ void note(const char* fmt, ...) {
 }
 
 // ---- the row ---------------------------------------------------------------------------------------------------
+kAtckDefTbl* row_of(const Move& m) {
+    if (own_table(m.def.character)) return (kAtckDefTbl*)player_classes::row(move_key(m.def.character), m.row_marker);
+    return MoveTable::row(base_of(m.def.character), m.row_marker);
+}
+
 void apply_row(Move& m) {
-    kAtckDefTbl* row = MoveTable::row(base_of(m.def.character), m.row_marker);
+    kAtckDefTbl* row = row_of(m);
     if (!row) return;
     const bool on = mod_enabled && m.enabled;
     row->command.buffer = (m.cmd_id & 0xFF) | (on ? 0u : 0x100u);     // byte 1 = 1 keeps the row unmatchable
@@ -492,17 +509,23 @@ void open_cancel_gate(const xmlmove::Stage& st, uintptr_t pl) {
     if (gate_open(st, pl)) at<bool>(pl, pl::mIsCancelCheckEnable) = true;
 }
 
-// One <cancel> / <trigger> as a contact command (set 1 / set 0)
-template <class S> void emit_cancel(S& sc, const xmlmove::Cancel& c) {
-    if (c.categories.empty()) {
-        if (c.mode == ctn::CANCEL_CLOSE) sc.close_all();
-        else if (c.mode == ctn::CANCEL_RESERVE) sc.reserve({ C_NORM0, C_COMMAND, C_JUMP, C_CHOUHATSU, C_GUN, C_ALL });
-        else sc.open_all();
-    } else {
-        CANCEL_NO cats[8]; size_t n = 0;
-        for (int cat : c.categories) if (n < 8) cats[n++] = (CANCEL_NO)cat;
-        sc.cancels((ctn::CancelMode)c.mode, cats, n);
-    }
+// A cancel command's six bytes (contact set 1, sdk/CtnScript cancels()): C_COMMAND .. C_ALL each in byte c - 2 with its
+// mode; the three normals share byte 0 (low nibble = which), so one command holds one normal: the highest named.
+void cancel_bytes(const xmlmove::Cancel& c, uint8_t info[6]) {
+    for (int i = 0; i < 6; ++i) info[i] = 0;
+    static const int kAll[] = { C_NORM0, C_COMMAND, C_JUMP, C_CHOUHATSU, C_GUN, C_ALL };
+    int top = -1;
+    auto put = [&](int cat) {
+        if (cat >= C_NORM0 && cat <= C_NORM2) { if (cat > top) { top = cat; info[0] = (uint8_t)(c.mode | cat); } }
+        else if (cat > C_NORM2 && cat <= C_ALL) info[cat - 2] = (uint8_t)c.mode;
+    };
+    if (c.categories.empty()) for (int cat : kAll) put(cat);
+    else for (int cat : c.categories) put(cat);
+}
+template <class S> void emit_cancel(S& sc, const xmlmove::Cancel& c) {   // one command (overlays: merged with the game's)
+    uint8_t info[6];
+    cancel_bytes(c, info);
+    sc.contact(ctn::CONTACT_CANCEL, info);
 }
 template <class S> void emit_trigger(S& sc, const xmlmove::Trigger& t) {
     uint8_t info[6] = { 0, 0, 0, 0, 0, 0 };     // set 0: atck, free2, camVib, free1, free0, padVib; a zero byte changes nothing
@@ -510,22 +533,119 @@ template <class S> void emit_trigger(S& sc, const xmlmove::Trigger& t) {
     sc.contact(ctn::CONTACT_MOVE, info);
 }
 
+// <stage lockon_turn="deg">: uPlayer::setLockOnTargetAngle (vtable slot 173, 0x820BD0, thiscall, retn 18h) as SE's
+// attack starts call it (uPlayerSE::setBasicLandAction, Vergil's combos: (1, 0, 0, 0, 0.419 rad, 0)): the facing turns
+// toward the lock-on target, or the stick without one, at that speed per frame (cRotateCtrl::request(target, speed):
+// in the game a stick held sideways turned Vergil's combo A4 144 degrees, 2026-12-04).
+void lockon_turn(uintptr_t pl, float degrees) {
+    using Fn = void*(__fastcall*)(uintptr_t, void*, int, int, int, int, float, int);
+    const Fn fn = (Fn)(*(const uintptr_t* const*)pl)[173];
+    fn(pl, nullptr, 1, 0, 0, 0, degrees * 0.0174532925f, 0);
+}
+
+// <speed from= to= value=>: the stage's motion plays at `value` while its frame is in a range, else at the stage's
+// speed (SE's group-2 bits 0x15 / 0x16, re-derived every tick there too). uModel::MotionArray[0].mSpeed (+0x354) of
+// the body and the coat (ThirdPersonAim's strafe uses the same field).
+constexpr uintptr_t kModelSlot0Speed = 0x330 + 0x24;
+void drive_speed(const xmlmove::Stage& st, uintptr_t pl) {
+    const float frame = at<float>(pl, pl::mMotionFrame0);
+    float want = st.speed;
+    for (const xmlmove::SpeedRange& r : st.speeds) {
+        if (r.from > frame) break;
+        if (frame < r.to) want = r.value;
+    }
+    if (at<float>(pl, kModelSlot0Speed) == want) return;
+    at<float>(pl, kModelSlot0Speed) = want;
+    if (const uintptr_t coat = at<uintptr_t>(pl, 0x20C4)) at<float>(coat, kModelSlot0Speed) = want;   // uPlayer::mpCoatMdl
+}
+
 // First tick after the motion request: replace the borrowed script with one built from the stage's <cancel>s.
+// The script writes contact sets into a buffer the game reads once a tick (uPlayer::updateContactInfoSub 0x7AB770), so
+// two set-1 commands in one tick keep only the last: a frame's <cancel>s are merged into one command (each category's
+// byte carries its own mode). The three normals share byte 0, and a byte whose low nibble is n first clears entries
+// 0..n-1 of its cancelNoTbl row (0xC7781C): writing C_NORM1 shuts C_NORM0, C_NORM2 shuts both. So the highest normal
+// written goes in that command, and each normal below it that should be open (or was named) gets its own command
+// kNextTickFrames later, highest first (a tick can pass more than one motion frame: the game's turbo speed is 1.2, SE
+// motion speeds go to 1.3): the windows end up as the file says (SE's windows are independent bits: Vergil's
+// combos lost C_NORM0 when C_NORM1 opened, then C_NORM1 itself when the restore shared its tick, 2026-12-04).
+// A stage that names C_NORM1 or C_NORM2 has its normal windows driven directly (drive_normals), not through the
+// script: the script's byte 0 holds one normal, and writing a higher one shuts the lower (see arm_script), so two open
+// normals always had a gap of a tick or two (SE Vergil's air combo: a press in the gap started combo A1 again instead
+// of A3, 2026-12-04). Stages using C_NORM0 alone keep the script path.
+bool direct_normals(const xmlmove::Stage& st) {
+    for (const xmlmove::Cancel& c : st.cancels)
+        for (int cat : c.categories) if (cat == C_NORM1 || cat == C_NORM2) return true;
+    return false;
+}
+
+// Every tick of such a stage: each normal's mMotCncl[k].mStat (+0x30C0 + k * 0x2C, +4; 1 buffer, 2 open) as the stage's
+// <cancel>s at or before the motion frame leave it, the way SE re-derives its windows every tick; closing also drops a
+// buffered press (+8, as updateContactInfoSub's close does). Written only when it changes, so a buffered press stays.
+void drive_normals(const xmlmove::Stage& st, uintptr_t pl) {
+    const float frame = at<float>(pl, pl::mMotionFrame0);
+    uint8_t want[3] = { 0, 0, 0 };
+    for (const xmlmove::Cancel& c : st.cancels) {
+        if (c.frame > frame) break;                 // sorted by frame
+        const uint8_t s = c.mode == ctn::CANCEL_OPEN ? 2 : c.mode == ctn::CANCEL_RESERVE ? 1 : 0;
+        if (c.categories.empty()) want[C_NORM0] = s;
+        for (int cat : c.categories) if (cat >= C_NORM0 && cat <= C_NORM2) want[cat] = s;
+    }
+    for (int k = C_NORM0; k <= C_NORM2; ++k) {
+        const uintptr_t w = pl + 0x30C0 + 0x2C * k;
+        if (at<uint32_t>(w, 4) == want[k]) continue;
+        at<uint32_t>(w, 4) = want[k];
+        if (!want[k]) at<uint8_t>(w, 8) = 0;
+    }
+}
+
+constexpr float kNextTickFrames = 2.0f;
 void arm_script(const xmlmove::Stage& st, PlayerState& s, uintptr_t pl) {
     if (s.script_set) return;
     s.script_set = true;
     if (st.cancels.empty() && st.triggers.empty()) return;
+    struct Cmd { float frame; uint8_t set; uint8_t info[6]; };
+    std::vector<Cmd> cmds;
+    uint8_t windows[8] = {};             // each window's state as the script leaves it: 0 closed, else the mode
+    static const int kAll[] = { C_NORM0, C_COMMAND, C_JUMP, C_CHOUHATSU, C_GUN, C_ALL };
+    const bool direct = direct_normals(st);
+    for (size_t i = 0; i < st.cancels.size();) {
+        const float frame = st.cancels[i].frame;
+        uint8_t mode[8] = {};            // the mode named at this frame (0 = not named)
+        for (; i < st.cancels.size() && st.cancels[i].frame == frame; ++i) {
+            const xmlmove::Cancel& c = st.cancels[i];
+            auto name = [&](int cat) { if (cat >= 0 && cat < 8) { mode[cat] = (uint8_t)c.mode; windows[cat] = c.mode == ctn::CANCEL_CLOSE ? 0 : (uint8_t)c.mode; } };
+            if (c.categories.empty()) for (int cat : kAll) name(cat);
+            else for (int cat : c.categories) name(cat);
+        }
+        Cmd first{ frame, ctn::CONTACT_CANCEL, {} };
+        for (int cat = C_COMMAND; cat <= C_ALL; ++cat) first.info[cat - 2] = mode[cat];
+        if (direct) { cmds.push_back(first); continue; }   // the normals: drive_normals
+        int top = -1;
+        for (int k = C_NORM2; k >= C_NORM0 && top < 0; --k) if (mode[k]) top = k;
+        float next = frame;
+        for (int k = top; k >= C_NORM0; --k) {
+            const uint8_t m = k == top || mode[k] ? mode[k] : windows[k];
+            if (!m) continue;
+            if (k == top) { first.info[0] = (uint8_t)(m | k); continue; }
+            next += kNextTickFrames;
+            Cmd more{ next, ctn::CONTACT_CANCEL, {} };
+            more.info[0] = (uint8_t)(m | k);
+            cmds.push_back(more);
+        }
+        cmds.push_back(first);
+    }
+    for (const xmlmove::Trigger& t : st.triggers) {
+        Cmd c{ t.frame, ctn::CONTACT_MOVE, {} };
+        c.info[t.byte] = t.value;          // set 0: atck, free2, camVib, free1, free0, padVib; a zero byte changes nothing
+        cmds.push_back(c);
+    }
+    std::stable_sort(cmds.begin(), cmds.end(), [](const Cmd& a, const Cmd& b) { return a.frame < b.frame; });
     auto& sc = s.script;
     sc.reset();
-    // cancels and triggers merged by frame (both lists are sorted)
-    size_t ci = 0, ti = 0;
     float cur = -1.0f;
-    while (ci < st.cancels.size() || ti < st.triggers.size()) {
-        const bool take_cancel = ti >= st.triggers.size() || (ci < st.cancels.size() && st.cancels[ci].frame <= st.triggers[ti].frame);
-        const float frame = take_cancel ? st.cancels[ci].frame : st.triggers[ti].frame;
-        if (frame != cur) { sc.wait(frame); cur = frame; }
-        if (take_cancel) emit_cancel(sc, st.cancels[ci++]);
-        else             emit_trigger(sc, st.triggers[ti++]);
+    for (const Cmd& c : cmds) {
+        if (c.frame != cur) { sc.wait(c.frame); cur = c.frame; }
+        sc.contact(c.set, c.info);
     }
     sc.end();
     devil4_sdk::install_ctn_script((void*)pl, sc.data());
@@ -928,6 +1048,7 @@ void run_stage(Move& m, uintptr_t pl) {
         if (st.air_jump.cost > 0) at<char>(pl, pl::mWJumpCnt) += (char)st.air_jump.cost;
         if (st.ctn_bank >= 0) devil4_sdk::borrow_ctn((void*)pl, (uint32_t)st.ctn_bank, (uint32_t)st.ctn_slot);
         request_motion(pl, motion, st.attr, st.interp, st.start, st.speed);
+        if (st.lockon_turn >= 0.0f) lockon_turn(pl, st.lockon_turn);
         {   // the held weapon mirrors the block of the move's own LMT (<lmt weapon=>): drive_weapon from the next tick
             const xmlmove::Slot* sl = slot_for(st, dir);
             const int block = sl ? sl->block : st.block;
@@ -952,6 +1073,8 @@ void run_stage(Move& m, uintptr_t pl) {
         count_idle(s, pl);
         eat_held_press(st, s, pl);
         arm_script(st, s, pl);
+        if (direct_normals(st)) drive_normals(st, pl);
+        if (!st.speeds.empty()) drive_speed(st, pl);
         open_cancel_gate(st, pl);
         run_fx(m, st, s, pl);
         drive_weapon(m, s, pl);
@@ -995,6 +1118,8 @@ void run_stage(Move& m, uintptr_t pl) {
         count_idle(s, pl);
         eat_held_press(st, s, pl);
         arm_script(st, s, pl);
+        if (direct_normals(st)) drive_normals(st, pl);
+        if (!st.speeds.empty()) drive_speed(st, pl);
         open_cancel_gate(st, pl);
         run_fx(m, st, s, pl);
         drive_weapon(m, s, pl);
@@ -1034,6 +1159,10 @@ bool validate(const xmlmove::File& f) {
     if (f.stages.empty())          { spdlog::error("MoveDef: {}: no <stage>", f.source); return false; }
     if (f.stages[0].motion > 0xFFF) {  // the bank is one nibble; .ctn banks 10-29 (Buster grabs) play from motion bank 15
         spdlog::error("MoveDef: {}: motion= bank {} is past 15 (motion banks are 0-15; a Buster grab plays from bank 15)", f.source, f.stages[0].motion >> 8);
+        return false;
+    }
+    if (f.overlay && own_table(f.character)) {   // its ids are its own: there's no vanilla move under them
+        spdlog::error("MoveDef: {}: {} has an attack table of its own: no vanilla moves to overlay", f.source, f.character_name);
         return false;
     }
     if (f.overlay) {               // a vanilla move's overlay: its <next>s, its runtime timeline, its script changes
@@ -1144,7 +1273,7 @@ void build_command(Move& m) {
 
 void add_move(xmlmove::File&& f, const std::vector<xmlmove::File>& pending) {
     if (!validate(f)) return;
-    if (Move* dup = find_move(f.id)) {
+    if (Move* dup = find_move(move_key(f.character), f.id)) {
         if (!(dup->def.overlay && f.overlay)) {   // overlays own no row: several files may cover one vanilla id
             spdlog::error("MoveDef: {}: id {:#x} is already '{}' ({})", f.source, f.id, dup->def.name, dup->def.source);
             return;
@@ -1179,9 +1308,12 @@ void add_move(xmlmove::File&& f, const std::vector<xmlmove::File>& pending) {
         const uint32_t info = (t.start ? 1u : 0u) | (t.cancel ? 2u : 0u) | (t.repeat ? 4u : 0u);
         const uint32_t words[14] = { t.attr, m.def.id, t.level, info, (m.cmd_id & 0xFF) | 0x100u, (uint32_t)t.weapon, (uint32_t)t.style,
                                      t.etc, t.air, cw[0], cw[1], cw[2], cw[3], cw[4] };
-        m.row_marker = MoveTable::add_row(base, words);
+        m.row_marker = own_table(m.def.character) ? player_classes::add_row(move_key(m.def.character), words)
+                                                  : MoveTable::add_row(base, words);
     }
-    move_registry::register_move(base, m.def.id, &m.enabled, &run_move, &move_gate, &m);
+    if (!move_registry::register_move(move_key(m.def.character), m.def.id, &m.enabled, &run_move, &move_gate, &m)) {
+        spdlog::error("MoveDef: {}: the move registry is full ({} moves); the move won't run", m.def.name, move_registry::kMaxMoves);
+    }
     register_lmt(m);
     moves().push_back(std::move(up));
     apply_row(*moves().back());
@@ -1281,10 +1413,12 @@ bool read_game_script(const uint8_t* p, std::vector<ScriptCmd>& out, bool drop_c
 bool build_overlay_script(const xmlmove::Stage& st, const uint8_t* game, PlayerState& s, const char*& why) {
     std::vector<ScriptCmd> cmds;
     if (!read_game_script(game, cmds, !st.cancels.empty(), !st.triggers.empty(), why)) return false;
-    auto add = [&](float frame, const ctn::Script& one) {
-        ScriptCmd c{ frame < 0.0f ? 0.0f : frame, nullptr, {}, 8 };
-        std::memcpy(c.own, one.bytes, 8);
-        cmds.push_back(c);
+    auto add = [&](float frame, const ctn::Script& one) {   // every 8-byte command `one` holds (a cancel may be several)
+        for (size_t at_ = 0; at_ + 8 <= one.len; at_ += 8) {
+            ScriptCmd c{ frame < 0.0f ? 0.0f : frame, nullptr, {}, 8 };
+            std::memcpy(c.own, one.bytes + at_, 8);
+            cmds.push_back(c);
+        }
     };
     ctn::Script one;
     for (const xmlmove::Cancel& c : st.cancels)   { one.reset(); emit_cancel(one, c);  add(c.frame, one); }
@@ -1354,14 +1488,14 @@ naked void detour_after_update_motion() {
 
 // ---- public ----------------------------------------------------------------------------------------------------
 void __stdcall run_move(uintptr_t player, uint32_t atck_id) {
-    Move* m = find_move(atck_id);
+    Move* m = find_move_for(player, atck_id);
     if (m && m->enabled) run_stage(*m, player);
 }
 
 // A <shell>'s lifetime (MoveDefShell.cpp): its entry is still the running one. Lower action 12 = attack (setActionAtck);
 // a landing, a cancel into a jump or another action, a hand-off (mAtckId changes) or a new entry (serial) ends it.
 bool shell_alive(uintptr_t player, uint32_t move_id, uint32_t serial) {
-    const Move* m = find_move(move_id);
+    const Move* m = player ? find_move_for(player, move_id) : nullptr;
     if (!m || !player) return false;
     for (const PlayerState& s : m->states) {
         if (s.player != player) continue;
@@ -1442,7 +1576,7 @@ void reload() {
             continue;
         }
         if (!validate(f)) continue;
-        Move* m = f.overlay ? find_overlay(f.source) : find_move(f.id);
+        Move* m = f.overlay ? find_overlay(f.source) : find_move(move_key(f.character), f.id);
         if (!m) { spdlog::warn("MoveDef: {}: new move '{}' (id {:#x}) needs a restart to get its row", f.source, f.name, f.id); continue; }
         if (m->def.character != f.character) { spdlog::warn("MoveDef: {}: the character of a loaded move can't change (restart)", f.source); continue; }
         const bool had_cmd = m->def.command.present;
@@ -1490,7 +1624,7 @@ void write_example() {
            "     To try it: delete the line right after this comment (it opens the comment around the move) and the last\n"
            "     line of the file (it closes it), save, restart the game, and look for my_first_move under Moves in the\n"
            "     panel. Then copy this file under a new name and make it your own:\n"
-           "     every file needs its own name and id (Nero 0x34 and up, Dante 0x6C and up). character= is pl000 / nero,\n"
+           "     every file needs its own name and id (Nero 0x34 and up, Dante 0x6D and up, a character with an attack table of its own 1 and up). character= is pl000 / nero,\n"
            "     pl006 / dante, or a character a plugin adds (its name or file prefix; it shares its base's ids). -->\n"
            "<!--\n"
            "<move name=\"my_first_move\" character=\"pl000\" id=\"0x60\" version=\"2\">\n"

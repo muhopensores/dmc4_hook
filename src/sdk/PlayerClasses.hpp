@@ -54,8 +54,18 @@ struct ClassDesc {
 constexpr uint32_t kOwnMoves = 1;
 
 // The class's own attack table (kOwnMoves), nullptr for other characters: rows of 14 dwords, ended by a row whose
-// first dword is 3. A pointer into it stays valid until a row is added.
+// first dword is 3.
 const uint32_t* own_move_table(int character);
+
+// Whose attack table a character's players use: the character itself when it has kOwnMoves, else the nearest parent
+// that has, else -1 (its base's table, sdk MoveTable). Move ids and rows are keyed by this owner (sdk/MoveRegistry):
+// an own table's ids are its own (from 1), not its base's.
+int table_owner(int character);
+
+// Adds a row at the front of `owner`'s own table (rows first in the table win a press, like MoveTable's). Returns its
+// marker (1, 2, ...), 0 when `owner` has no own table. Live players of the class are pointed at the table again.
+int add_row(int owner, const uint32_t words[14]);
+uint32_t* row(int owner, int marker);   // that row, nullptr for a bad marker
 
 // Registers a class and its character. Returns the character number, -1 (why says what was wrong).
 int add(const ClassDesc& d, std::string* why = nullptr);

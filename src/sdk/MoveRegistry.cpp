@@ -50,6 +50,8 @@ bool __stdcall id_allowed_for(int character, uint32_t id, uintptr_t player) {
     return !e.gate || e.gate(player, e.gate_ctx);
 }
 
+bool registered(int character, uint32_t id) { return find(character, id) >= 0; }
+
 void __stdcall dispatch(int character, uint32_t id, uintptr_t player) {
     const int i = find(character, id);
     if (i < 0) return;

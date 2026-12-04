@@ -1,5 +1,6 @@
 #include "PlayerClasses.hpp"
 #include "CharacterFiles.hpp"
+#include "MoveRegistry.hpp"
 #include "PlayerTypes.hpp"
 #include "../utility/FunctionHook.hpp"
 #include <Windows.h>
@@ -43,6 +44,7 @@ struct Cls {
     void* user = nullptr;
     uint32_t flags = 0;
     std::vector<uint32_t> moves;         // its own attack table (kOwnMoves): rows of 14 dwords, then the end row
+    int extra_rows = 0;                  // rows added (markers 1..extra_rows, the newest first in the table)
     int character = -1;
     uintptr_t* table = nullptr;          // the vtable (entry -1 = the base's RTTI locator), built at the first make
     std::vector<uintptr_t> base_fns;     // the base's slots as they were when the copy was made
@@ -223,6 +225,20 @@ uintptr_t __fastcall setup(void* self, void* /*edx*/)
     return r;
 }
 
+// moveActAtckL (slot 156, thiscall; Dante 0x7CD190 / Nero 0x7F9CD0 switch on mAtckId +0x1564 over their own moves) of a
+// class with a table of its own that doesn't replace it: its ids are its own, so the registry runs them (sdk/MoveRegistry,
+// keyed by the table's owner); an id nobody registered does nothing, as the game's default case.
+constexpr int kAtckTickSlot = 156;
+constexpr uintptr_t kAtckIdOffset = 0x1564;
+void __fastcall own_atck_tick(void* self, void* /*edx*/)
+{
+    const Cls* c = by_vtable(*(uintptr_t*)self);
+    const int owner = c ? table_owner(c->character) : -1;
+    if (owner >= 0) {
+        move_registry::dispatch(owner, *(const uint32_t*)((char*)self + kAtckIdOffset), (uintptr_t)self);
+    }
+}
+
 void build_vtable(Cls& c)
 {
     if (c.table) {
@@ -237,6 +253,9 @@ void build_vtable(Cls& c)
     std::memcpy(arr + 1, src, sizeof(uintptr_t) * b.slots);
     arr[1] = (uintptr_t)&destructor;
     arr[1 + 5] = (uintptr_t)&setup;
+    if (table_owner(c.character) >= 0) {
+        arr[1 + kAtckTickSlot] = (uintptr_t)&own_atck_tick;   // the base's would run the base's moves for its ids
+    }
     for (const Slot& s : c.slots) {
         if (s.index >= 0 && s.index < n && s.fn) {
             arr[1 + s.index] = s.fn;
@@ -284,9 +303,10 @@ void* make_class(int character)
         }
     }
     *(uintptr_t*)mem = (uintptr_t)c->table;
-    if (c->flags & kOwnMoves) {   // the base's constructor put the base's table there (MoveTable's hooks)
-        *(uintptr_t*)((char*)mem + kAtckDefTblOffset) = (uintptr_t)c->moves.data();
+    if (Cls* owner = by_character(table_owner(c->character))) {   // the base's constructor put the base's table there
+        *(uintptr_t*)((char*)mem + kAtckDefTblOffset) = (uintptr_t)owner->moves.data();
     }
+    note_live((uintptr_t)mem, c);
     void* fields = (char*)mem + b.size;
     std::memset(fields, 0, size - b.size);
     if (c->create) {
@@ -339,7 +359,8 @@ int add(const ClassDesc& d, std::string* why)
     c.user = d.user;
     c.flags = d.flags;
     if (c.flags & kOwnMoves) {
-        c.moves.assign(kRowWords, 0);   // a whole end row (attr 3), so readers of a row's fields stay inside it
+        c.moves.reserve(kRowWords * 257);   // room for 256 rows: the table rarely moves under live players
+        c.moves.assign(kRowWords, 0);       // a whole end row (attr 3), so readers of a row's fields stay inside it
         c.moves[0] = 3;
     }
 
@@ -352,6 +373,9 @@ int add(const ClassDesc& d, std::string* why)
     ch.ctx = &c;
     ch.archive = c.archive.empty() ? nullptr : c.archive.c_str();
     ch.make_fn = make_class;
+    // the number the registry is about to give it: add() tells its listeners (MoveDef's waiting files) before it
+    // returns, and they ask table_owner() about this character
+    c.character = player_types::count();
     const int n = player_types::add(ch);
     if (n < 0) {
         g_classes.pop_back();
@@ -394,6 +418,47 @@ const uint32_t* own_move_table(int character)
 {
     const Cls* c = by_character(character);
     return c && (c->flags & kOwnMoves) ? c->moves.data() : nullptr;
+}
+
+int table_owner(int character)
+{
+    for (int guard = 0; character >= 0 && guard < 64; ++guard) {   // the registry refuses parent cycles; guard anyway
+        const Cls* c = by_character(character);
+        if (c && (c->flags & kOwnMoves)) {
+            return character;
+        }
+        character = player_types::parent(character);
+    }
+    return -1;
+}
+
+int add_row(int owner, const uint32_t words[14])
+{
+    Cls* c = by_character(owner);
+    if (!c || !(c->flags & kOwnMoves)) {
+        return 0;
+    }
+    const uintptr_t old = (uintptr_t)c->moves.data();
+    c->moves.insert(c->moves.begin(), words, words + kRowWords);
+    ++c->extra_rows;
+    const uintptr_t now = (uintptr_t)c->moves.data();
+    if (now != old) {   // the vector moved: players holding the old table get the new one
+        for (const Live& l : g_live) {
+            if (l.player && *(uintptr_t*)(l.player + kAtckDefTblOffset) == old) {
+                *(uintptr_t*)(l.player + kAtckDefTblOffset) = now;
+            }
+        }
+    }
+    return c->extra_rows;
+}
+
+uint32_t* row(int owner, int marker)
+{
+    Cls* c = by_character(owner);
+    if (!c || !(c->flags & kOwnMoves) || marker <= 0 || marker > c->extra_rows) {
+        return nullptr;
+    }
+    return c->moves.data() + (size_t)(c->extra_rows - marker) * kRowWords;
 }
 
 uintptr_t uplayer_slot(int slot)

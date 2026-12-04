@@ -2,6 +2,7 @@
 #include "Server.hpp"
 #include "Memory.hpp"
 #include "../../mods/AreaJump.hpp"
+#include "../../mods/EnemySpawn.hpp"
 #include "../../sdk/Devil4.hpp"
 #include "../../sdk/cUnit.hpp"
 #include "../../sdk/sArea.hpp"
@@ -328,6 +329,18 @@ json spawn(const json& a) {
                          "spawner (enemies' set data, effects' resources) may misbehave"}};
 }
 
+// EnemySpawn's spawner (as its hotkeys and plugins' game->spawn_enemy): a ready enemy near the local player, its files
+// loaded by the mod. For combat tests (2026-12-04: a player class's hits).
+json spawn_enemy(const json& a) {
+    if (!a.contains("type") || !a["type"].is_number_integer()) throw std::runtime_error("type: 0-" + std::to_string(EnemySpawn::enemy_count() - 1));
+    const int type = a["type"].get<int>();
+    const char* name = EnemySpawn::enemy_name(type);
+    if (!name) throw std::runtime_error("no enemy type " + std::to_string(type));
+    if (!devil4_sdk::get_local_player()) throw std::runtime_error("no player");
+    EnemySpawn::spawn_em00x(static_cast<SpawnableEnemyType>(type));
+    return json{{"type", type}, {"name", name}};
+}
+
 constexpr uintptr_t kMoveLines = 0x20;   // sUnit::mMoveLine (Queries.cpp)
 
 // calls f(unit) for every unit on the move lines; f returns false to stop
@@ -471,6 +484,12 @@ void register_actions() {
                    {"pos", json{{"type", "array"}, {"description", "[x, y, z]"}}}},
                   {"class", "line"}),
               true, spawn, true});
+
+    add_tool({"spawn_enemy",
+              "Spawn an enemy near the local player through dmc4_hook's EnemySpawn (its files loaded, as its hotkeys): "
+              "type 0 Scarecrow (Leg) ... 22 Dante (EnemySpawn's list).",
+              obj({{"type", prop("integer", "EnemySpawn's list index")}}, {"type"}),
+              true, spawn_enemy, true});
 
     add_tool({"kill_unit",
               "Delete units the way the game does (be flag PRE_DELETE, sUnit frees them): one by address (it must be on "
