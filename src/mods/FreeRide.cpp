@@ -6,6 +6,7 @@
 #include "../sdk/Collision.hpp"
 #include "../sdk/InputCommand.hpp"
 #include "../sdk/MoveRegistry.hpp"
+#include "../sdk/PlayerTypes.hpp"
 #include "../sdk/MotionRegistry.hpp"
 #include "../sdk/Rollback.hpp"
 #include <algorithm>
@@ -957,8 +958,11 @@ std::optional<std::string> FreeRide::on_initialize() {
     const uint32_t dante_row[14] = { 2, dante_move_id, 7, 1, 0x100, 0xFFFFFFFF, 0xFFFFFFFF, 0, 1, 0x03000001, 0, 0, 0, 0x07000005 };
     g_row_marker[NERO]  = MoveTable::add_row(0, nero_row);
     g_row_marker[DANTE] = MoveTable::add_row(1, dante_row);
-    move_registry::register_move(move_registry::NERO, nero_move_id, &mod_enabled, &free_ride::move);     // the ID gate + dispatch
-    move_registry::register_move(move_registry::DANTE, dante_move_id, &mod_enabled, &free_ride::move);
+    // the ID gate + dispatch; Nero's and Dante's move, not other characters built on their bases (a plugin class)
+    move_registry::register_move(move_registry::NERO, nero_move_id, &mod_enabled, &free_ride::move, move_registry::gate_character,
+                                 (void*)(intptr_t)player_types::kNero);
+    move_registry::register_move(move_registry::DANTE, dante_move_id, &mod_enabled, &free_ride::move, move_registry::gate_character,
+                                 (void*)(intptr_t)player_types::kDante);
 
     build_command();                           // + can_mount: a downed enemy in range
     g_cmd_bit = next_free_bit();

@@ -30,6 +30,11 @@ namespace move_registry {
     // them gates the others' players out (MoveDef does, by player_types::runs_on).
     typedef bool (__stdcall *Gate)(uintptr_t player, void* ctx);
 
+    // A ready gate for a move that belongs to one character (a mod's Dante-only or Nero-only move): ctx =
+    // (void*)character (player_types numbering, = this file's NERO / DANTE). Lets through that character's players and
+    // characters whose parent chain reaches it (player_types::runs_on), not other characters built on the same base.
+    bool __stdcall gate_character(uintptr_t player, void* ctx);
+
     // Register `id` of `character`; `enabled` is read live (null = always on); `fn` may be null (gate only, e.g. a
     // native routine the dispatch hook already reaches another way); `gate` may be null (every player of the base).
     // Re-registering the same (character, id) replaces. Returns false when the table is full.

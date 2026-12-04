@@ -1,6 +1,7 @@
 #include "LuciAirThrow.hpp"
 #include "../sdk/BossMoves.hpp"
 #include "../sdk/MoveRegistry.hpp"
+#include "../sdk/PlayerTypes.hpp"
 #include "MoveTable.hpp"
 #include "sdk/uPlayer.hpp"
 
@@ -98,7 +99,8 @@ static void register_boss_move() {
 }
 
 std::optional<std::string> LuciAirThrow::on_initialize() {
-    move_registry::register_move(move_registry::DANTE, 0x6D, &mod_enabled, &splash_move);
+    move_registry::register_move(move_registry::DANTE, 0x6D, &mod_enabled, &splash_move, move_registry::gate_character,
+                                 (void*)(intptr_t)player_types::kDante);   // Dante's, not other characters on his base
     if (!install_hook_offset(0x3D6F2B, hook1, &detour1, &jmp_ret1, 8)) {
 		spdlog::error("Failed to init LuciAirThrow mod\n");
 		return "Failed to init LuciAirThrow mod";

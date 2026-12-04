@@ -18,6 +18,7 @@
 #include "utility/CommandLineArgs.hpp"
 #include "utility/FunctionHook.hpp"
 #include "sdk/LocalWorld.hpp"
+#include "sdk/ResourceHooks.hpp"
 #include "sdk/Rollback.hpp"
 
 #include <memory>
@@ -1575,7 +1576,6 @@ void undo_after(uint32_t mark, int frame)
 // on the stack) is such a reference: it is added to the resource's count in every kept frame, so a load keeps it. A
 // stale return address in a caller's locals can only add one too many: that file stays loaded, nothing else.
 namespace dep_refs {
-constexpr uintptr_t kCreate = 0x008DF530;        // sResource::create: eax = sResource, dti, path, mode; retn 0Ch
 constexpr uintptr_t kLoadReturns[] = {
     0x008DDD93,   // sResource::loaderHandler (the loader thread)
     0x008DF4FE,   // sub_8DF380 (an archive's files)
@@ -1588,8 +1588,7 @@ SRWLOCK g_lock = SRWLOCK_INIT;
 std::vector<uintptr_t> g_pending;
 std::atomic<bool> g_on{false};
 uint32_t g_added = 0;
-std::unique_ptr<FunctionHook> g_create_hook;
-uintptr_t g_create_original = 0;
+bool g_hooked = false;   // `created` listens on the shared sResource::create hook (sdk/ResourceHooks)
 
 bool inside_load()
 {
@@ -1609,7 +1608,8 @@ bool inside_load()
     return false;
 }
 
-void __stdcall created(uintptr_t resource)
+// after every sResource::create (the shared hook, sdk/ResourceHooks), with what it returned
+void created(uintptr_t resource)
 {
     if (!resource || !g_on.load(std::memory_order_relaxed) || !inside_load()) {
         return;
@@ -1619,44 +1619,23 @@ void __stdcall created(uintptr_t resource)
     ReleaseSRWLockExclusive(&g_lock);
 }
 
-__declspec(naked) void create_detour()
-{
-    __asm {
-        push dword ptr [esp+0x0C]     // mode
-        push dword ptr [esp+0x0C]     // path
-        push dword ptr [esp+0x0C]     // dti
-        call dword ptr [g_create_original]   // eax = the sResource, as called; pops its three
-        pushad
-        push eax
-        call created
-        popad
-        ret 0x0C
-    }
-}
-
 void install()
 {
     if (test_switch("DMC4_NO_DEP_REFS")) {   // test: loads' references not kept
         return;
     }
-    static const uint8_t kEntry[] = {0x55, 0x8B, 0xEC, 0x83, 0xE4, 0xF8};
-    if (g_create_hook || std::memcmp((const void*)kCreate, kEntry, sizeof kEntry) != 0) {
-        return;
+    static bool added = false;
+    if (!added) {
+        added = resource_hooks::add_after(created);
     }
-    g_create_hook = std::make_unique<FunctionHook>(kCreate, (uintptr_t)&create_detour);
-    g_create_original = (uintptr_t)g_create_hook->get_original();
-    if (!g_create_original || !g_create_hook->create()) {
-        g_create_hook->remove();
-        g_create_hook.reset();
-        g_create_original = 0;
-    }
+    g_hooked = added && resource_hooks::install();
 }
 
 void set_on(bool on)
 {
     AcquireSRWLockExclusive(&g_lock);
     g_pending.clear();
-    g_on.store(on && g_create_hook != nullptr);
+    g_on.store(on && g_hooked);
     ReleaseSRWLockExclusive(&g_lock);
     if (!on && g_added) {
         if (FILE* f = std::fopen("netplay_probe.log", "a")) {   // diagnostics

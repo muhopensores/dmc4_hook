@@ -17,6 +17,9 @@
 // (__fastcall with an unused second argument has thiscall's registers and stack cleanup).
 //
 // Slot 0 (the deleting destructor) is the class's own unless overridden: it calls `destroy`, then the base's slot 0.
+// Slot 5 (setup) too: the base's setup with the class's character file nativePC\character\<name>.xml in force, so it
+// loads the character's own model, coat chains, collision, tables and sounds in place of the base's
+// (sdk/CharacterFiles, Vibed/CustomCharacter/manifest.md). The file is read again at every build.
 #include <cstdint>
 #include <string>
 
@@ -47,6 +50,10 @@ struct ClassDesc {
 int add(const ClassDesc& d, std::string* why = nullptr);
 
 int class_of(uintptr_t player);            // the character number of a registered class's player, -1 otherwise
+// The base's vtable (uPlayerDante 0xBE3C50 / uPlayerNero 0xBE4FA0) for a registered class's vtable, else `vtable` itself.
+// Code that tells players apart by vtable compares base_vtable(vt) instead, so a class copied from Dante's or Nero's
+// counts as that base (a pure lookup: safe on a vtable read from any unit).
+uintptr_t base_vtable(uintptr_t vtable);
 void* fields(uintptr_t player);            // its extra memory, nullptr for any other player
 uintptr_t base_slot(int character, int slot);   // the base class's function in that slot (to call from an override)
 uintptr_t vtable(int character);           // the class's vtable, 0 until it has been built once

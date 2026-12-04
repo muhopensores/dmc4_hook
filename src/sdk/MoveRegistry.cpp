@@ -1,6 +1,11 @@
 #include "MoveRegistry.hpp"
+#include "PlayerTypes.hpp"
 
 namespace move_registry {
+
+bool __stdcall gate_character(uintptr_t player, void* ctx) {
+    return player_types::runs_on((int)(intptr_t)ctx, player_types::of(player));
+}
 
 namespace {
     Entry g_entries[kMaxMoves];

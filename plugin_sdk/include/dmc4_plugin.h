@@ -202,7 +202,12 @@ typedef struct dmc4_game_api {
  *     void* __fastcall my_slot(void* player, void* edx_unused, <the slot's arguments>)
  * __fastcall with an unused second argument has thiscall's registers and stack cleanup. players->base_slot gives the
  * base's function to call from inside. A crash inside a slot function can't be caught (the game calls it): it takes
- * the game down. Slot 0 (the deleting destructor) is the hook's unless replaced: it calls `destroy`, then the base's. */
+ * the game down. Slot 0 (the deleting destructor) is the hook's unless replaced: it calls `destroy`, then the base's.
+ * Slot 5 (setup) is the hook's unless replaced too: the base's setup, loading the class's own files where its
+ * character file nativePC\character\<name lower case>.xml names them (body, head, hair, coat, DT models, coat chains,
+ * collision, tables, sounds) and the base's otherwise. Format: Vibed/CustomCharacter/manifest.md in the hook's notes.
+ * Rollback netplay rewinds the game's heap: keep a class's per-player state in its own memory (extra_size, class_fields),
+ * which lives in the player object, not in the plugin's globals or its own allocations, which a rewind doesn't touch. */
 enum { DMC4_CHAR_NERO = 0, DMC4_CHAR_DANTE = 1 };
 
 typedef struct dmc4_player_slot {

@@ -1,6 +1,8 @@
 #include "PlayerClasses.hpp"
+#include "CharacterFiles.hpp"
 #include "PlayerTypes.hpp"
 #include <Windows.h>
+#include <spdlog/spdlog.h>
 #include <cstring>
 #include <deque>
 #include <vector>
@@ -38,6 +40,7 @@ struct Cls {
     int character = -1;
     uintptr_t* table = nullptr;          // the vtable (entry -1 = the base's RTTI locator), built at the first make
     std::vector<uintptr_t> base_fns;     // the base's slots as they were when the copy was made
+    character_files::Files files;        // its character file, read again at every make
 };
 std::deque<Cls> g_classes;   // a deque: the registry keeps pointers to them (Character::ctx)
 
@@ -81,6 +84,22 @@ void* __fastcall destructor(void* self, void* /*edx*/, unsigned flags)
     return ((Fn)c->base_fns[0])(self, nullptr, flags);
 }
 
+// Setup (slot 5, thiscall, no arguments; Dante 0x7B3850 / Nero 0x7E2C10) of every class that doesn't override it: the
+// base's setup with the class's character file in force, so it loads the character's files (sdk/CharacterFiles).
+uintptr_t __fastcall setup(void* self, void* /*edx*/)
+{
+    using Fn = uintptr_t(__fastcall*)(void*, void*);
+    Cls* c = by_vtable(*(uintptr_t*)self);
+    if (!c) {
+        return 0;
+    }
+    spdlog::info("PlayerClasses: {} sets up ({} file(s) of its own)", c->name, c->files.redirects.size());
+    character_files::begin(&c->files);
+    const uintptr_t r = ((Fn)c->base_fns[5])(self, nullptr);
+    character_files::end();
+    return r;
+}
+
 void build_vtable(Cls& c)
 {
     if (c.table) {
@@ -94,6 +113,7 @@ void build_vtable(Cls& c)
     c.base_fns.assign(src, src + b.slots);
     std::memcpy(arr + 1, src, sizeof(uintptr_t) * b.slots);
     arr[1] = (uintptr_t)&destructor;
+    arr[1 + 5] = (uintptr_t)&setup;
     for (const Slot& s : c.slots) {
         if (s.index >= 0 && s.index < n && s.fn) {
             arr[1 + s.index] = s.fn;
@@ -109,6 +129,7 @@ void* make_class(int character)
         return nullptr;
     }
     build_vtable(*c);
+    character_files::load(c->name.c_str(), c->base, c->files);   // edits apply from the next room on
     const BaseInfo& b = base_of(*c);
     const uint32_t size = (b.size + c->extra_size + 15) & ~15u;
     const uintptr_t allocator = *(const uintptr_t*)kUnitAllocator;
@@ -204,6 +225,7 @@ int add(const ClassDesc& d, std::string* why)
     }
     c.character = n;
     player_types::install_hook();   // set_player1 builds player 1 through it
+    character_files::install();     // its setup loads its character file's files
     return n;
 }
 
@@ -211,6 +233,12 @@ int class_of(uintptr_t player)
 {
     const Cls* c = player ? by_vtable(*(const uintptr_t*)player) : nullptr;
     return c ? c->character : -1;
+}
+
+uintptr_t base_vtable(uintptr_t vtable)
+{
+    const Cls* c = by_vtable(vtable);
+    return c ? base_of(*c).vtable : vtable;
 }
 
 void* fields(uintptr_t player)

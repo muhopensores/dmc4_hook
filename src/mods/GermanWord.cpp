@@ -2,6 +2,7 @@
 #include "../sdk/Devil4.hpp"
 #include "../sdk/sUnit.hpp"
 #include "CharSwitcher.hpp" // for external_spawn_requested, stops chars being registered to sMed
+#include "../sdk/PlayerTypes.hpp"
 
 static constexpr uintptr_t some_struct            = 0x00E552CC;
 static constexpr uintptr_t fptr_update_actor_list = 0x008DC540;
@@ -54,6 +55,11 @@ static void __stdcall update_spawn_pos(uPlayer_old* player1, Vector3f* doppelPos
     *doppelRot   = yaw;
 }
 
+// the doppelganger is a copy of the player's own character: a plugin class's player gets one of his class
+static void* __stdcall make_copy() {
+    return player_types::make(player_types::of((uintptr_t)devil4_sdk::get_local_player()));
+}
+
 static void spawn_dante() {
     uPlayer_old* player = devil4_sdk::get_local_player();
     if (!player /* || player->controllerID == 1*/) {
@@ -63,7 +69,7 @@ static void spawn_dante() {
 		pushad
 		pushfd
         mov byte ptr [CharSwitcher::external_spawn_requested], 1
-        call dword ptr [danteSpawnAddr]
+        call make_copy
         mov [doppelAddr], eax
         mov esi, eax
 
@@ -96,7 +102,7 @@ static void spawn_nero() {
 		pushad
 		pushfd
         mov byte ptr [CharSwitcher::external_spawn_requested], 1
-        call dword ptr [neroSpawnAddr]
+        call make_copy
         mov [doppelAddr], eax
         mov esi, eax
 

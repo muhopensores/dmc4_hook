@@ -49,6 +49,9 @@ C++20. Never construct these classes or define their virtual functions; read and
   write them `__fastcall (void* player, void* edx_unused, ...)`, and call `base_slot` for the base's step. A crash in a
   slot function takes the game down (the game calls it, nothing can guard it). First user: the Vergil plugin (its own
   repo, `D:\dmc4_vergil`).
+- **Rollback netplay** rewinds the game's heap. A player class's own memory (`extra_size`, `class_fields`) is inside the
+  player object, so it rewinds with him; state a plugin keeps in its globals or its own allocations doesn't, and
+  silently survives a rewind. Keep per-player state in the class's memory.
 - **Crashes:** a plugin that crashes in a callback is stopped and the menu shows where (module + offset). Its DLL
   stays loaded, so restart the game after fixing it.
 - **Versions:** `api->version` tells which functions exist (each one says the version that added it in the header).

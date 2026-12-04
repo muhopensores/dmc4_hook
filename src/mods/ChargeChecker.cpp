@@ -1,5 +1,6 @@
 #include "ChargeChecker.hpp"
 #include "../sdk/Players.hpp"
+#include "../sdk/PlayerClasses.hpp"
 #include "../sdk/Devil4.hpp"
 #include "../sdk/InputCommand.hpp"
 #include "../sdk/sUnit.hpp"
@@ -150,7 +151,8 @@ uint8_t* record(uintptr_t player, int k) { return reinterpret_cast<uint8_t*>(pla
 float& tame(uint8_t* rec) { return *reinterpret_cast<float*>(rec + kTame); }
 
 bool is_player_class(uintptr_t unit) {
-    const uintptr_t vt = *reinterpret_cast<uintptr_t*>(unit);
+    // a plugin player class counts as the base it copies (sdk/PlayerClasses)
+    const uintptr_t vt = player_classes::base_vtable(*reinterpret_cast<uintptr_t*>(unit));
     return vt == kNeroVtable || vt == kDanteVtable;
 }
 

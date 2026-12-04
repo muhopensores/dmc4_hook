@@ -1,6 +1,7 @@
 #include "CoopContext.hpp"
 #include "Coop.hpp"
 #include "../../sdk/Rollback.hpp"
+#include "../../sdk/PlayerClasses.hpp"
 #include "CoopDiag.hpp"
 #include "CoopPads.hpp"
 #include "CoopPvp.hpp"
@@ -278,7 +279,7 @@ int owner_of(uintptr_t unit) {
     const bool follows_hand = at<uint8_t>(unit, kHeldState) == kFollowsHand;
     for (int i = 0; i < n; i++) {
         const uintptr_t pl = players[i].unit;
-        if (!pl || at<uintptr_t>(pl, 0) != kNeroVtable) {
+        if (!pl || player_classes::base_vtable(at<uintptr_t>(pl, 0)) != kNeroVtable) {   // Nero or a class on his base
             continue;
         }
         if (at<uintptr_t>(pl, kGrabActor) == unit &&
@@ -297,7 +298,7 @@ int owner_of(uintptr_t unit) {
     if (follows_hand) {
         for (int i = 0; i < n; i++) {
             const uintptr_t pl = players[i].unit;
-            if (pl && at<uintptr_t>(pl, 0) == kNeroVtable && at<uintptr_t>(pl, kStand)) {
+            if (pl && player_classes::base_vtable(at<uintptr_t>(pl, 0)) == kNeroVtable && at<uintptr_t>(pl, kStand)) {
                 holds[i] = {unit, kGrace};
                 return i;
             }
@@ -1006,7 +1007,7 @@ void game_tick(bool extra_players) {
         StandDiag& s = stand_diag[i];
         s = StandDiag{};
         s.player = players[i].unit;
-        if (!s.player || at<uintptr_t>(s.player, 0) != kNeroVtable) continue;
+        if (!s.player || player_classes::base_vtable(at<uintptr_t>(s.player, 0)) != kNeroVtable) continue;   // Nero or a class on his base
         s.stand = at<uintptr_t>(s.player, 0xCDF8);              // uPlayerNero::mpDevilStand
         s.hand = s.stand ? at<uintptr_t>(s.stand, 0x1374) : 0;  // uPlNeroDevil::mpRightHand
         if (s.hand) {

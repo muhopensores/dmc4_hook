@@ -4,6 +4,7 @@
 #include "../sdk/Devil4.hpp"
 #include "../sdk/InputCommand.hpp"
 #include "../sdk/MoveRegistry.hpp"
+#include "../sdk/PlayerTypes.hpp"
 #include "../sdk/MotionRegistry.hpp"
 #include "../sdk/CtnScript.hpp"
 #include "../sdk/Rollback.hpp"
@@ -230,6 +231,7 @@ static int g_moves = 0;               // readout: entries into the move
 // uPlayerDante::checkWJumpBegin so checkAtck, which runs after it, can match the row instead.
 bool __stdcall suppress_air_hike(uintptr_t pl) {
     if (!mod_enabled || !pl || cmd_bit < 0) return false;          // no command: the row can't match, leave the air hike
+    if (!move_registry::gate_character(pl, (void*)(intptr_t)player_types::kDante)) return false;   // not Dante's: his own air hike
     if (!(at<uint32_t>(pl, pl::mBtnOn) & 0x10)) return false;     // lock-on
     if (!(at<uint32_t>(pl, pl::mBtnTrg) & 0x4)) return false;     // jump pressed this tick
     const bool yes = can_dodge(pl);
@@ -474,7 +476,9 @@ std::optional<std::string> DanteAirDodge::on_initialize() {
     rollback::add_range("DanteAirDodge dodges", dante_air_dodge::g_dodges, sizeof dante_air_dodge::g_dodges);
     rollback::add_range("DanteAirDodge cancel scripts", dante_air_dodge::g_cancel_scripts, sizeof dante_air_dodge::g_cancel_scripts);
     using namespace input_commands;
-    move_registry::register_move(move_registry::DANTE, move_id, &mod_enabled, &dodge_move);   // the ID gate + Dante dispatch
+    // the ID gate + Dante dispatch; Dante's move: not for other characters on his base (a plugin class)
+    move_registry::register_move(move_registry::DANTE, move_id, &mod_enabled, &dodge_move, move_registry::gate_character,
+                                 (void*)(intptr_t)player_types::kDante);
     g_dodge_cmd.condition(CND_POSE).button(BTN_JUMP);
     // lock-on + jump while the stick leans sideways and a dodge is left, on a free bit of Dante's
     cmd_bit = next_free_bit(CHAR_DANTE);

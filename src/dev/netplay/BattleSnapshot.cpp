@@ -25,6 +25,7 @@
 #include "sdk/MtMath.hpp"
 #include "sdk/cUnit.hpp"
 #include "sdk/sUnit.hpp"
+#include "sdk/PlayerClasses.hpp"
 #include "sdk/sDevil4Main.hpp"
 #include "sdk/sMediator.hpp"
 #include "sdk/sWorkRate.hpp"
@@ -453,7 +454,9 @@ static bool snapshot_enemy(cUnit* unit)
 static bool is_player_unit(cUnit* unit)
 {
     uintptr_t vtable = 0;
-    return read_unit_vtable(unit, vtable) && (vtable == kNeroVtbl || vtable == kDanteVtbl);
+    if (!read_unit_vtable(unit, vtable)) return false;
+    vtable = player_classes::base_vtable(vtable);   // a plugin player class counts as its base (sdk/PlayerClasses)
+    return vtable == kNeroVtbl || vtable == kDanteVtbl;
 }
 
 // A stage transition swaps motion banks between frames, and an MPARAM_WORK can then still
@@ -865,7 +868,7 @@ static void capture_gate(uEnemy_Old* enemy, BattleGateState& out)
     uintptr_t target_vtable = 0;
     if (!target || !read_unit_vtable((const cUnit*)target, target_vtable)) {
         out.target_kind = 0;       // null or stale: restore clears it instead of preserving it
-    } else if (target_vtable == kNeroVtbl || target_vtable == kDanteVtbl) {
+    } else if (player_classes::base_vtable(target_vtable) == kNeroVtbl || player_classes::base_vtable(target_vtable) == kDanteVtbl) {
         out.target_kind = 1;
         out.target_player = ((const uPlayer_old*)target)->padID;
     } else {

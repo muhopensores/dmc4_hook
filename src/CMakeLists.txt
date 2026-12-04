@@ -570,6 +570,10 @@ set(SDK_SRC
     sdk/PlayerTypes.cpp
     sdk/PlayerClasses.hpp
     sdk/PlayerClasses.cpp
+    sdk/CharacterFiles.hpp
+    sdk/CharacterFiles.cpp
+    sdk/ResourceHooks.hpp
+    sdk/ResourceHooks.cpp
     sdk/BossMoves.hpp
     sdk/BossMoves.cpp
     sdk/PlayerExt.hpp
