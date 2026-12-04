@@ -45,6 +45,10 @@ struct ClassDesc {
     void (*destroy)(uintptr_t player, void* fields, void* user);
     void* user;
     uint32_t flags;              // kOwnMoves ...
+    // the class's character actions (action 35 + i: two words each, the limit word setAction puts in +0x1550 and the
+    // status word, as the game's tables), over its base's (Dante 35-57, Nero 35-39); copied. nullptr = the base's.
+    const uint32_t* actions;
+    int action_count;
 };
 
 // ClassDesc::flags

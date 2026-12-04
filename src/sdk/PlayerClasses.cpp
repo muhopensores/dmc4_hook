@@ -22,11 +22,14 @@ struct BaseInfo {
     uint32_t size;
     uintptr_t ctor;
     bool this_in_esi;
+    uintptr_t actions;   // its character action table (+0x1560, set by its constructor: actions 35+, 8 bytes each)
+    int action_count;    // the actions its moveActionLower (slot 153) runs: Nero 35-39, Dante 35-57
 };
 const BaseInfo kBases[2] = {
-    {0x00BE4FA0, 184, 0xD680, 0x007E1B30, true},     // uPlayerNero
-    {0x00BE3C50, 222, 0x152F0, 0x007B2150, false},   // uPlayerDante
+    {0x00BE4FA0, 184, 0xD680, 0x007E1B30, true, 0x00C3F908, 5},      // uPlayerNero
+    {0x00BE3C50, 222, 0x152F0, 0x007B2150, false, 0x00C418A0, 23},  // uPlayerDante
 };
+constexpr uintptr_t kActionTableOffset = 0x1560;   // uPlayer: setAction 0x7AA030 reads action n >= 35 at [+0x1560] + (n - 35) * 8
 
 constexpr uintptr_t kUnitAllocator = 0x00E1434C;   // the Unit heap (vtable slot 5: alloc(size, align), thiscall)
 constexpr uintptr_t kAtckDefTblOffset = 0x1DCC;    // uPlayer::kAtckDefTblPtr
@@ -45,6 +48,7 @@ struct Cls {
     uint32_t flags = 0;
     std::vector<uint32_t> moves;         // its own attack table (kOwnMoves): rows of 14 dwords, then the end row
     int extra_rows = 0;                  // rows added (markers 1..extra_rows, the newest first in the table)
+    std::vector<uint32_t> actions;       // its character action table (pairs from action 35), empty = the base's
     int character = -1;
     uintptr_t* table = nullptr;          // the vtable (entry -1 = the base's RTTI locator), built at the first make
     std::vector<uintptr_t> base_fns;     // the base's slots as they were when the copy was made
@@ -306,6 +310,9 @@ void* make_class(int character)
     if (Cls* owner = by_character(table_owner(c->character))) {   // the base's constructor put the base's table there
         *(uintptr_t*)((char*)mem + kAtckDefTblOffset) = (uintptr_t)owner->moves.data();
     }
+    if (!c->actions.empty()) {
+        *(uintptr_t*)((char*)mem + kActionTableOffset) = (uintptr_t)c->actions.data();
+    }
     note_live((uintptr_t)mem, c);
     void* fields = (char*)mem + b.size;
     std::memset(fields, 0, size - b.size);
@@ -358,6 +365,13 @@ int add(const ClassDesc& d, std::string* why)
     c.destroy = d.destroy;
     c.user = d.user;
     c.flags = d.flags;
+    if (d.actions && d.action_count > 0) {   // the base's table, the class's entries over it
+        const BaseInfo& b = kBases[d.base];
+        const int n = d.action_count > b.action_count ? d.action_count : b.action_count;
+        c.actions.assign((size_t)n * 2, 0);
+        std::memcpy(c.actions.data(), (const void*)b.actions, sizeof(uint32_t) * 2 * b.action_count);
+        std::memcpy(c.actions.data(), d.actions, sizeof(uint32_t) * 2 * d.action_count);
+    }
     if (c.flags & kOwnMoves) {
         c.moves.reserve(kRowWords * 257);   // room for 256 rows: the table rarely moves under live players
         c.moves.assign(kRowWords, 0);       // a whole end row (attr 3), so readers of a row's fields stay inside it

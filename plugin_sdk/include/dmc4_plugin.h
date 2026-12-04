@@ -43,7 +43,7 @@ extern "C" {
 #endif
 
 #define DMC4_PLUGIN_ABI 1          /* breaking changes: a plugin built for another ABI isn't loaded */
-#define DMC4_PLUGIN_API_VERSION 11 /* additions: functions appended to dmc4_api (and to the tables it points to) */
+#define DMC4_PLUGIN_API_VERSION 13 /* additions: functions appended to dmc4_api (and to the tables it points to) */
 
 #define DMC4_PLUGIN_EXPORT DMC4_EXTERN_C __declspec(dllexport)
 #define DMC4_PLUGIN_ABI_EXPORT() DMC4_PLUGIN_EXPORT uint32_t dmc4_plugin_abi(void) { return DMC4_PLUGIN_ABI; }
@@ -234,6 +234,11 @@ typedef struct dmc4_player_class {
     void (*destroy)(void* player, void* fields, void* user);
     void* user;
     uint32_t flags;                  /* (version 11) DMC4_CLASS_* */
+    /* (version 12) the class's character actions: action 35 + i, two words each (the limit word setAction puts in
+     * uPlayer +0x1550, and the status word), over its base's (Dante 35-57, Nero 35-39); copied. The class's slot 153
+     * (moveActionLower) runs the actions it adds (players->set_action starts one). NULL = the base's. */
+    const uint32_t* actions;
+    int action_count;
 } dmc4_player_class;
 
 /* dmc4_player_class::flags (version 11)
@@ -294,6 +299,63 @@ typedef struct dmc4_players_api {
      * where uPlayer has none: for a class that wants a slot without its base's additions (Dante's styles in 147, his
      * air hike in 142), as the game's characters derived from uPlayer do */
     uintptr_t (*player_slot)(int slot);
+
+    /* ---- version 12: helpers for coded moves (the game's own uPlayer functions; game thread, in that player's update:
+     * a class's slot functions) ---- */
+
+    /* a row (14 words, uPlayer::kAtckDefTbl) at the front of the attack table of a class with DMC4_CLASS_OWN_MOVES (or
+     * its child), its id let through checkAtck's gate; the class's slot 110 (checkAtckSub) decides what a matched row
+     * starts. Returns the row's marker (1, 2, ...), 0 = no own table. From init (dmc4_plugin_init) on. */
+    int (*add_move_row)(dmc4_plugin* self, int character, const uint32_t row[14]);
+    /* uPlayer::setAction (slot 101): lower-body action n (0-34 the game's shared ones, 35+ the character's) */
+    void (*set_action)(void* player, int action);
+    /* the lock-on target (uPlayer::getLockOnTarget, slot 170): its unit, NULL = none; pos3 = its lock-on point */
+    void* (*lockon_target)(void* player, float* pos3);
+    /* uPlayer::getTargetAngle: the yaw from the player toward pos3 (game cm) */
+    float (*target_angle)(void* player, const float* pos3);
+    /* uPlayer::calcSpeedXZ: the horizontal velocity from the move speed (+0x1E1C) along yaw */
+    void (*calc_speed_xz)(void* player, float yaw);
+    /* uPlayer::setActionFall: fall from an air move. jump_type 8 = the game's air-move falls, interp = blend frames,
+     * speed_y = the starting vertical speed, gravity per frame (1000000 = the player's default) */
+    void (*set_action_fall)(void* player, int jump_type, float interp, float speed_y, float gravity);
+    /* uPlayer::isLand: standing on the ground */
+    int (*is_land)(void* player);
+    /* uPlayer::requestSetMotionAttribute: the attribute word of motion controller `body` (0 lower) */
+    void (*request_motion_attr)(void* player, int body, int attr);
+    /* a row's command check, as the game's checkAtckSub does it (sub_7AC930): returns 1 when the row names a command
+     * (kind +0xC, id +0x10) that isn't entered; *reserved in = the row is the buffered one, out = the game's update.
+     * Dante's style rows: reject when (row_command(...) || !style pressed) && !reserved. */
+    int (*row_command)(void* player, const uint32_t row[14], int* reserved);
+    /* the stage collision along a line (game cm; filter 0 = ground and walls, both sides): 1 = hit, hit3 = the point */
+    int (*line_cast)(const float* from3, const float* to3, uint32_t filter, float* hit3);
+
+    /* ---- version 13: coded attacks (game thread) ---- */
+
+    /* an attack id of a class with DMC4_CLASS_OWN_MOVES that has no row: `tick` runs every tick while it is the
+     * player's attack (the class's attack dispatch, slot 156, as for MoveDef's moves); the class starts it itself with
+     * set_action_atck (from a slot function: 110, 147, 153 ...). Re-adding an id replaces its tick. 1 = added, 0 = no
+     * own table / the move registry is full. From init on. */
+    int (*add_move)(dmc4_plugin* self, int character, uint32_t id, void (*tick)(void* player, uint32_t id));
+    /* uPlayer::setActionAtck 0x7AAC80: attack `id` on the whole body (action 12, mAtckId; the game's attack counters,
+     * style and the attack message). Its state function is the id's tick (add_move / a MoveDef move). */
+    void (*set_action_atck)(void* player, uint32_t id);
+    /* a hit of the player's: a sphere fixed at pos3 (game cm) of `radius` cm for `life` ticks, with entry `entry` of the
+     * attack file `atk` (path without extension, e.g. "Collision\\pl030Shl"; loaded on first use). Each call is a new
+     * hit group, so a target can be hit again by the next call. 1 = spawned, 0 = no such file / entry. */
+    int (*attack_sphere)(void* player, const float* pos3, float radius, const char* atk, int entry, float life);
+    /* the base's setInertiaMove (Dante 0x7BA210, Nero 0x7E8E60), as the game's air attacks call it after clearing the
+     * velocity: the horizontal move speed (+0x1E1C) x 0.2 on the first air attack (count byte +0x1E7D == 1), else x 0.9,
+     * set as the velocity along the jump direction (+0x16C0), clamped to the base's air speed limit; move accel 0 */
+    void (*set_inertia_move)(void* player);
+    /* uPlayer::moveGround (0x7AEA60): the velocity's x / z (+0xEC0 / +0xEC8, persistent) = the move speed (+0x1E1C)
+     * along yaw laid on the floor plane under him (a ray down), then move speed += move accel; a speed under 0.001
+     * counts as 0 (SE's cutoff). How the game's ground dashes and slides move. */
+    void (*move_ground)(void* player, float yaw);
+    /* uPlayer::setActionLand (0x7AA6A0): velocity and accel 0, the attack ids cleared, the landing motion (4, or 5 / 9
+     * when he was moving), then action 10. How a falling action ends on the ground. */
+    void (*set_action_land)(void* player);
+    /* the playing motion's speed (body and coat, as MoveDef's <speed>): 1 = normal; it holds until the next motion */
+    void (*set_motion_speed)(void* player, float speed);
 } dmc4_players_api;
 
 /* ---- rooms (api->rooms, version 4): new room classes, derived from the game's ----

@@ -2,6 +2,11 @@
 #include "PluginHost.hpp"
 #include "../../../plugin_sdk/include/dmc4_plugin.h"
 #include "../../sdk/Devil4.hpp"
+#include "../../sdk/Collision.hpp"
+#include "../../sdk/Custom.hpp"
+#include "../../sdk/MtMath.hpp"
+#include "../../sdk/uCollisionMgr.hpp"
+#include "../../sdk/MoveRegistry.hpp"
 #include "../../sdk/Players.hpp"
 #include "../../sdk/PlayerClasses.hpp"
 #include "../../sdk/PlayerTypes.hpp"
@@ -119,6 +124,8 @@ int __cdecl register_class(dmc4_plugin* self, const dmc4_player_class* in) {
     cd.destroy = t_destroy;
     cd.user = &pc;
     cd.flags = d.flags & DMC4_CLASS_OWN_MOVES;
+    cd.actions = d.actions;
+    cd.action_count = d.action_count;
     std::string why;
     const int n = player_classes::add(cd, &why);
     if (n < 0) {
@@ -168,6 +175,315 @@ void __cdecl set_action_footwork(void* player, float interp, int set_motion)
 
 uintptr_t __cdecl player_slot(int slot) { return player_classes::uplayer_slot(slot); }
 
+// ---- version 12: the game's uPlayer helpers for coded moves (conventions read from DX9 callers; addresses DX9) ----
+
+int __cdecl add_move_row(dmc4_plugin* self, int character, const uint32_t row[14]) {
+    const int owner = player_classes::table_owner(character);
+    if (owner < 0 || !row) {
+        plugin_log(self, DMC4_LOG_ERROR, "add_move_row: character " + std::to_string(character) + " has no attack table of its own");
+        return 0;
+    }
+    const int marker = player_classes::add_row(owner, row);
+    if (marker && !move_registry::register_move(owner, row[1], nullptr, nullptr))
+        plugin_log(self, DMC4_LOG_ERROR, "add_move_row: the move registry is full");
+    return marker;
+}
+
+// uPlayer::setAction, vtable slot 101 (thiscall, retn 4)
+void __cdecl set_action(void* player, int action) {
+    if (index_of(player) < 0) return;
+    using Fn = void(__fastcall*)(void*, void*, int);
+    reinterpret_cast<Fn>((*reinterpret_cast<uintptr_t**>(player))[101])(player, nullptr, action);
+}
+
+// uPlayer::getLockOnTarget, vtable slot 170 (thiscall (bool, bool, uActor*), retn 0Ch) as Dante's air trick asks it
+// (1, 0, 0): a cLockOnTarget (+0x8 the unit, +0x10 the lock-on point)
+void* __cdecl lockon_target(void* player, float* pos3) {
+    if (index_of(player) < 0) return nullptr;
+    using Fn = uintptr_t(__fastcall*)(void*, void*, int, int, int);
+    const uintptr_t t = reinterpret_cast<Fn>((*reinterpret_cast<uintptr_t**>(player))[170])(player, nullptr, 1, 0, 0);
+    if (!t) return nullptr;
+    if (pos3) std::memcpy(pos3, reinterpret_cast<const void*>(t + 0x10), 12);
+    return *reinterpret_cast<void**>(t + 8);
+}
+
+// uPlayer::getTargetAngle 0x7AD570 (__usercall: eax = the player, ecx = the point; xmm0 = the yaw)
+float __cdecl target_angle(void* player, const float* pos3) {
+    if (!player || !pos3) return 0.0f;
+    alignas(16) float p[4] = { pos3[0], pos3[1], pos3[2], 0.0f };
+    float* pp = p;
+    float r = 0.0f;
+    const uintptr_t fn = 0x007AD570;
+    __asm {
+        pushad
+        mov eax, player
+        mov ecx, pp
+        call fn
+        movss r, xmm0
+        popad
+    }
+    return r;
+}
+
+// uPlayer::calcSpeedXZ 0x7ACAB0 (__userpurge: esi = the player, float yaw; retn 4)
+void __cdecl calc_speed_xz(void* player, float yaw) {
+    if (index_of(player) < 0) return;
+    const uintptr_t fn = 0x007ACAB0;
+    __asm {
+        pushad
+        mov esi, player
+        push yaw
+        call fn
+        popad
+    }
+}
+
+// uPlayer::setActionFall 0x7AA410 (__userpurge: eax = the player, edi = the jump type, xmm1 = gravity; stack: interp,
+// speed y, a drag constant (0.98, as SE's callers pass), keep-facing; retn 10h), as Dante's air escapes call it
+void __cdecl set_action_fall(void* player, int jump_type, float interp, float speed_y, float gravity) {
+    if (index_of(player) < 0) return;
+    const uintptr_t fn = 0x007AA410;
+    const float drag = 0.98f;
+    __asm {
+        pushad
+        push 1
+        push drag
+        push speed_y
+        push interp
+        mov eax, player
+        mov edi, jump_type
+        movss xmm1, gravity
+        call fn
+        popad
+    }
+}
+
+// uPlayer::isLand 0x7BF8E0 (__usercall: eax = the player; al)
+int __cdecl is_land(void* player) {
+    if (index_of(player) < 0) return 0;
+    const uintptr_t fn = 0x007BF8E0;
+    uint8_t r = 0;
+    __asm {
+        pushad
+        mov eax, player
+        call fn
+        mov r, al
+        popad
+    }
+    return r;
+}
+
+// uPlayer::requestSetMotionAttribute 0x8213B0 (__usercall: ecx = the player, edi = the controller, si = the attribute)
+void __cdecl request_motion_attr(void* player, int body, int attr) {
+    if (index_of(player) < 0) return;
+    const uintptr_t fn = 0x008213B0;
+    __asm {
+        pushad
+        mov ecx, player
+        mov edi, body
+        mov esi, attr
+        call fn
+        popad
+    }
+}
+
+// sub_7AC930, the row command check of uPlayer::checkAtckSub (__usercall: ecx = the row, edi = a bool in / out,
+// esi = the player; al = 1 when the row's command isn't entered)
+int __cdecl row_command(void* player, const uint32_t row[14], int* reserved) {
+    if (index_of(player) < 0 || !row) return 1;
+    const uintptr_t fn = 0x007AC930;
+    uint8_t flag = reserved && *reserved ? 1 : 0;
+    uint8_t* pf = &flag;
+    uint8_t r = 0;
+    __asm {
+        pushad
+        mov ecx, row
+        mov edi, pf
+        mov esi, player
+        call fn
+        mov r, al
+        popad
+    }
+    if (reserved) *reserved = flag;
+    return r;
+}
+
+int __cdecl line_cast(const float* from3, const float* to3, uint32_t filter, float* hit3) {
+    if (!from3 || !to3) return 0;
+    collision::CollParam param = collision::line_param(filter ? filter : (collision::COLL_GROUND | collision::COLL_WALL));
+    MtLineSegment seg{ { from3[0], from3[1], from3[2] }, { to3[0], to3[1], to3[2] } };
+    collision::LineResult hit{};
+    if (!collision::find_intersection(&param, &seg, true, &hit)) return 0;
+    if (hit3) { hit3[0] = hit.hitPos.x; hit3[1] = hit.hitPos.y; hit3[2] = hit.hitPos.z; }
+    return 1;
+}
+
+// ---- version 13: coded attacks ----
+
+// add_move: ids of a class's own table run through move_registry (its slot 156 dispatches them); the registry's state
+// functions take no context, so one thunk finds the plugin's tick by (table owner, id).
+struct PluginMove {
+    int owner = -1;
+    uint32_t id = 0;
+    dmc4_plugin* self = nullptr;
+    void (*tick)(void*, uint32_t) = nullptr;
+};
+std::deque<PluginMove> g_moves;
+
+void __stdcall plugin_move_tick(uintptr_t player, uint32_t id) {
+    const int owner = player_classes::table_owner(player_types::of(player));
+    for (const PluginMove& m : g_moves) {
+        if (m.owner == owner && m.id == id && m.tick) {
+            m.tick(reinterpret_cast<void*>(player), id);   // called by the game's dispatch: not guardable
+            return;
+        }
+    }
+}
+
+int __cdecl add_move(dmc4_plugin* self, int character, uint32_t id, void (*tick)(void*, uint32_t)) {
+    const int owner = player_classes::table_owner(character);
+    if (owner < 0) {
+        plugin_log(self, DMC4_LOG_ERROR, "add_move: character " + std::to_string(character) + " has no attack table of its own");
+        return 0;
+    }
+    if (!move_registry::register_move(owner, id, nullptr, &plugin_move_tick)) {
+        plugin_log(self, DMC4_LOG_ERROR, "add_move: the move registry is full");
+        return 0;
+    }
+    for (PluginMove& m : g_moves) {
+        if (m.owner == owner && m.id == id) { m.self = self; m.tick = tick; return 1; }
+    }
+    g_moves.push_back({owner, id, self, tick});
+    return 1;
+}
+
+// uPlayer::setActionAtck 0x7AAC80 (__userpurge: eax = the player, ecx = the id; stack: the body, -1 = all; retn 4)
+void __cdecl set_action_atck(void* player, uint32_t id) {
+    if (index_of(player) < 0) return;
+    const uintptr_t fn = 0x007AAC80;
+    __asm {
+        pushad
+        push 0xFFFFFFFF
+        mov eax, player
+        mov ecx, id
+        call fn
+        popad
+    }
+}
+
+// attack_sphere: MoveDef's AttackShell recipe (dev/movedef/MoveDefShell.cpp, after uEm019_ice::setup 0x680B80) on a
+// unit standing still: the .atk entry in a kind-1 (player shell) group of one sphere, removed after `life` ticks.
+constexpr uintptr_t kCollMgrDtor = 0x0050B480;   // uCollisionMgr::~uCollisionMgr(this@ecx)
+
+struct PointShell : CustomUnit<PointShell> {
+    uCollisionMgr coll;
+    kCollPrim prim;
+    kAttackStatus atk;
+    cCollisionGroup* group = nullptr;
+    uintptr_t rsrc = 0;      // the .atk, held until startup's init_0 takes its own reference
+    float radius = 0.0f, life = 0.0f, age = 0.0f;
+    bool ended = false;
+
+    PointShell(const float* pos, float radius_, uintptr_t rsrc_, const kAttackStatus& atk_, float life_)
+        : rsrc(rsrc_), radius(radius_), life(life_) {
+        std::memset(&coll, 0, sizeof(coll));
+        custom_utils::uCollisionMgrCons(&coll);
+        std::memset(&prim, 0, sizeof(prim));
+        std::memcpy(&atk, &atk_, sizeof(atk));
+        this->mActorType = 5;   // a shell
+        this->mWorkRate.mType = 9;
+        this->mPos.x = pos[0]; this->mPos.y = pos[1]; this->mPos.z = pos[2];
+        mt_yaw_quat(0.0f, this->mQuat);
+    }
+    void destructor(uint32_t flag) {
+        if (rsrc) devil4_sdk::release_resource((cResource*)rsrc);
+        ((void(__fastcall*)(uCollisionMgr*, int))kCollMgrDtor)(&coll, 0);
+        CustomActor::destructor(flag);
+    }
+    void startup() {
+        custom_utils::updateLmat(this);
+        custom_utils::updateWmat(this);
+        custom_utils::load_atk_col((void*)rsrc, nullptr, &coll, this);
+        devil4_sdk::release_resource((cResource*)rsrc);
+        rsrc = 0;
+        prim.mType = PRIM_TYPE_SPHERE;
+        prim.mBone0 = prim.mBone1 = -1;
+        prim.mRadius = radius;
+        prim.mDummy = -1;
+        group = custom_utils::add_prim_attack_group(&coll, &prim, &atk, 1, life, &this->mWmat);
+        if (!group) end();
+    }
+    void tick() {
+        if (ended) return;
+        custom_utils::updateLmat(this);
+        custom_utils::updateWmat(this);
+        custom_utils::collide(&coll);
+        age += this->m_delta_time;
+        if (age >= life) end();
+    }
+    void end() {
+        if (ended) return;
+        ended = true;
+        die();
+    }
+};
+
+int __cdecl attack_sphere(void* player, const float* pos3, float radius, const char* atk, int entry, float life) {
+    if (index_of(player) < 0 || !pos3 || !atk || !*atk || radius <= 0.0f || life <= 0.0f) return 0;
+    char path[128];
+    strncpy_s(path, atk, sizeof path - 1);
+    const uintptr_t rsrc = (uintptr_t)devil4_sdk::get_stuff_from_files((MtDTI*)rAtckStatDTI, path, 1);
+    if (!rsrc) return 0;
+    kAttackStatus a;
+    if (!custom_utils::read_attack_entry((const void*)rsrc, entry, a)) {
+        devil4_sdk::release_resource((cResource*)rsrc);
+        return 0;
+    }
+    return PointShell::spawn(0x12, pos3, radius, rsrc, a, life) ? 1 : 0;   // unit line 18: shells
+}
+
+// the base's setInertiaMove (__usercall: eax = the player; Dante 0x7BA210, Nero 0x7E8E60)
+void __cdecl set_inertia_move(void* player) {
+    if (index_of(player) < 0) return;
+    const uintptr_t fn = player_types::base(player_types::of(reinterpret_cast<uintptr_t>(player))) == player_types::kNero
+        ? 0x007E8E60 : 0x007BA210;
+    __asm {
+        pushad
+        mov eax, player
+        call fn
+        popad
+    }
+}
+
+// uPlayer::moveGround 0x7AEA60 (__userpurge: edi = the player, push yaw; retn 4)
+void __cdecl move_ground(void* player, float yaw) {
+    if (index_of(player) < 0) return;
+    float& speed = *reinterpret_cast<float*>(static_cast<char*>(player) + 0x1E1C);
+    if (speed < 0.001f) speed = 0.0f;   // SE's moveGround cutoff (DX9's has none)
+    const uintptr_t fn = 0x007AEA60;
+    __asm {
+        pushad
+        mov edi, player
+        push yaw
+        call fn
+        popad
+    }
+}
+
+// uPlayer::setActionLand 0x7AA6A0 (thiscall: ecx = the player, no arguments)
+void __cdecl set_action_land(void* player) {
+    if (index_of(player) < 0) return;
+    reinterpret_cast<void(__fastcall*)(void*, void*)>(0x007AA6A0)(player, nullptr);
+}
+
+// the lower motion's speed (uModel layer 0 +0x354, MoveDef's drive_speed) and the coat's (uPlayer::mpCoatMdl +0x20C4)
+void __cdecl set_motion_speed(void* player, float speed) {
+    if (index_of(player) < 0) return;
+    char* p = static_cast<char*>(player);
+    *reinterpret_cast<float*>(p + 0x354) = speed;
+    if (char* coat = *reinterpret_cast<char**>(p + 0x20C4)) *reinterpret_cast<float*>(coat + 0x354) = speed;
+}
+
 const dmc4_players_api g_players = {
     sizeof(dmc4_players_api),
     count,
@@ -190,6 +506,23 @@ const dmc4_players_api g_players = {
     set_motion,
     set_action_footwork,
     player_slot,
+    add_move_row,
+    set_action,
+    lockon_target,
+    target_angle,
+    calc_speed_xz,
+    set_action_fall,
+    is_land,
+    request_motion_attr,
+    row_command,
+    line_cast,
+    add_move,
+    set_action_atck,
+    attack_sphere,
+    set_inertia_move,
+    move_ground,
+    set_action_land,
+    set_motion_speed,
 };
 
 } // namespace

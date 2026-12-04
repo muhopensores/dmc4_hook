@@ -50,7 +50,12 @@ C++20. Never construct these classes or define their virtual functions; read and
   slot function takes the game down (the game calls it, nothing can guard it). First user: the Vergil plugin (its own
   repo, `D:\dmc4_vergil`). Version 11 adds what slot functions need to act: `set_motion`, `set_action_footwork`,
   `player_slot` (the game's shared uPlayer function in a slot, for a class that drops its base's additions), and the
-  class flag `DMC4_CLASS_OWN_MOVES` (an attack table of its own instead of the base's).
+  class flag `DMC4_CLASS_OWN_MOVES` (an attack table of its own instead of the base's). Version 12 adds the pieces coded moves are made of: a class action table (actions 35+),
+  `add_move_row` (rows in the class's own table), `set_action`, `lockon_target`, `target_angle`, `calc_speed_xz`,
+  `set_action_fall`, `is_land`, `request_motion_attr`, `row_command` and `line_cast`. Version 13 adds coded attacks:
+  `add_move` (an attack id without a row, run by the class's attack dispatch through a tick function),
+  `set_action_atck` (the game's setActionAtck) and `attack_sphere` (a hit of the player's fixed at a point, with an
+  `.atk` entry, a new hit group per call).
 - **Rollback netplay** rewinds the game's heap. A player class's own memory (`extra_size`, `class_fields`) is inside the
   player object, so it rewinds with him; state a plugin keeps in its globals or its own allocations doesn't, and
   silently survives a rewind. Keep per-player state in the class's memory.
