@@ -692,7 +692,10 @@ void MoveTable::on_gui_frame(int display) {
                         customTblEntry.cancelId[4]        = TblEntry->cancelId[4];
                     }
                     display_attack_entry(&customTblEntry);
-                    if (ImGui::Button(_("Create"))) {
+                    const bool base_table = kAtckDefTblPtr == HookDanteKADTbl || kAtckDefTblPtr == HookNeroKADTbl;
+                    if (!base_table) {   // a player class with a table of its own (sdk/PlayerClasses): its rows come from its moves
+                        ImGui::TextDisabled(_("This character has a table of its own: rows can't be added here"));
+                    } else if (ImGui::Button(_("Create"))) {
                         if (player->controllerID == 0) {
                             DanteAtckDefTbl.insert(DanteAtckDefTbl.begin(),
                                 {customTblEntry.atckAttr, customTblEntry.atckId, customTblEntry.atckLevel, customTblEntry.atckInfo,

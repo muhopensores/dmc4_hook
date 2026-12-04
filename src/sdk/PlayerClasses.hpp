@@ -44,7 +44,18 @@ struct ClassDesc {
     void (*create)(uintptr_t player, void* fields, void* user);
     void (*destroy)(uintptr_t player, void* fields, void* user);
     void* user;
+    uint32_t flags;              // kOwnMoves ...
 };
+
+// ClassDesc::flags
+// kOwnMoves: the class gets an attack table of its own (uPlayer +0x1DCC, kAtckDefTbl rows, read by uPlayer::checkAtck
+// 0x803B70) in place of its base's, set right after the base's constructor: none of the base's moves, only rows the
+// class's own moves add (V3: MoveDef and plugin rows; empty until then, so the class has no attacks).
+constexpr uint32_t kOwnMoves = 1;
+
+// The class's own attack table (kOwnMoves), nullptr for other characters: rows of 14 dwords, ended by a row whose
+// first dword is 3. A pointer into it stays valid until a row is added.
+const uint32_t* own_move_table(int character);
 
 // Registers a class and its character. Returns the character number, -1 (why says what was wrong).
 int add(const ClassDesc& d, std::string* why = nullptr);
@@ -56,6 +67,9 @@ int class_of(uintptr_t player);            // the character number of a register
 uintptr_t base_vtable(uintptr_t vtable);
 void* fields(uintptr_t player);            // its extra memory, nullptr for any other player
 uintptr_t base_slot(int character, int slot);   // the base class's function in that slot (to call from an override)
+// uPlayer's own function in that slot (its vtable 0xBE30E0, written by uPlayer::uPlayer 0x7A5B40; 181 slots), the
+// shared code under both bases; 0 past them and where uPlayer has a do-nothing stub (0x507330) or none
+uintptr_t uplayer_slot(int slot);
 uintptr_t vtable(int character);           // the class's vtable, 0 until it has been built once
 int slot_count(int character);             // the class's vtable length
 

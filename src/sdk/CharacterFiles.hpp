@@ -10,8 +10,11 @@
 // keyed on class and path: the coat model and the coat collision share a path). A field left out keeps the base's.
 // Setup's requests load synchronously (flags 1), so loose files work without an archive.
 //
-// Motion banks aren't fields yet: the base's state code plays them by bank and index (they follow with the
-// character's moves, V3). Files loaded after setup (effects, shells) aren't redirected.
+// Motion banks are fields too (<motion bank= body= coat=>: the banks the base's setup loads). The game's shared code
+// plays motions by fixed numbers (walk 1, run 2 / 3 ...), so <remap from= to=> plays another of the character's
+// motions in their place: on the class's body and coats only, at uModel::setMotionEx's block lookup, so the number the
+// game asked for stays in the motion controller for the game's own checks (sdk/PlayerClasses applies them). Files
+// loaded after setup (effects, shells, run-time banks) aren't redirected.
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -25,9 +28,15 @@ struct Redirect {
     std::string field;  // "model.body", for the log
 };
 
+struct Remap {
+    uint16_t from;   // the motion number the game plays (bank << 8 | block)
+    uint16_t to;     // the character's motion played instead
+};
+
 struct Files {
     std::string path;                  // the file read, empty = none
     std::vector<Redirect> redirects;
+    std::vector<Remap> remaps;
 };
 
 // Reads nativePC\character\<name>.xml for a character on `base` (player_types::kNero / kDante). No file = no redirects

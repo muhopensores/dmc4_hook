@@ -43,7 +43,7 @@ extern "C" {
 #endif
 
 #define DMC4_PLUGIN_ABI 1          /* breaking changes: a plugin built for another ABI isn't loaded */
-#define DMC4_PLUGIN_API_VERSION 10 /* additions: functions appended to dmc4_api (and to the tables it points to) */
+#define DMC4_PLUGIN_API_VERSION 11 /* additions: functions appended to dmc4_api (and to the tables it points to) */
 
 #define DMC4_PLUGIN_EXPORT DMC4_EXTERN_C __declspec(dllexport)
 #define DMC4_PLUGIN_ABI_EXPORT() DMC4_PLUGIN_EXPORT uint32_t dmc4_plugin_abi(void) { return DMC4_PLUGIN_ABI; }
@@ -205,7 +205,9 @@ typedef struct dmc4_game_api {
  * the game down. Slot 0 (the deleting destructor) is the hook's unless replaced: it calls `destroy`, then the base's.
  * Slot 5 (setup) is the hook's unless replaced too: the base's setup, loading the class's own files where its
  * character file nativePC\character\<name lower case>.xml names them (body, head, hair, coat, DT models, coat chains,
- * collision, tables, sounds) and the base's otherwise. Format: Vibed/CustomCharacter/manifest.md in the hook's notes.
+ * collision, tables, sounds, motion banks) and the base's otherwise; its <remap>s play the character's own motions
+ * where the game's shared code plays fixed numbers (walk, run). Format: Vibed/CustomCharacter/manifest.md in the
+ * hook's notes.
  * Rollback netplay rewinds the game's heap: keep a class's per-player state in its own memory (extra_size, class_fields),
  * which lives in the player object, not in the plugin's globals or its own allocations, which a rewind doesn't touch. */
 enum { DMC4_CHAR_NERO = 0, DMC4_CHAR_DANTE = 1 };
@@ -231,7 +233,14 @@ typedef struct dmc4_player_class {
     void (*create)(void* player, void* fields, void* user);
     void (*destroy)(void* player, void* fields, void* user);
     void* user;
+    uint32_t flags;                  /* (version 11) DMC4_CLASS_* */
 } dmc4_player_class;
+
+/* dmc4_player_class::flags (version 11)
+ * DMC4_CLASS_OWN_MOVES: the class has an attack table of its own instead of its base's (uPlayer's kAtckDefTbl rows,
+ * which decide what each button press starts): none of the base's attacks, only rows its own moves add. Empty for now,
+ * so the class has no attacks until its moves are added (Vibed/Vergil/v3_moves.md). */
+#define DMC4_CLASS_OWN_MOVES 0x1u
 
 /* ---- the players (api->players, version 3): which player is which, with and without co-op ---- */
 typedef struct dmc4_players_api {
@@ -271,6 +280,20 @@ typedef struct dmc4_players_api {
     /* player 1 of the rooms built from now on: that character (its archive is loaded first, then every room makes it),
      * -1 = the game's own choice again. Game thread (on_frame), not from init. */
     void (*set_player1)(int character);
+
+    /* ---- version 11: motions and actions, for a class's slot functions (game thread, that player's own update) ---- */
+
+    /* play motion `motion` (bank << 8 | block) on the whole body, the coat following (uPlayer::requestSetMotion,
+     * forcible): attr 0 = once (0x15 = loop, 4 / 5 = the game's battle / air forms), interp = blend frames, start =
+     * the first frame, speed 1 = normal. The game plays a block the motion bank lacks as nothing (the pose holds). */
+    void (*set_motion)(void* player, int motion, uint32_t attr, float interp, float start, float speed);
+    /* end an action into standing / running (uPlayer::setActionFootwork, how the game's moves end): interp = blend
+     * frames, set_motion = 1 also plays the footwork motion */
+    void (*set_action_footwork)(void* player, float interp, int set_motion);
+    /* the game's shared player code (uPlayer's own vtable, under both bases) in slot `slot`, 0 past its 181 slots or
+     * where uPlayer has none: for a class that wants a slot without its base's additions (Dante's styles in 147, his
+     * air hike in 142), as the game's characters derived from uPlayer do */
+    uintptr_t (*player_slot)(int slot);
 } dmc4_players_api;
 
 /* ---- rooms (api->rooms, version 4): new room classes, derived from the game's ----

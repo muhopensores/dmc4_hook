@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <unordered_map>
@@ -54,6 +55,14 @@ const Field kFields[] = {
     {"sound_dt", "proper", "rSoundRequest", nullptr, "sound\\se\\player\\pl000\\pl000_majin_style00"},
 };
 constexpr int kCoatChains = 6;   // both bases load six: model\game\pl00X\pl00X_03_00..05 (tables 0xE159F8 / 0xE15E58)
+
+// The motion banks a base's setup loads (uPlayer loadMotionData 0x821150 over {bank << 8, path} tables; body and
+// coat): Dante 0x7B3850 tables 0xE15948 / 0xE159A0 (banks 0-9, file NN = bank + 1; the coat table also for the DT
+// coat), Nero 0x7E2C10 tables 0xE15E08 / 0xE15E30 (banks 0, 1, 3, 5; his others load at run time, outside setup).
+bool setup_bank(bool dante, int bank)
+{
+    return dante ? bank >= 0 && bank <= 9 : bank == 0 || bank == 1 || bank == 3 || bank == 5;
+}
 
 const Files* volatile g_active = nullptr;
 DWORD g_thread = 0;
@@ -154,12 +163,60 @@ bool load(const char* name, int base, Files& out)
         }
         ++chain;
     }
+    for (const pugi::xml_node m : root.children("motion")) {
+        const pugi::xml_attribute b = m.attribute("bank");
+        const int bank = b ? b.as_int(-1) : -1;
+        if (!setup_bank(dante, bank)) {
+            spdlog::warn("CharacterFiles: {}: <motion bank=\"{}\">: the base's setup doesn't load that bank; ignored", path,
+                         b ? b.as_string() : "");
+            continue;
+        }
+        const char* pre = dante ? "pl006" : "pl000";
+        char body[48], coat[48];
+        std::snprintf(body, sizeof body, "motion\\%s\\%s_%02d", pre, pre, bank + 1);
+        std::snprintf(coat, sizeof coat, "motion\\%s_03\\%s_03_%02d", pre, pre, bank + 1);
+        const std::string to_body = game_path(m.attribute("body").as_string());
+        const std::string to_coat = game_path(m.attribute("coat").as_string());
+        const std::string field = "motion[" + std::to_string(bank) + "].";
+        if (!to_body.empty()) {
+            out.redirects.push_back({"rMotionList", body, to_body, field + "body"});
+        }
+        if (!to_coat.empty()) {
+            out.redirects.push_back({"rMotionList", coat, to_coat, field + "coat"});
+        }
+    }
+    for (const pugi::xml_node m : root.children("remap")) {
+        char* end_from = nullptr;
+        char* end_to = nullptr;
+        const char* from_text = m.attribute("from").as_string();
+        const char* to_text = m.attribute("to").as_string();
+        const unsigned long from = std::strtoul(from_text, &end_from, 0);
+        const unsigned long to = std::strtoul(to_text, &end_to, 0);
+        if (!*from_text || !*to_text || *end_from || *end_to || from > 0xFFFE || to > 0xFFFE) {
+            spdlog::warn("CharacterFiles: {}: <remap from=\"{}\" to=\"{}\">: motion numbers are 0-0xFFFE; ignored", path,
+                         from_text, to_text);
+            continue;
+        }
+        out.remaps.push_back({(uint16_t)from, (uint16_t)to});
+    }
     // what isn't a field (a typo would otherwise silently keep the base's file)
     for (const pugi::xml_node el : root.children()) {
         if (el.type() != pugi::node_element) {
             continue;
         }
         const std::string tag = el.name();
+        if (tag == "motion" || tag == "remap") {
+            const bool motion = tag == "motion";
+            for (const pugi::xml_attribute at : el.attributes()) {
+                const char* a = at.name();
+                const bool known = motion ? !std::strcmp(a, "bank") || !std::strcmp(a, "body") || !std::strcmp(a, "coat")
+                                          : !std::strcmp(a, "from") || !std::strcmp(a, "to");
+                if (!known) {
+                    spdlog::warn("CharacterFiles: {}: unknown attribute {} on <{}>", path, a, tag);
+                }
+            }
+            continue;
+        }
         bool known_tag = tag == "coat_chains";
         for (const Field& f : kFields) {
             known_tag = known_tag || tag == f.element;
@@ -189,7 +246,8 @@ bool load(const char* name, int base, Files& out)
             loaded_files::note("nativePC\\" + r.to + "." + ext->second);
         }
     }
-    spdlog::info("CharacterFiles: {}: {} file(s) of its own", path, out.redirects.size());
+    spdlog::info("CharacterFiles: {}: {} file(s) of its own, {} motion remap(s)", path, out.redirects.size(),
+                 out.remaps.size());
     return true;
 }
 

@@ -6,6 +6,7 @@
 bool LiveMoveTableSwaps::instant_honeycomb_enabled = false;
 uintptr_t LiveMoveTableSwaps::live_move_table_swaps_jmp_ret = NULL;
 static constexpr float backforward_timer_comparison = 5.0f;
+extern uintptr_t HookDanteKADTbl;   // MoveTable.cpp: Dante's attack table
 
 naked void live_move_table_swaps_detour(void) { // player in ecx
 	_asm {
@@ -26,6 +27,13 @@ naked void live_move_table_swaps_detour(void) { // player in ecx
 			jmp originalcode
 
 		dantecode:
+			// the rows below are written by number into Dante's table: a player class on Dante's role with a table
+			// of its own (sdk/PlayerClasses) has none of them
+			push eax
+			mov eax, HookDanteKADTbl
+			cmp [ecx+0x1DCC], eax
+			pop eax
+			jne originalcode
         // trick down check
 			cmp byte ptr [TrickDown::mod_enabled], 1
 			je tricktimercompare

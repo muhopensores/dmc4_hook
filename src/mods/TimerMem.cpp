@@ -12,6 +12,7 @@ static float xmm5backup = 0.0f;
 static float xmm5backup2 = 0.0f; // Used in reset
 static float back_forward_time = 10.0f;
 static float reset_timer = 10.0f;
+extern uintptr_t HookDanteKADTbl;   // MoveTable.cpp: Dante's attack table
 
 naked void timer_detour(void) { // ticks timer, player in ecx
 	_asm {
@@ -38,6 +39,14 @@ naked void timer_detour(void) { // ticks timer, player in ecx
 			addss xmm5, [ecx+0x10]
 			movss [TimerMem::timer_mem], xmm5
 			movss xmm5, [xmm5backup]
+
+			// the rows below are written by number into Dante's table: a player class on Dante's role with a table
+			// of its own (sdk/PlayerClasses) has none of them
+			push eax
+			mov eax, HookDanteKADTbl
+			cmp [ecx+0x1DCC], eax
+			pop eax
+			jne originalcode
 
         // trick down check
 			cmp byte ptr [TrickDown::mod_enabled], 1

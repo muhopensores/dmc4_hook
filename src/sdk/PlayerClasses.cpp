@@ -1,10 +1,12 @@
 #include "PlayerClasses.hpp"
 #include "CharacterFiles.hpp"
 #include "PlayerTypes.hpp"
+#include "../utility/FunctionHook.hpp"
 #include <Windows.h>
 #include <spdlog/spdlog.h>
 #include <cstring>
 #include <deque>
+#include <memory>
 #include <vector>
 
 namespace player_classes {
@@ -26,6 +28,8 @@ const BaseInfo kBases[2] = {
 };
 
 constexpr uintptr_t kUnitAllocator = 0x00E1434C;   // the Unit heap (vtable slot 5: alloc(size, align), thiscall)
+constexpr uintptr_t kAtckDefTblOffset = 0x1DCC;    // uPlayer::kAtckDefTblPtr
+constexpr int kRowWords = 14;                      // kAtckDefTbl
 
 struct Cls {
     std::string name, file, archive;
@@ -37,6 +41,8 @@ struct Cls {
     void (*create)(uintptr_t, void*, void*) = nullptr;
     void (*destroy)(uintptr_t, void*, void*) = nullptr;
     void* user = nullptr;
+    uint32_t flags = 0;
+    std::vector<uint32_t> moves;         // its own attack table (kOwnMoves): rows of 14 dwords, then the end row
     int character = -1;
     uintptr_t* table = nullptr;          // the vtable (entry -1 = the base's RTTI locator), built at the first make
     std::vector<uintptr_t> base_fns;     // the base's slots as they were when the copy was made
@@ -45,6 +51,122 @@ struct Cls {
 std::deque<Cls> g_classes;   // a deque: the registry keeps pointers to them (Character::ctx)
 
 const BaseInfo& base_of(const Cls& c) { return kBases[c.base]; }
+
+// ---- motion remaps (the character file's <remap>) ----
+// uModel::setMotionEx 0x9F9FD0 stores the motion number in the layer, then looks its block up here: `mov edx, eax;
+// shr edx, 8; and edx, 0Fh` (8 bytes; eax = the number, ebx = the uModel; the bank's list is [ebx + edx*4 + 0xA38],
+// the block is al). Changing eax here plays another block while the layer (and the player's motion controller, set
+// before by requestSetMotion) keep the number the game asked for, which shared code compares (walk 1, run 2 / 3).
+constexpr uintptr_t kLookupSite = 0x009FA047;
+const uint8_t kLookupBytes[] = {0x8B, 0xD0, 0xC1, 0xEA, 0x08, 0x83, 0xE2, 0x0F};
+uintptr_t g_lookup_ret = kLookupSite + sizeof kLookupBytes;
+std::unique_ptr<FunctionHook> g_lookup_hook;
+int g_lookup_state = 0;   // 0 not tried, 1 in, -1 failed
+
+// The coats are uModels inside the player object (uPlayer.hpp: mCoat 0x52C0 for both, Dante's mCoatDevil 0xCFC0).
+const uintptr_t kCoatOffsets[2][2] = {{0x52C0, 0}, {0x52C0, 0xCFC0}};
+
+// Class players seen lately: a coat is found by its player's address. Noted whenever the body sets a motion (so a
+// player rebuilt without our constructor, e.g. by a rollback, is found again), dropped by the destructor.
+struct Live {
+    uintptr_t player;
+    const Cls* cls;
+};
+constexpr int kLive = 8;
+Live g_live[kLive] = {};
+
+void note_live(uintptr_t player, const Cls* c)
+{
+    int free_slot = -1;
+    for (int i = 0; i < kLive; ++i) {
+        if (g_live[i].player == player) {
+            g_live[i].cls = c;
+            return;
+        }
+        if (!g_live[i].player && free_slot < 0) {
+            free_slot = i;
+        }
+    }
+    g_live[free_slot >= 0 ? free_slot : 0] = {player, c};
+}
+
+void forget_live(uintptr_t player)
+{
+    for (Live& l : g_live) {
+        if (l.player == player) {
+            l = {};
+        }
+    }
+}
+
+uint32_t remapped(const Cls* c, uint32_t motion)
+{
+    for (const character_files::Remap& r : c->files.remaps) {
+        if (r.from == (motion & 0xFFFF)) {
+            return r.to;
+        }
+    }
+    return motion;
+}
+
+Cls* by_vtable(uintptr_t vt);
+
+uint32_t __stdcall remap_lookup(uintptr_t model, uint32_t motion)
+{
+    if (Cls* c = by_vtable(*(const uintptr_t*)model)) {   // the body: the player is the uModel
+        note_live(model, c);
+        return c->files.remaps.empty() ? motion : remapped(c, motion);
+    }
+    for (const Live& l : g_live) {
+        if (!l.player || l.cls->files.remaps.empty()) {
+            continue;
+        }
+        for (const uintptr_t off : kCoatOffsets[l.cls->base]) {
+            if (off && model == l.player + off) {
+                return remapped(l.cls, motion);
+            }
+        }
+    }
+    return motion;
+}
+
+__declspec(naked) void lookup_detour()
+{
+    __asm {
+        pushad
+        push eax                     // the motion number
+        push ebx                     // the uModel
+        call remap_lookup
+        mov [esp + 28], eax          // pushad's eax
+        popad
+        mov edx, eax
+        shr edx, 8
+        and edx, 0x0F
+        jmp dword ptr [g_lookup_ret]
+    }
+}
+
+bool install_lookup_hook()
+{
+    if (g_lookup_state) {
+        return g_lookup_state > 0;
+    }
+    g_lookup_state = -1;
+    if (std::memcmp((const void*)kLookupSite, kLookupBytes, sizeof kLookupBytes) != 0) {
+        spdlog::error("PlayerClasses: uModel::setMotionEx's block lookup ({:x}) isn't as expected (hooked by something "
+                      "else?): character motion remaps are off", kLookupSite);
+        return false;
+    }
+    g_lookup_hook = std::make_unique<FunctionHook>(kLookupSite, (uintptr_t)&lookup_detour);
+    if (!g_lookup_hook->create()) {
+        spdlog::error("PlayerClasses: failed to hook uModel::setMotionEx ({:x}): character motion remaps are off",
+                      kLookupSite);
+        g_lookup_hook.reset();
+        return false;
+    }
+    g_lookup_state = 1;
+    return true;
+}
 
 Cls* by_character(int character)
 {
@@ -81,6 +203,7 @@ void* __fastcall destructor(void* self, void* /*edx*/, unsigned flags)
     if (c->destroy) {
         c->destroy((uintptr_t)self, (char*)self + base_of(*c).size, c->user);
     }
+    forget_live((uintptr_t)self);
     return ((Fn)c->base_fns[0])(self, nullptr, flags);
 }
 
@@ -130,6 +253,9 @@ void* make_class(int character)
     }
     build_vtable(*c);
     character_files::load(c->name.c_str(), c->base, c->files);   // edits apply from the next room on
+    if (!c->files.remaps.empty()) {
+        install_lookup_hook();
+    }
     const BaseInfo& b = base_of(*c);
     const uint32_t size = (b.size + c->extra_size + 15) & ~15u;
     const uintptr_t allocator = *(const uintptr_t*)kUnitAllocator;
@@ -158,6 +284,9 @@ void* make_class(int character)
         }
     }
     *(uintptr_t*)mem = (uintptr_t)c->table;
+    if (c->flags & kOwnMoves) {   // the base's constructor put the base's table there (MoveTable's hooks)
+        *(uintptr_t*)((char*)mem + kAtckDefTblOffset) = (uintptr_t)c->moves.data();
+    }
     void* fields = (char*)mem + b.size;
     std::memset(fields, 0, size - b.size);
     if (c->create) {
@@ -208,6 +337,11 @@ int add(const ClassDesc& d, std::string* why)
     c.create = d.create;
     c.destroy = d.destroy;
     c.user = d.user;
+    c.flags = d.flags;
+    if (c.flags & kOwnMoves) {
+        c.moves.assign(kRowWords, 0);   // a whole end row (attr 3), so readers of a row's fields stay inside it
+        c.moves[0] = 3;
+    }
 
     player_types::Character ch = {};
     ch.name = c.name.c_str();
@@ -254,6 +388,24 @@ uintptr_t base_slot(int character, int slot)
         return 0;
     }
     return c->base_fns.empty() ? ((const uintptr_t*)base_of(*c).vtable)[slot] : c->base_fns[slot];
+}
+
+const uint32_t* own_move_table(int character)
+{
+    const Cls* c = by_character(character);
+    return c && (c->flags & kOwnMoves) ? c->moves.data() : nullptr;
+}
+
+uintptr_t uplayer_slot(int slot)
+{
+    constexpr uintptr_t kUPlayerVtable = 0x00BE30E0;
+    constexpr int kUPlayerSlots = 181;
+    constexpr uintptr_t kEmptyStub = 0x00507330;   // ICF's shared empty function (uPlayer's abstract slots)
+    if (slot < 0 || slot >= kUPlayerSlots) {
+        return 0;
+    }
+    const uintptr_t fn = ((const uintptr_t*)kUPlayerVtable)[slot];
+    return fn == kEmptyStub ? 0 : fn;
 }
 
 uintptr_t vtable(int character)

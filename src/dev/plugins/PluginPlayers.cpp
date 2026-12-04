@@ -1,6 +1,7 @@
 #include "PluginPlayers.hpp"
 #include "PluginHost.hpp"
 #include "../../../plugin_sdk/include/dmc4_plugin.h"
+#include "../../sdk/Devil4.hpp"
 #include "../../sdk/Players.hpp"
 #include "../../sdk/PlayerClasses.hpp"
 #include "../../sdk/PlayerTypes.hpp"
@@ -117,6 +118,7 @@ int __cdecl register_class(dmc4_plugin* self, const dmc4_player_class* in) {
     cd.create = t_create;
     cd.destroy = t_destroy;
     cd.user = &pc;
+    cd.flags = d.flags & DMC4_CLASS_OWN_MOVES;
     std::string why;
     const int n = player_classes::add(cd, &why);
     if (n < 0) {
@@ -134,6 +136,37 @@ int __cdecl register_class(dmc4_plugin* self, const dmc4_player_class* in) {
 uintptr_t __cdecl base_slot(int character, int slot) { return player_classes::base_slot(character, slot); }
 void* __cdecl class_fields(void* player) { return player_classes::fields(reinterpret_cast<uintptr_t>(player)); }
 void __cdecl set_player1(int character) { player_types::set_player1(character); }
+
+// ---- version 11 ----
+
+// uPlayer::requestSetMotion_2 0x821450 (al = forcible, ecx = the player): the whole body, the coat following
+void __cdecl set_motion(void* player, int motion, uint32_t attr, float interp, float start, float speed)
+{
+    if (index_of(player) < 0 || motion < 0 || motion > 0xFFFE) {
+        return;
+    }
+    devil4_sdk::indexed_anim_call((uint32_t)motion, (uPlayer_old*)player, attr, speed, start, interp);
+}
+
+// uPlayer::setActionFootwork 0x7AA2C0 (__userpurge: this@esi, float interp, char set_motion; callee pops)
+void __cdecl set_action_footwork(void* player, float interp, int set_motion)
+{
+    if (index_of(player) < 0) {
+        return;
+    }
+    const uintptr_t fn = 0x007AA2C0;
+    const int flag = set_motion ? 1 : 0;
+    __asm {
+        pushad
+        mov esi, player
+        push flag
+        push interp
+        call fn
+        popad
+    }
+}
+
+uintptr_t __cdecl player_slot(int slot) { return player_classes::uplayer_slot(slot); }
 
 const dmc4_players_api g_players = {
     sizeof(dmc4_players_api),
@@ -154,6 +187,9 @@ const dmc4_players_api g_players = {
     base_slot,
     class_fields,
     set_player1,
+    set_motion,
+    set_action_footwork,
+    player_slot,
 };
 
 } // namespace
