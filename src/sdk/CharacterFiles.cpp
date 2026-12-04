@@ -1,4 +1,5 @@
 #include "CharacterFiles.hpp"
+#include "BlownRate.hpp"
 #include "LoadedFiles.hpp"
 #include "PlayerTypes.hpp"
 #include "ResourceHooks.hpp"
@@ -199,18 +200,30 @@ bool load(const char* name, int base, Files& out)
         }
         out.remaps.push_back({(uint16_t)from, (uint16_t)to});
     }
+    // SE-only attack members of its .atk (Albam's convert_se_extras.json): the launch-speed rate (sdk/BlownRate)
+    for (const pugi::xml_node a : root.children("attack")) {
+        const std::string file = game_path(a.attribute("file").as_string());
+        const int entry = a.attribute("entry").as_int(-1);
+        const pugi::xml_attribute rate = a.attribute("blown_y_rate");
+        if (file.empty() || entry < 0 || !rate || rate.as_float(-1.0f) < 0.0f) {
+            spdlog::warn("CharacterFiles: {}: <attack> needs file=, entry= (0 or more) and blown_y_rate= (0 or more); ignored", path);
+            continue;
+        }
+        blown_rate::set(file.c_str(), entry, rate.as_float());
+    }
     // what isn't a field (a typo would otherwise silently keep the base's file)
     for (const pugi::xml_node el : root.children()) {
         if (el.type() != pugi::node_element) {
             continue;
         }
         const std::string tag = el.name();
-        if (tag == "motion" || tag == "remap") {
-            const bool motion = tag == "motion";
+        if (tag == "motion" || tag == "remap" || tag == "attack") {
+            const bool motion = tag == "motion", attack = tag == "attack";
             for (const pugi::xml_attribute at : el.attributes()) {
                 const char* a = at.name();
-                const bool known = motion ? !std::strcmp(a, "bank") || !std::strcmp(a, "body") || !std::strcmp(a, "coat")
-                                          : !std::strcmp(a, "from") || !std::strcmp(a, "to");
+                const bool known = motion   ? !std::strcmp(a, "bank") || !std::strcmp(a, "body") || !std::strcmp(a, "coat")
+                                   : attack ? !std::strcmp(a, "file") || !std::strcmp(a, "entry") || !std::strcmp(a, "blown_y_rate")
+                                            : !std::strcmp(a, "from") || !std::strcmp(a, "to");
                 if (!known) {
                     spdlog::warn("CharacterFiles: {}: unknown attribute {} on <{}>", path, a, tag);
                 }

@@ -196,6 +196,11 @@ struct PlayerState {                   // what the phase word can't hold, per pl
     bool weapon_override = false;      // a <weapon_motion> took the weapon over: no more mirroring this entry
     uintptr_t weapon_unit = 0;         // the weapon a motion was put on this entry (restore_weapon), 0 none
     int weapon_prev = -1;              // its motion before (0xFFFF = none: it goes back to none when the move ends)
+    bool snap = false;                 // the stage started standing: it follows the floor (mActLimit.fall) until a launch rises
+    uint32_t attrs_fired = 0;          // <attr>s applied this entry (bit per event)
+    uint32_t released = 0;             // buttons let go on some tick since the move started from its row (<next
+                                       // held="since_start">); a hand-off hands it on
+    bool handoff = false;              // the next entry is a hand-off: keep `released`
 };
 constexpr uint32_t kIdleButtons[4] = { 0x1, 0x2, 0x4, 0x200 };
 
@@ -204,6 +209,7 @@ int idle_index(uint32_t button) { for (int i = 0; i < 4; ++i) if (kIdleButtons[i
 void count_idle(PlayerState& s, uintptr_t pl) {
     const uint32_t trg = at<uint32_t>(pl, pl::mBtnTrg);
     for (int i = 0; i < 4; ++i) s.idle[i] = (trg & kIdleButtons[i]) ? 0 : s.idle[i] + 1;
+    s.released |= ~at<uint32_t>(pl, pl::mBtnOn);
 }
 
 struct Move {
@@ -900,6 +906,14 @@ void launch_shells(const Move& m, PlayerState& s, uintptr_t pl) {
 }
 
 // ---- stage transitions (<next>) --------------------------------------------------------------------------------
+// <next hit="true">: the player's attack has hit. Each base's hitMessage (Dante 0x7BA2B0, vtable slot 37; Nero
+// 0x7E6500) sets a byte its setActionUpperBdy clears, so it covers the current attack: Dante +0x14D95 (Trickster dash ->
+// Mustang and Air Mustang read it), Nero +0xCD81. Both skip some of their own attack ids (Dante 8 / 9 / 38 / 41: only
+// some hits; Nero 0x1C / 0x1D / 0x26 / 0x24 / 0x25 / 0x21 / 0x29 / 9-0x1A), which a class's own ids share.
+bool attack_hit(uintptr_t pl, int character) {
+    return at<uint8_t>(pl, base_of(character) == player_types::kNero ? 0xCD81 : 0x14D95) != 0;
+}
+
 bool next_fires(const xmlmove::Next& n, const PlayerState& s, uintptr_t pl) {
     if (n.always) return true;
     const MtVector3& vel = at<MtVector3>(pl, pl::mVel);
@@ -917,9 +931,11 @@ bool next_fires(const xmlmove::Next& n, const PlayerState& s, uintptr_t pl) {
     } else if (n.button) {
         const uint32_t word = n.held ? at<uint32_t>(pl, pl::mBtnOn) : at<uint32_t>(pl, pl::mBtnTrg);
         if (!(word & n.button)) return false;
+        if (n.held_since && (s.released & n.button)) return false;   // let go since the move started: never again
     }
     if (n.stick_neutral && at<int>(pl, pl::mAnlgPow) != 0) return false;
-    return n.frame >= 0.0f || n.ticks >= 0 || n.motion_end || n.landing || n.byte >= 0 || n.button;   // no condition = never
+    if (n.hit && !attack_hit(pl, character_of(pl))) return false;
+    return n.frame >= 0.0f || n.ticks >= 0 || n.motion_end || n.landing || n.byte >= 0 || n.button || n.hit;   // no condition = never
 }
 
 // Returns true when the stage ended (the caller returns at once). "exit" leaves through the neutral transition; a move
@@ -998,11 +1014,85 @@ bool run_nexts(Move& m, uintptr_t pl) {
         }
         if (!other->enabled) continue;
         note("%s -> %s (hand-off)", m.def.name.c_str(), other->def.name.c_str());
+        {   // the hold latches go on (Rapid Slash -> its dash -> Rasen Tensho)
+            PlayerState& to = other->state_for(pl);
+            to.released = s.released | ~at<uint32_t>(pl, pl::mBtnOn);
+            to.handoff = true;
+        }
         set_action_atck(pl, other->def.id, -1);           // mAtckId = other, phases zeroed, AST_ATCK, gate closed
         run_stage(*other, pl);                            // its entry this tick, as Stinger runs Million Stab's
         return true;
     }
     return false;
+}
+
+// The ground snap (mActLimit bit 0, `fall`; Vibed/RE/player_move_pipeline.md "Ground moves on uneven floor"): the
+// attack action's table row has it off and every vanilla ground attack turns it on, so a stage started standing does
+// the same, every tick, until a launch that rises (or sets status="jump") takes him off the ground. Without it a ground
+// move kept its start height: over a slope or a step down he left the floor and the next ground test made him fall.
+void snap_ground(const PlayerState& s, uintptr_t pl) {
+    if (s.snap) at<uint32_t>(pl, pl::mActLimit) |= 1u;
+}
+
+// uPlayer::moveGround 0x7AEA60 (__userpurge: edi = the player, push yaw; retn 4): mVel.xz = mMoveVel along `yaw` on the
+// floor's slope. SE's moveGround stops below 0.001 (DX9's doesn't).
+void move_ground(uintptr_t pl, float yaw) {
+    float& speed = at<float>(pl, pl::mMoveVel);
+    if (speed < 0.001f) speed = 0.0f;
+    const uintptr_t fn = 0x007AEA60;
+    __asm {
+        pushad
+        mov edi, pl
+        push yaw
+        call fn
+        popad
+    }
+}
+// uPlayer::calcSpeedXZ 0x7ACAB0 (__userpurge: esi = the player, float yaw; retn 4): one tick of mAddSpd along `yaw`
+void calc_speed_xz(uintptr_t pl, float yaw) {
+    const uintptr_t fn = 0x007ACAB0;
+    __asm {
+        pushad
+        mov esi, pl
+        push yaw
+        call fn
+        popad
+    }
+}
+// uPlayer::requestSetMotionAttribute 0x8213B0 (__usercall: ecx = the player, edi = the controller, si = the attribute)
+void request_attr(uintptr_t pl, uint32_t attr) {
+    const uintptr_t fn = 0x008213B0;
+    __asm {
+        pushad
+        mov ecx, pl
+        xor edi, edi
+        mov esi, attr
+        call fn
+        popad
+    }
+}
+
+// <ground> / <drift> in their frames, then the <attr>s reached (xmlmove::MoveRange)
+void drive_moves(const xmlmove::Stage& st, PlayerState& s, uintptr_t pl) {
+    const float frame = at<float>(pl, pl::mMotionFrame0);
+    for (const xmlmove::MoveRange& r : st.moves) {
+        if (frame < r.from || frame >= r.to) continue;
+        float& speed = at<float>(pl, pl::mMoveVel);
+        if (r.speed >= 0.0f) speed = r.speed;
+        speed *= r.mul;
+        const float yaw = at<float>(pl, r.target ? 0x170C : 0x1710);   // mRotate.mTarget / mNow
+        if (r.air) {
+            calc_speed_xz(pl, yaw);
+        } else {
+            at<uint32_t>(pl, pl::mActLimit) |= 1u;
+            move_ground(pl, yaw);
+        }
+    }
+    for (size_t i = 0; i < st.attrs.size(); ++i) {
+        if (frame < st.attrs[i].frame || (s.attrs_fired & (1u << i))) continue;
+        s.attrs_fired |= 1u << i;
+        request_attr(pl, st.attrs[i].attr);
+    }
 }
 
 void run_stage(Move& m, uintptr_t pl) {
@@ -1017,6 +1107,8 @@ void run_stage(Move& m, uintptr_t pl) {
     case PHASE_ENTRY: {
         ++m.entries;
         ++s.used;
+        if (s.handoff) s.handoff = false;                              // a hand-off: the hold latches came with it
+        else s.released = ~at<uint32_t>(pl, pl::mBtnOn);               // started from its row: what's held now counts
         ensure_bank(m, pl);
         if (!ready(m, pl)) {
             if (m.motion_set >= 0)
@@ -1038,8 +1130,10 @@ void run_stage(Move& m, uintptr_t pl) {
         }
         s.dir = dir; s.dir_vec = dv;
         for (int& i : s.idle) i = 0;                                   // the starting press counts as a press
-        if (st.stop) {
+        if (st.stop || st.stop_vel) {
             vel.x = vel.y = vel.z = 0.0f; acc.x = acc.y = acc.z = 0.0f;
+        }
+        if (st.stop) {
             at<float>(pl, pl::mMoveVel) = 0.0f; at<float>(pl, pl::mMoveAcc) = 0.0f;
             clear_add_speed(pl);
         }
@@ -1061,6 +1155,9 @@ void run_stage(Move& m, uintptr_t pl) {
         s.jump_held = st.eat_press != 0;
         s.wait_ticks = s.stuck_ticks = 0; s.last_frame = -1.0f;
         s.stage_ticks = 0;
+        s.snap = (at<uint32_t>(pl, pl::mActStat) & 0x1) != 0;          // action 12 keeps the stand / jump bits it found
+        snap_ground(s, pl);
+        s.attrs_fired = 0;
         s.fx_fired = 0; s.fx_prev = -1.0f; s.fx_motion = 0xFFFF;
         s.entry_serial = ++g_entry_serial; s.shells_fired = 0;          // the previous entry's shells end
         note("%s start: %s, motion %04X, player %p", m.def.name.c_str(), xmlmove::dir_name(dir), motion, (void*)pl);
@@ -1069,12 +1166,14 @@ void run_stage(Move& m, uintptr_t pl) {
     }
     case PHASE_WAIT: {
         acc.x = acc.y = acc.z = 0.0f;
+        snap_ground(s, pl);
         ++s.stage_ticks;
         count_idle(s, pl);
         eat_held_press(st, s, pl);
         arm_script(st, s, pl);
         if (direct_normals(st)) drive_normals(st, pl);
         if (!st.speeds.empty()) drive_speed(st, pl);
+        drive_moves(st, s, pl);
         open_cancel_gate(st, pl);
         run_fx(m, st, s, pl);
         drive_weapon(m, s, pl);
@@ -1093,14 +1192,23 @@ void run_stage(Move& m, uintptr_t pl) {
         const xmlmove::Slot* sl = slot_for(st, s.dir);                // a direction's own speed / rise (Gerb's up / down)
         const float speed = sl && sl->speed >= 0.0f ? sl->speed : L.speed;
         const float rise  = sl && sl->has_rise ? sl->rise : L.rise;
-        const glm::vec3 v = s.dir_vec * speed + glm::vec3(0.0f, rise, 0.0f);
-        vel.x = v.x; vel.y = v.y; vel.z = v.z;
-        const glm::vec3 xz(v.x, 0.0f, v.z);                       // keep the game's own XZ model in step
-        at<float>(pl, pl::mMoveVel) = glm::length(xz);
-        at<float>(pl, pl::mMoveAcc) = 0.0f;
-        if (glm::length(xz) > 1e-4f) at<float>(pl, pl::mJumpMoveAng) = yaw_of(xz);
-        clear_add_speed(pl);
+        if (L.keep_speed) {                                       // SE: clearSpd, vel.y, setJumpStat (moveAng = mTarget)
+            vel.x = vel.z = 0.0f; vel.y = rise;
+            at<float>(pl, pl::mJumpMoveAng) = at<float>(pl, 0x170C);
+        } else {
+            const glm::vec3 v = s.dir_vec * speed + glm::vec3(0.0f, rise, 0.0f);
+            vel.x = v.x; vel.y = v.y; vel.z = v.z;
+            const glm::vec3 xz(v.x, 0.0f, v.z);                   // keep the game's own XZ model in step
+            at<float>(pl, pl::mMoveVel) = glm::length(xz);
+            at<float>(pl, pl::mMoveAcc) = 0.0f;
+            if (glm::length(xz) > 1e-4f) at<float>(pl, pl::mJumpMoveAng) = yaw_of(xz);
+            clear_add_speed(pl);
+        }
         if (st.status_jump) at<uint32_t>(pl, pl::mActStat) = (at<uint32_t>(pl, pl::mActStat) & ~0x1u) | 0x2u;
+        if (rise > 0.0f || st.status_jump) {                          // off the ground: no more snap
+            s.snap = false;
+            at<uint32_t>(pl, pl::mActLimit) &= ~1u;
+        }
         if (L.fx.effect) {
             float q[4];
             const float roll = sl && sl->has_roll ? sl->roll : L.fx.roll;
@@ -1114,12 +1222,14 @@ void run_stage(Move& m, uintptr_t pl) {
         return;
     }
     case PHASE_AIRBORNE: {
+        snap_ground(s, pl);
         ++s.stage_ticks;
         count_idle(s, pl);
         eat_held_press(st, s, pl);
         arm_script(st, s, pl);
         if (direct_normals(st)) drive_normals(st, pl);
         if (!st.speeds.empty()) drive_speed(st, pl);
+        drive_moves(st, s, pl);
         open_cancel_gate(st, pl);
         run_fx(m, st, s, pl);
         drive_weapon(m, s, pl);

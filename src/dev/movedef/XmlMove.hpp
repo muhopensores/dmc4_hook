@@ -112,8 +112,12 @@ struct Next {                                           // <next ... to=>: a sta
     bool always = false;                                // on="always"
     int byte = -1; int value = 0;                       // byte="free0" value="2": that contact byte equals value
     uint32_t button = 0; bool held = false;             // button="melee" [held="true"]: pressed this tick, or held
+    bool held_since = false;                            // held="since_start": held on every tick since the move started
+                                                        // from its row (hand-offs carry it: SE's hold latches)
     int idle = -1;                                      // button= with idle="N": that button has NOT been pressed for N ticks (a mash that stopped)
     bool stick_neutral = false;                         // stick="neutral": mAnlgPow == 0
+    bool hit = false;                                   // hit="true": the move's attack has hit since its entry began (the
+                                                        // base's hitMessage flag, cleared by every new action)
 };
 
 struct FxEvent {                                        // <effect> / <se> / <kill_effect> / <finish_effect> / <shape> / <shape_stop>
@@ -155,6 +159,8 @@ struct Launch {                                         // <launch>: the ballist
     float frame = 0.0f;
     std::string direction = "stick";                    // stick | facing | vertical (up on the ground, down in the air)
     float speed = 0.0f, rise = 0.0f, gravity = 0.0f, max_fall = 30.0f, side_angle = 50.0f;
+    bool keep_speed = false;                            // speed="keep": the horizontal move speed stays (mMoveVel, mAddSpd),
+                                                        // vel.xz = 0, the jump direction = mRotate.mTarget (SE setJumpStat)
     int face = 0;                                       // face="true" 1: turn toward forward / left / right (a back jump keeps
                                                         // facing, as Gerb's); "all" 2: back too; "false" 0
     Fx fx;
@@ -171,6 +177,23 @@ struct SpeedRange {                                     // <speed from= to= valu
     float from = 0.0f, to = 0.0f, value = 1.0f;
 };
 
+// <ground from= to= speed= mul= angle=> / <drift ...>: SE's per-tick horizontal move (Vibed/Vergil/se_physics.md):
+// each tick the motion's frame is in [from, to), mMoveVel = (speed, or the one he has with speed="keep") x mul, then
+// <ground>: the ground snap + uPlayer::moveGround (the floor's slope) toward the angle; <drift>: uPlayer::calcSpeedXZ
+// (one tick of mAddSpd: the air). Rasen Tensho's wind-up and air drift, Rapid Slash's dash.
+struct MoveRange {
+    float from = 0.0f, to = 1e9f;
+    float speed = -1.0f;                                // < 0: keep mMoveVel
+    float mul = 1.0f;
+    bool target = false;                                // angle="target": mRotate.mTarget; "facing" (default): mRotate.mNow
+    bool air = false;                                   // <drift>
+};
+
+struct AttrEvent {                                      // <attr frame= value=>: the lower motion's attribute from that frame
+    float frame = 0.0f;
+    uint32_t attr = 1;
+};
+
 struct Stage {
     std::string name;
     int motion = -1;                                    // motion="bank:slot" as a word, when no <slot>s (a vanilla motion)
@@ -179,6 +202,8 @@ struct Stage {
     uint32_t attr = 1;                                  // the request's attribute word (1 = A_NULL_TRANS_OFF)
     float interp = 4.0f, start = 0.0f, speed = 1.0f;
     bool stop = false;                                  // stop="true": zero the velocity / acceleration at entry (a stationary move)
+    bool stop_vel = false;                              // stop="vel": SE's clearSpd: velocity / acceleration only, the move
+                                                        // speed (mMoveVel) carries on (a dash into the next stage)
     bool status_jump = false;                           // status="jump": set AST_JUMP at the launch
     std::string land = "exit";                          // what a landing does: exit (setActionLand) | none
     bool enemy_step = true;                             // the enemy step can interrupt from frame 0 (checkEmJumpBegin)
@@ -193,6 +218,8 @@ struct Stage {
     std::vector<FxEvent> fx;                            // the runtime timeline, sorted by frame at load
     Launch launch;
     AirJump air_jump;
+    std::vector<MoveRange> moves;                       // <ground> / <drift>, in file order
+    std::vector<AttrEvent> attrs;                       // <attr>s, sorted by frame at load
     std::vector<Shell> shells;                          // in the stage and in its <launch>
 };
 

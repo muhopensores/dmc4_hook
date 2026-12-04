@@ -315,7 +315,8 @@ bool load(const char* path, File& out) {
         s.interp      = fnum(st.attribute("interp"), 4.0f);
         s.start       = fnum(st.attribute("start"), 0.0f);
         s.speed       = fnum(st.attribute("speed"), 1.0f);
-        s.stop        = bnum(st.attribute("stop"), false);
+        s.stop_vel    = ieq(st.attribute("stop").as_string(), "vel");
+        s.stop        = !s.stop_vel && bnum(st.attribute("stop"), false);
         s.status_jump = ieq(st.attribute("status").as_string(), "jump");
         s.land        = st.attribute("land").as_string("exit");
         s.enemy_step  = bnum(st.attribute("enemy_step"), true);
@@ -331,6 +332,29 @@ bool load(const char* path, File& out) {
             s.speeds.push_back(r);
         }
         std::stable_sort(s.speeds.begin(), s.speeds.end(), [](const SpeedRange& a, const SpeedRange& b) { return a.from < b.from; });
+        for (pugi::xml_node g : st.children()) {
+            const bool ground = ieq(g.name(), "ground"), drift = ieq(g.name(), "drift");
+            if (!ground && !drift) continue;
+            MoveRange r;
+            r.air    = drift;
+            r.from   = fnum(g.attribute("from"), 0.0f);
+            r.to     = fnum(g.attribute("to"), 1e9f);
+            r.speed  = ieq(g.attribute("speed").as_string("keep"), "keep") ? -1.0f : fnum(g.attribute("speed"), -1.0f);
+            r.mul    = fnum(g.attribute("mul"), 1.0f);
+            const char* an = g.attribute("angle").as_string("facing");
+            r.target = ieq(an, "target");
+            if (!r.target && !ieq(an, "facing")) spdlog::warn("MoveDef: {}: <{} angle='{}'> unknown (facing, target); taken as facing", path, g.name(), an);
+            if (r.to <= r.from) { spdlog::warn("MoveDef: {}: <{}> needs from < to", path, g.name()); continue; }
+            s.moves.push_back(r);
+        }
+        for (pugi::xml_node a : st.children("attr")) {
+            AttrEvent e;
+            e.frame = fnum(a.attribute("frame"), 0.0f);
+            e.attr  = (uint32_t)lookup(N(kMotAttrs), a.attribute("value").as_string(), 1);
+            s.attrs.push_back(e);
+        }
+        std::stable_sort(s.attrs.begin(), s.attrs.end(), [](const AttrEvent& a, const AttrEvent& b) { return a.frame < b.frame; });
+        if (s.attrs.size() > 32) { spdlog::warn("MoveDef: {}: more than 32 <attr>s in a stage; the rest are ignored", path); s.attrs.resize(32); }
         for (pugi::xml_node sl : st.children("slot")) {
             Slot slot;
             slot.dir   = dir_from_name(sl.attribute("dir").as_string());
@@ -440,11 +464,13 @@ bool load(const char* path, File& out) {
                 if (n.byte < 0) spdlog::warn("MoveDef: {}: <next byte='{}'> unknown", path, by.as_string());
             }
             n.button        = button_bits(nx.attribute("button").as_string());
-            n.held          = bnum(nx.attribute("held"), false);
+            n.held_since    = ieq(nx.attribute("held").as_string(), "since_start");
+            n.held          = n.held_since || bnum(nx.attribute("held"), false);
             n.idle          = (int)num(nx.attribute("idle"), -1);
             n.stick_neutral = ieq(nx.attribute("stick").as_string(), "neutral");
+            n.hit           = bnum(nx.attribute("hit"), false);
             if (n.to.empty()) { spdlog::warn("MoveDef: {}: <next> needs to=", path); continue; }
-            if (n.frame < 0.0f && n.ticks < 0 && !n.motion_end && !n.landing && !n.always && n.byte < 0 && !n.button)
+            if (n.frame < 0.0f && n.ticks < 0 && !n.motion_end && !n.landing && !n.always && n.byte < 0 && !n.button && !n.hit)
                 spdlog::warn("MoveDef: {}: <next to='{}'> has no condition and never fires", path, n.to);
             s.nexts.push_back(n);
         }
@@ -453,7 +479,8 @@ bool load(const char* path, File& out) {
             L.present    = true;
             L.frame      = fnum(la.attribute("frame"), 0.0f);
             L.direction  = la.attribute("direction").as_string("stick");
-            L.speed      = fnum(la.attribute("speed"), 0.0f);
+            L.keep_speed = ieq(la.attribute("speed").as_string(), "keep");
+            L.speed      = L.keep_speed ? 0.0f : fnum(la.attribute("speed"), 0.0f);
             L.rise       = fnum(la.attribute("rise"), 0.0f);
             L.gravity    = fnum(la.attribute("gravity"), 0.0f);
             L.max_fall   = fnum(la.attribute("max_fall"), 30.0f);

@@ -572,6 +572,8 @@ set(SDK_SRC
     sdk/PlayerClasses.cpp
     sdk/CharacterFiles.hpp
     sdk/CharacterFiles.cpp
+    sdk/BlownRate.hpp
+    sdk/BlownRate.cpp
     sdk/ResourceHooks.hpp
     sdk/ResourceHooks.cpp
     sdk/BossMoves.hpp
