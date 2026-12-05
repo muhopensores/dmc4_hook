@@ -617,6 +617,10 @@ void lockon_turn(uintptr_t pl, float degrees) {
     const Fn fn = (Fn)(*(const uintptr_t* const*)pl)[173];
     fn(pl, nullptr, 1, 0, 0, 0, degrees * 0.0174532925f, 0);
 }
+// Ours (the user, 2026-12-05: the reversal is "kinda frame perfect", "make it slightly looser"): the game turns once,
+// on the move's first tick, so lock-on had to be released and the stick flicked by then; a stage with lockon_turn
+// asks again on its next kTurnGraceTicks ticks, so a release or flick that comes a little late still aims the move.
+constexpr int kTurnGraceTicks = 3;
 
 // <speed from= to= value=>: the stage's motion plays at `value` while its frame is in a range, else at the stage's
 // speed (SE's group-2 bits 0x15 / 0x16, re-derived every tick there too). uModel::MotionArray[0].mSpeed (+0x354) of
@@ -1248,6 +1252,7 @@ float player_fall_gravity(uintptr_t pl) {
 // events, the stinger jump. True = the stinger jump took over.
 bool drive_stage_extras(const xmlmove::Stage& st, PlayerState& s, uintptr_t pl) {
     const float frame = stage_frame(s, pl);
+    if (st.lockon_turn >= 0.0f && s.stage_ticks <= kTurnGraceTicks) lockon_turn(pl, st.lockon_turn);
     if (s.turn_wait) {
         if (!at<uint8_t>(pl, 0x1708)) {          // mRotate.mIsMove: the turn is done, the motion plays
             s.turn_wait = false;
@@ -1773,6 +1778,21 @@ void __stdcall after_update_motion(uintptr_t pl) {
     if (pl) restore_weapons(pl);                       // every tick, whatever the action: leaving the move restores
     if (pl) log_presses(pl);                           // <next presses=>: presses over game time
     if (!mod_enabled || !pl || at<uint32_t>(pl, pl::mBdyActionLowerNo) != 12) return;
+    // A stage's own script and gate on its entry tick, right after updateMotion set its motion (cCharTblMgr::set
+    // loaded the bank slot's script and cleared the contact bytes): SE's attacks open the gate in their first tick
+    // (setBasicLandAction / setBasicAirAtckAction) and read their windows from the motion's frame 0 the tick after.
+    // Done on the stage's first WAIT tick instead, the slot's script ran for a tick and every cancel came a tick late.
+    if (Move* own = find_move_for(pl, at<uint32_t>(pl, pl::mAtckId)); own && own->enabled && !own->def.overlay) {
+        PlayerState& s = own->state_for(pl);
+        const xmlmove::Stage& st = own->stage();
+        if (!s.script_set && at<int>(pl, pl::mBdyActionLowerPhase) == PHASE_WAIT && s.stage_ticks == 0 &&
+            (int)at<uint32_t>(pl, pl::mMotionCtrl0No) == s.body_word) {
+            arm_script(st, s, pl);
+            if (direct_normals(st)) drive_normals(st, pl);
+            open_cancel_gate(st, pl);
+        }
+        return;
+    }
     const uintptr_t mgr = pl + kLowerCharTblMgr;
     const uint8_t* top = at<const uint8_t*>(mgr, 0x0C);
     if (!top || top != at<const uint8_t*>(mgr, 0x10) || at<bool>(mgr, 0x14)) return;
