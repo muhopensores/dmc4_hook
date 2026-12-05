@@ -1,0 +1,17 @@
+#pragma once
+// hit_slow - Special Edition's per-hit slow of the struck actor (kAttackStatus::mSlowRate / mSlowTimer, uActor::
+// hitSlowMessage 0x62C7B0 -> setDeltaTimeRate) in DX9: SE Vergil's Heavy Rain pins freeze an enemy for 150 frames, Combo
+// B's finisher slows it, Judgement Cut End freezes everything it marked. DX9 .atk files carry the values in Albam's
+// "ATKX" block (sdk/BlownRate reads it); DX9's own files have none, so the game's attacks are unchanged.
+//
+// DX9 has the per-actor multiplier SE's mDeltaTimeRate stands for: uDevil4Model's cWorkRate (+0xCF0; mWorkRate +0xCF4),
+// whose update (vtable +0x14, 0x463C50; uEnemy::move 0x7308C6 calls it) sets the model's frame time to the line's x its
+// type's rate x mWorkRate. A slowed actor's mWorkRate is its own x the hit's rate for the hit's timer (game frames,
+// counted at FRAME_END), then back; a hit whose record has timer 0 ends a running slow (SE's setDeltaTimeRate). The hit is
+// taken in uActor::damagePreMessage where SE calls hitSlowMessage (after the duplicate check and the hit stops, before
+// calcDamageVec: 0x4A80C8).
+namespace hit_slow {
+
+bool install();   // once; true when the hook is in
+
+} // namespace hit_slow

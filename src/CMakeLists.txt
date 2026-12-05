@@ -485,6 +485,10 @@ set(DEV_SRC
   dev/plugins/PluginMenus.cpp
   dev/plugins/PluginUnits.hpp
   dev/plugins/PluginUnits.cpp
+  dev/plugins/PluginShells.hpp
+  dev/plugins/PluginShells.cpp
+  dev/plugins/PluginWeapons.hpp
+  dev/plugins/PluginWeapons.cpp
   dev/plugins/PluginThink.hpp
   dev/plugins/PluginThink.cpp
   dev/plugins/PluginRender.hpp
@@ -574,6 +578,14 @@ set(SDK_SRC
     sdk/CharacterFiles.cpp
     sdk/BlownRate.hpp
     sdk/BlownRate.cpp
+    sdk/OwnObject.hpp
+    sdk/OwnObject.cpp
+    sdk/PlayerShells.hpp
+    sdk/PlayerShells.cpp
+    sdk/PlayerWeapons.hpp
+    sdk/PlayerWeapons.cpp
+    sdk/HitSlow.hpp
+    sdk/HitSlow.cpp
     sdk/ResourceHooks.hpp
     sdk/ResourceHooks.cpp
     sdk/BossMoves.hpp

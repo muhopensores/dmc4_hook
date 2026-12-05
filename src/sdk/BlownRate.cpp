@@ -42,11 +42,36 @@ std::string norm(const char* p) {
     return s;
 }
 
+// The .atk's own copy of SE's members: the "ATKX" block after the entries (Vibed/RE/blown_speed_rate.md "In the .atk").
+// The game's loader 0x464930 reads the whole file into rAttackStatusData +0x6C and walks only the header's count (u16 at
+// +6) of 0x58-byte entries from +8, so a block after them is kept and ignored. Block: "ATKX", u16 version (1), u16 count,
+// u32 record size (0x14), then a record per entry: f32 mSlowRate, s32 mSlowTimer, s32 mClothDam, f32 mBlownSpdYRate, u8
+// mEm12NoCounter, 3 pad. cResource +0x50 = the file's size.
+bool file_rate(uintptr_t atk, int index, float& rate) {
+    const uint8_t* buf = *(const uint8_t* const*)(atk + 0x6C);
+    const uint32_t size = *(const uint32_t*)(atk + 0x50);
+    if (!buf || size < 8) {
+        return false;
+    }
+    const uint32_t tail = 8 + *(const uint16_t*)(buf + 6) * 0x58u;
+    if (size < tail + 12 || std::memcmp(buf + tail, "ATKX", 4) != 0) {
+        return false;
+    }
+    const uint16_t version = *(const uint16_t*)(buf + tail + 4), n = *(const uint16_t*)(buf + tail + 6);
+    const uint32_t stride = *(const uint32_t*)(buf + tail + 8);
+    if (version < 1 || stride < 0x10 || stride > 0x100 || index < 0 || index >= n ||
+        (uint64_t)size < (uint64_t)tail + 12 + (uint64_t)n * stride) {
+        return false;
+    }
+    rate = *(const float*)(buf + tail + 12 + (uint32_t)index * stride + 0x0C);
+    return rate >= 0.0f && rate < 100.0f;
+}
+
 // the rate of the hit's attack entry: the group's source entry (cCollisionGroup +0xFC mpAttackStatusSrc) found in its
 // collision manager's .atk (group +0x98 mpCollisionMgr; manager +0x28C the rAttackStatusData uCollisionMgr::init
 // 0x50BDD0 keeps; rAttackStatusData +0x60 mNum, +0x64 cAttackStatus**, each +0xC kAttackStatus*; cResource path +0x04)
 float rate_of(uintptr_t group) {
-    if (g_rates.empty() || !group) {
+    if (!group) {
         return 1.0f;
     }
     const uintptr_t src = *(const uintptr_t*)(group + 0xFC);
@@ -74,12 +99,13 @@ float rate_of(uintptr_t group) {
     std::memcpy(path, (const char*)(atk + 0x04), 64);
     path[64] = 0;
     const std::string p = norm(path);
-    for (const Rate& r : g_rates) {
+    for (const Rate& r : g_rates) {   // a character file's <attack> wins
         if (r.entry == index && r.path == p) {
             return r.rate;
         }
     }
-    return 1.0f;
+    float rate = 1.0f;
+    return file_rate(atk, index, rate) ? rate : 1.0f;
 }
 
 void __stdcall capture(uintptr_t group, uintptr_t enemy, uintptr_t damage) {
@@ -282,6 +308,49 @@ bool install() {
     }
     g_installed = ok ? 1 : -1;
     return ok;
+}
+
+bool atkx_slow(uintptr_t group, float& rate, int& timer) {
+    if (!group) {
+        return false;
+    }
+    const uintptr_t src = *(const uintptr_t*)(group + 0xFC);
+    const uintptr_t mgr = *(const uintptr_t*)(group + 0x98);
+    const uintptr_t atk = mgr ? *(const uintptr_t*)(mgr + 0x28C) : 0;
+    if (!src || !atk) {
+        return false;
+    }
+    const int num = *(const int*)(atk + 0x60);
+    const uintptr_t* entries = *(const uintptr_t* const*)(atk + 0x64);
+    if (!entries || num <= 0 || num > 4096) {
+        return false;
+    }
+    int index = -1;
+    for (int i = 0; i < num; ++i) {
+        if (entries[i] && *(const uintptr_t*)(entries[i] + 0x0C) == src) {
+            index = i;
+            break;
+        }
+    }
+    const uint8_t* buf = *(const uint8_t* const*)(atk + 0x6C);
+    const uint32_t size = *(const uint32_t*)(atk + 0x50);
+    if (index < 0 || !buf || size < 8) {
+        return false;
+    }
+    const uint32_t tail = 8 + *(const uint16_t*)(buf + 6) * 0x58u;
+    if (size < tail + 12 || std::memcmp(buf + tail, "ATKX", 4) != 0) {
+        return false;
+    }
+    const uint16_t version = *(const uint16_t*)(buf + tail + 4), n = *(const uint16_t*)(buf + tail + 6);
+    const uint32_t stride = *(const uint32_t*)(buf + tail + 8);
+    if (version < 1 || stride < 0x10 || stride > 0x100 || index >= n ||
+        (uint64_t)size < (uint64_t)tail + 12 + (uint64_t)n * stride) {
+        return false;
+    }
+    const uint8_t* rec = buf + tail + 12 + (uint32_t)index * stride;   // f32 mSlowRate, s32 mSlowTimer, ...
+    rate = *(const float*)rec;
+    timer = *(const int32_t*)(rec + 4);
+    return rate >= 0.0f && rate < 100.0f;
 }
 
 void set(const char* atk_path, int entry, float rate) {

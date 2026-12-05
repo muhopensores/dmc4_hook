@@ -33,15 +33,53 @@ struct Remap {
     uint16_t to;     // the character's motion played instead
 };
 
+// <weapon model= sheath= hand_joint= sheath_joint=>: an own-object character's sword (sdk/OwnObject attaches them): the
+// sheath on joint sheath_joint, the blade in the sheath (at its root) or on hand_joint, as the class sets it. Joint numbers.
+struct Weapon {
+    std::string model;
+    std::string sheath;
+    int hand_joint = -1;
+    int sheath_joint = -1;
+    uint32_t blade_hide = 0;   // blade_hide=: parts (uModel::mPartsDisp[0] bits) hidden on the blade (SE Yamato: 0x4)
+};
+
+// <shells col= atk=>: the collision shapes and attack data its shells hit with (sdk/PlayerShells; SE's per-character
+// mpShellColData / mpShellAtkData, e.g. Collision\pl030Shl)
+struct Shells {
+    std::string col;
+    std::string atk;
+};
+
+// <weapons><weapon id= class= [long="true"] [start="true"] [pose="true"]/>...</weapons>: an own-object character's
+// weapons as real game weapons (sdk/PlayerWeapons): a plugin weapon class each, in file order on the short / long change
+// lists; `start` = the one held at setup (else the first); `pose` (a long weapon) = mIsPose, the lock-on stance. Ids
+// outside Dante's 0-9 (SE Vergil: 10 Yamato, 11 Beowulf, 12 Force Edge, 13 the summoned-sword dummy).
+struct WeaponDef {
+    int id = -1;
+    std::string cls;
+    bool long_weapon = false;
+    bool start = false;
+    bool pose = false;
+};
+
 struct Files {
     std::string path;                  // the file read, empty = none
     std::vector<Redirect> redirects;
     std::vector<Remap> remaps;
+    Weapon weapon;
+    Shells shells;
+    std::vector<WeaponDef> weapons;
 };
 
 // Reads nativePC\character\<name>.xml for a character on `base` (player_types::kNero / kDante). No file = no redirects
 // (true). A file that can't be used logs why and gives no redirects (false).
 bool load(const char* name, int base, Files& out);
+
+// The path of a field for a character with an own object (sdk/OwnObject loads them itself): the character file's,
+// else its base's (Dante's when `dante`); "" = none. Fields as the redirects name them: "model.body", "sound.mtn",
+// "sound_dt.attr", "params.jump", "collision.atk", "chartbl.path", "coat_chains.collision", "coat_chains.chain[2]",
+// "motion[3].body", "motion[3].coat".
+std::string path_of(const Files& f, const std::string& field, bool dante);
 
 // Between begin and end (one setup on the game thread), requests of a redirect's `from` load its `to`.
 void begin(const Files* files);

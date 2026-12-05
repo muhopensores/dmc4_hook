@@ -355,6 +355,33 @@ bool load(const char* path, File& out) {
         }
         std::stable_sort(s.attrs.begin(), s.attrs.end(), [](const AttrEvent& a, const AttrEvent& b) { return a.frame < b.frame; });
         if (s.attrs.size() > 32) { spdlog::warn("MoveDef: {}: more than 32 <attr>s in a stage; the rest are ignored", path); s.attrs.resize(32); }
+        for (pugi::xml_node g : st.children("gravity")) {
+            GravityEvent e;
+            e.frame = fnum(g.attribute("frame"), 0.0f);
+            e.fall  = ieq(g.attribute("value").as_string(), "fall");
+            e.value = fnum(g.attribute("value"), 0.0f);
+            s.gravities.push_back(e);
+        }
+        std::stable_sort(s.gravities.begin(), s.gravities.end(), [](const GravityEvent& a, const GravityEvent& b) { return a.frame < b.frame; });
+        if (s.gravities.size() > 32) { spdlog::warn("MoveDef: {}: more than 32 <gravity>s in a stage; the rest are ignored", path); s.gravities.resize(32); }
+        for (pugi::xml_node e : st.children("status")) {
+            StatusEvent v;
+            v.frame = fnum(e.attribute("frame"), 0.0f);
+            const char* val = e.attribute("value").as_string();
+            if (ieq(val, "land") || ieq(val, "ground")) v.jump = false;
+            else if (!ieq(val, "jump") && !ieq(val, "air")) { spdlog::warn("MoveDef: {}: <status value='{}'> unknown (jump, land)", path, val); continue; }
+            s.statuses.push_back(v);
+        }
+        std::stable_sort(s.statuses.begin(), s.statuses.end(), [](const StatusEvent& a, const StatusEvent& b) { return a.frame < b.frame; });
+        if (s.statuses.size() > 32) { spdlog::warn("MoveDef: {}: more than 32 <status>es in a stage; the rest are ignored", path); s.statuses.resize(32); }
+        s.wait_turn   = bnum(st.attribute("wait_turn"), false);
+        s.near_dist   = fnum(st.attribute("near_target"), -1.0f);
+        s.near_attr   = (uint32_t)lookup(N(kMotAttrs), st.attribute("near_attr").as_string(), 1);
+        if (pugi::xml_attribute sj = st.attribute("stinger_jump")) {
+            s.stinger = std::sscanf(sj.as_string(), "%f %f %f", &s.stinger_xz, &s.stinger_y, &s.stinger_add) == 3;
+            if (!s.stinger) spdlog::warn("MoveDef: {}: stinger_jump needs three numbers (xz speed, y speed, y add)", path);
+        }
+        s.stinger_from = fnum(st.attribute("stinger_from"), 0.0f);
         for (pugi::xml_node sl : st.children("slot")) {
             Slot slot;
             slot.dir   = dir_from_name(sl.attribute("dir").as_string());
@@ -464,13 +491,29 @@ bool load(const char* path, File& out) {
                 if (n.byte < 0) spdlog::warn("MoveDef: {}: <next byte='{}'> unknown", path, by.as_string());
             }
             n.button        = button_bits(nx.attribute("button").as_string());
+            n.wall          = bnum(nx.attribute("wall"), false);
+            n.fall_interp   = fnum(nx.attribute("fall_interp"), -1.0f);
+            if (pugi::xml_attribute fg = nx.attribute("fall_gravity")) {
+                if (ieq(fg.as_string(), "keep")) n.fall_gravity_mode = 1;
+                else { n.fall_gravity_mode = 2; n.fall_gravity = fg.as_float(0.0f); }
+            }
             n.held_since    = ieq(nx.attribute("held").as_string(), "since_start");
             n.held          = n.held_since || bnum(nx.attribute("held"), false);
             n.idle          = (int)num(nx.attribute("idle"), -1);
             n.stick_neutral = ieq(nx.attribute("stick").as_string(), "neutral");
             n.hit           = bnum(nx.attribute("hit"), false);
+            n.presses       = (int)num(nx.attribute("presses"), -1);
+            n.within        = (int)num(nx.attribute("within"), 0);
+            if (n.presses > 0 && !n.button) { spdlog::warn("MoveDef: {}: <next presses=> needs button=", path); n.presses = -1; }
+            if (n.presses > 0 && n.within <= 0) { spdlog::warn("MoveDef: {}: <next presses=> needs within= (ticks)", path); n.presses = -1; }
+            n.presses_below = (int)num(nx.attribute("presses_below"), -1);
+            if (n.presses_below > 0 && (!n.button || n.within <= 0)) {
+                spdlog::warn("MoveDef: {}: <next presses_below=> needs button= and within= (ticks)", path);
+                n.presses_below = -1;
+            }
             if (n.to.empty()) { spdlog::warn("MoveDef: {}: <next> needs to=", path); continue; }
-            if (n.frame < 0.0f && n.ticks < 0 && !n.motion_end && !n.landing && !n.always && n.byte < 0 && !n.button && !n.hit)
+            if (n.frame < 0.0f && n.ticks < 0 && !n.motion_end && !n.landing && !n.always && n.byte < 0 && !n.button && !n.hit &&
+                !n.wall)
                 spdlog::warn("MoveDef: {}: <next to='{}'> has no condition and never fires", path, n.to);
             s.nexts.push_back(n);
         }

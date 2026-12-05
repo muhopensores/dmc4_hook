@@ -211,21 +211,70 @@ bool load(const char* name, int base, Files& out)
         }
         blown_rate::set(file.c_str(), entry, rate.as_float());
     }
+    // an own object's sword and its shells' hit data (read by sdk/OwnObject and sdk/PlayerShells, not redirects)
+    if (const pugi::xml_node w = root.child("weapon")) {
+        out.weapon.model = game_path(w.attribute("model").as_string());
+        out.weapon.sheath = game_path(w.attribute("sheath").as_string());
+        out.weapon.hand_joint = w.attribute("hand_joint").as_int(-1);
+        out.weapon.sheath_joint = w.attribute("sheath_joint").as_int(-1);
+        out.weapon.blade_hide = (uint32_t)std::strtoul(w.attribute("blade_hide").as_string("0"), nullptr, 0);
+    }
+    if (const pugi::xml_node ws = root.child("weapons")) {
+        for (const pugi::xml_node w : ws.children("weapon")) {
+            WeaponDef d;
+            d.id = w.attribute("id").as_int(-1);
+            d.cls = w.attribute("class").as_string();
+            d.long_weapon = w.attribute("long").as_bool(false);
+            d.start = w.attribute("start").as_bool(false);
+            d.pose = w.attribute("pose").as_bool(false);
+            if (d.id < 0 || d.cls.empty()) {
+                spdlog::warn("CharacterFiles: {}: <weapons><weapon> needs id= (0 or more) and class=; ignored", path);
+                continue;
+            }
+            for (const pugi::xml_attribute a : w.attributes()) {
+                const char* n = a.name();
+                if (std::strcmp(n, "id") && std::strcmp(n, "class") && std::strcmp(n, "long") && std::strcmp(n, "start") &&
+                    std::strcmp(n, "pose"))
+                    spdlog::warn("CharacterFiles: {}: unknown attribute {} on <weapons><weapon>", path, n);
+            }
+            out.weapons.push_back(d);
+        }
+    }
+    if (const pugi::xml_node s = root.child("shells")) {
+        out.shells.col = game_path(s.attribute("col").as_string());
+        out.shells.atk = game_path(s.attribute("atk").as_string());
+        if (out.shells.col.empty() != out.shells.atk.empty()) {
+            spdlog::warn("CharacterFiles: {}: <shells> needs both col= and atk=; ignored", path);
+            out.shells = Shells{};
+        }
+    }
     // what isn't a field (a typo would otherwise silently keep the base's file)
+    struct Own { const char* tag; const char* attrs[6]; };
+    static const Own kOwn[] = {
+        {"motion", {"bank", "body", "coat"}},
+        {"remap", {"from", "to"}},
+        {"attack", {"file", "entry", "blown_y_rate"}},
+        {"weapon", {"model", "sheath", "hand_joint", "sheath_joint", "blade_hide"}},
+        {"shells", {"col", "atk"}},
+        {"weapons", {}},
+    };
     for (const pugi::xml_node el : root.children()) {
         if (el.type() != pugi::node_element) {
             continue;
         }
         const std::string tag = el.name();
-        if (tag == "motion" || tag == "remap" || tag == "attack") {
-            const bool motion = tag == "motion", attack = tag == "attack";
+        const Own* own = nullptr;
+        for (const Own& o : kOwn) {
+            if (tag == o.tag) own = &o;
+        }
+        if (own) {
             for (const pugi::xml_attribute at : el.attributes()) {
-                const char* a = at.name();
-                const bool known = motion   ? !std::strcmp(a, "bank") || !std::strcmp(a, "body") || !std::strcmp(a, "coat")
-                                   : attack ? !std::strcmp(a, "file") || !std::strcmp(a, "entry") || !std::strcmp(a, "blown_y_rate")
-                                            : !std::strcmp(a, "from") || !std::strcmp(a, "to");
+                bool known = false;
+                for (const char* a : own->attrs) {
+                    known = known || (a && !std::strcmp(a, at.name()));
+                }
                 if (!known) {
-                    spdlog::warn("CharacterFiles: {}: unknown attribute {} on <{}>", path, a, tag);
+                    spdlog::warn("CharacterFiles: {}: unknown attribute {} on <{}>", path, at.name(), tag);
                 }
             }
             continue;
@@ -262,6 +311,37 @@ bool load(const char* name, int base, Files& out)
     spdlog::info("CharacterFiles: {}: {} file(s) of its own, {} motion remap(s)", path, out.redirects.size(),
                  out.remaps.size());
     return true;
+}
+
+std::string path_of(const Files& f, const std::string& field, bool dante)
+{
+    for (const Redirect& r : f.redirects) {
+        if (r.field == field) {
+            return r.to;
+        }
+    }
+    for (const Field& k : kFields) {
+        if (field == std::string(k.element) + "." + k.attribute) {
+            const char* p = dante ? k.dante : k.nero;
+            return p ? p : "";
+        }
+    }
+    const char* pre = dante ? "pl006" : "pl000";
+    char buf[64];
+    int n = -1;
+    if (std::sscanf(field.c_str(), "coat_chains.chain[%d]", &n) == 1 && n >= 0 && n < kCoatChains) {
+        std::snprintf(buf, sizeof buf, "model\\game\\%s\\%s_03_%02d", pre, pre, n);
+        return buf;
+    }
+    if (std::sscanf(field.c_str(), "motion[%d]", &n) == 1 && n >= 0 && n < 16 && setup_bank(dante, n)) {
+        if (field.find(".body") != std::string::npos) {
+            std::snprintf(buf, sizeof buf, "motion\\%s\\%s_%02d", pre, pre, n + 1);
+        } else {
+            std::snprintf(buf, sizeof buf, "motion\\%s_03\\%s_03_%02d", pre, pre, n + 1);
+        }
+        return buf;
+    }
+    return "";
 }
 
 void begin(const Files* files)

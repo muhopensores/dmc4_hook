@@ -7,6 +7,7 @@
 #include "../../sdk/MtMath.hpp"
 #include "../../sdk/uCollisionMgr.hpp"
 #include "../../sdk/MoveRegistry.hpp"
+#include "../../sdk/OwnObject.hpp"
 #include "../../sdk/Players.hpp"
 #include "../../sdk/PlayerClasses.hpp"
 #include "../../sdk/PlayerTypes.hpp"
@@ -60,6 +61,7 @@ struct PluginClass {
     dmc4_plugin* self = nullptr;
     void (*create)(void*, void*, void*) = nullptr;
     void (*destroy)(void*, void*, void*) = nullptr;
+    uint32_t (*motion)(void*, uint32_t, void*) = nullptr;
     void* user = nullptr;
 };
 std::deque<PluginClass> g_classes;   // the SDK keeps pointers to them (ClassDesc::user)
@@ -83,6 +85,22 @@ void t_destroy(uintptr_t player, void* fields, void* user) {
     auto* c = static_cast<PluginClass*>(user);
     ClassCall k{c, player, fields, false};
     if (c->destroy) run_guarded(c->self, call_class, &k, "a player class's destroy callback");
+}
+struct MotionCall {
+    PluginClass* c;
+    uintptr_t player;
+    uint32_t motion, out;
+};
+void __cdecl call_motion(void* u) {
+    auto* k = static_cast<MotionCall*>(u);
+    k->out = k->c->motion(reinterpret_cast<void*>(k->player), k->motion, k->c->user);
+}
+// a crash (or a stopped plugin) leaves it to the character file's <remap>s
+uint32_t t_motion(uintptr_t player, uint32_t motion, void* user) {
+    auto* c = static_cast<PluginClass*>(user);
+    MotionCall k{c, player, motion, DMC4_MOTION_FILE};
+    run_guarded(c->self, call_motion, &k, "a player class's motion callback");
+    return k.out;
 }
 
 int __cdecl character_count() { return player_types::count(); }
@@ -109,6 +127,7 @@ int __cdecl register_class(dmc4_plugin* self, const dmc4_player_class* in) {
     pc.self = self;
     pc.create = d.create;
     pc.destroy = d.destroy;
+    pc.motion = d.motion;
     pc.user = d.user;
     player_classes::ClassDesc cd = {};
     cd.name = d.name;
@@ -122,8 +141,9 @@ int __cdecl register_class(dmc4_plugin* self, const dmc4_player_class* in) {
     cd.archive = d.archive;
     cd.create = t_create;
     cd.destroy = t_destroy;
+    cd.motion = d.motion ? t_motion : nullptr;
     cd.user = &pc;
-    cd.flags = d.flags & DMC4_CLASS_OWN_MOVES;
+    cd.flags = d.flags & (DMC4_CLASS_OWN_MOVES | DMC4_CLASS_OWN_OBJECT);
     cd.actions = d.actions;
     cd.action_count = d.action_count;
     std::string why;
@@ -484,6 +504,42 @@ void __cdecl set_motion_speed(void* player, float speed) {
     if (char* coat = *reinterpret_cast<char**>(p + 0x20C4)) *reinterpret_cast<float*>(coat + 0x354) = speed;
 }
 
+// uActor::getNumberFromMotSeq 0x4AAE70: ecx = the motion controller (the body's, +0x28A4), xmm0 / xmm2 = its frame (as
+// an int, as the game's callers pass it), stack = {page, bit, count}; returns eax, retn 4
+uint32_t __cdecl motion_seq(void* player, int page, int bit, int count) {
+    if (index_of(player) < 0 || page < 0 || page > 3 || bit < 0 || bit > 31 || count < 1 || count > 32) return 0;
+    const uintptr_t ctrl = *reinterpret_cast<const uintptr_t*>(static_cast<char*>(player) + 0x28A4);
+    if (!ctrl) return 0;
+    const int32_t param[3] = {page, bit, count};
+    const int32_t* pp = param;
+    const float frame = (float)(int)*reinterpret_cast<const float*>(ctrl + 0x18);
+    const uintptr_t fn = 0x004AAE70;
+    uint32_t r = 0;
+    __asm {
+        pushad
+        mov ebx, esp
+        movss xmm0, frame
+        movss xmm2, frame
+        mov ecx, ctrl
+        push pp
+        call fn
+        mov esp, ebx
+        mov r, eax
+        popad
+    }
+    return r;
+}
+
+int __cdecl own_weapon(void* player, int blade_joint, int sheath_joint) {
+    if (index_of(player) < 0) return 0;
+    return own_object::place_weapon((uintptr_t)player, blade_joint, sheath_joint) ? 1 : 0;
+}
+
+void* __cdecl own_weapon_model(void* player, int which) {
+    if (index_of(player) < 0) return nullptr;
+    return (void*)own_object::weapon_model((uintptr_t)player, which);
+}
+
 const dmc4_players_api g_players = {
     sizeof(dmc4_players_api),
     count,
@@ -523,6 +579,9 @@ const dmc4_players_api g_players = {
     move_ground,
     set_action_land,
     set_motion_speed,
+    motion_seq,
+    own_weapon,
+    own_weapon_model,
 };
 
 } // namespace

@@ -112,12 +112,21 @@ struct Next {                                           // <next ... to=>: a sta
     bool always = false;                                // on="always"
     int byte = -1; int value = 0;                       // byte="free0" value="2": that contact byte equals value
     uint32_t button = 0; bool held = false;             // button="melee" [held="true"]: pressed this tick, or held
+    bool wall = false;                                  // wall="true": a wall 45 cm up within 100 cm ahead (uPlayer::checkStingerWall)
+    float fall_interp = -1.0f;                          // to="exit" in the air: the fall's blend (default 20)
+    int fall_gravity_mode = 0;                          // fall_gravity: 0 the player's, 1 "keep" (the stage's gravity now), 2 a number
+    float fall_gravity = 0.0f;
     bool held_since = false;                            // held="since_start": held on every tick since the move started
                                                         // from its row (hand-offs carry it: SE's hold latches)
     int idle = -1;                                      // button= with idle="N": that button has NOT been pressed for N ticks (a mash that stopped)
     bool stick_neutral = false;                         // stick="neutral": mAnlgPow == 0
     bool hit = false;                                   // hit="true": the move's attack has hit since its entry began (the
                                                         // base's hitMessage flag, cleared by every new action)
+    int presses = -1;                                   // presses="N" within="M" button=: at least N presses of that button
+    int within = 0;                                     // in the player's last M ticks of game time, whatever moves ran
+                                                        // (a row entry counts the presses of the move before it)
+    int presses_below = -1;                             // presses_below="N" within="M" button=: fewer than N presses there
+                                                        // (SE's mash end: CMD_RENDA_SHORT_LV0 off = under 3 in 30)
 };
 
 struct FxEvent {                                        // <effect> / <se> / <kill_effect> / <finish_effect> / <shape> / <shape_stop>
@@ -189,9 +198,20 @@ struct MoveRange {
     bool air = false;                                   // <drift>
 };
 
+struct GravityEvent {                                   // <gravity frame= value=>: the stage's gravity from that frame
+    float frame = 0.0f;
+    bool fall = false;                                  // value="fall": the player's fall gravity (pl_param[94], -1.5)
+    float value = 0.0f;
+};
+
 struct AttrEvent {                                      // <attr frame= value=>: the lower motion's attribute from that frame
     float frame = 0.0f;
     uint32_t attr = 1;
+};
+
+struct StatusEvent {                                    // <status frame= value="jump|land">: SE's setJumpStat(1) /
+    float frame = 0.0f;                                 // setLandStat(1) from that frame
+    bool jump = true;
 };
 
 struct Stage {
@@ -220,6 +240,15 @@ struct Stage {
     AirJump air_jump;
     std::vector<MoveRange> moves;                       // <ground> / <drift>, in file order
     std::vector<AttrEvent> attrs;                       // <attr>s, sorted by frame at load
+    std::vector<GravityEvent> gravities;                // <gravity>s, sorted by frame at load (32 at most)
+    std::vector<StatusEvent> statuses;                  // <status>es, sorted by frame at load (32 at most)
+    bool wait_turn = false;                             // wait_turn="true": the motion holds its first frame until the
+                                                        // lock-on turn (lockon_turn) has finished (SE UpSword phase 1)
+    float near_dist = -1.0f;                            // near_target="cm": every tick, within that XZ distance of the
+    uint32_t near_attr = 1;                             // lock-on target set near_attr (default null_trans_off), else clear it
+    bool stinger = false;                               // stinger_jump="xz y add": the stinger jump off a ledge (DX9
+    float stinger_xz = 0.0f, stinger_y = 0.0f, stinger_add = 0.0f;   // uPlayer::checkStingerJump), its speeds
+    float stinger_from = 0.0f;                          // stinger_from="frame": armed from that frame
     std::vector<Shell> shells;                          // in the stage and in its <launch>
 };
 

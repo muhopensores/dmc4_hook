@@ -7,6 +7,8 @@
 #include "PluginUnits.hpp"
 #include "PluginThink.hpp"
 #include "PluginRender.hpp"
+#include "PluginShells.hpp"
+#include "PluginWeapons.hpp"
 #include "../../../plugin_sdk/include/dmc4_plugin.h"
 #include "../../mod.hpp"
 #include "imgui/imgui_internal.h"
@@ -319,6 +321,8 @@ const dmc4_api g_api = {
     menus_api(),
     units_api(),
     render_api(),
+    shells_api(),
+    weapons_api(),
 };
 
 // ---- loading ----

@@ -39,6 +39,11 @@ namespace devil4_sdk {
 										uint32_t Group = -1, uint32_t Material = -1, bool isStationary = false,
 										float* PosBuffer = nullptr, float* RotBuffer = nullptr);
 	void __stdcall effect_cleanup(uintptr_t effect_ptr);
+	// An effect following joint `joint` (a joint NUMBER, -1 = the root) of `parent` (a uModel) at `ofs` (cm, in the joint's
+	// frame) turned by `quat` (x y z w): uEffectVFR::setParamConst 0x96A0A0 as SE's uEffect::setParam is called by
+	// uMotionEffect::move. 0 = the .efl didn't load.
+	MtObject* __stdcall effect_joint(char* efl_path, void* parent, int joint, const float* ofs, const float* quat,
+	                                 uint32_t group, uint32_t material, uint8_t line = 0x14);
 	// A stay effect out of the game's effect table (sDevil4Effect::SetEffectStay 0x4805D0: `list` / `index` into the 0x39
 	// path lists at 0xDEB8B8, counts at 0xDEB9A0), placed at `pos` (a 16-byte vector) with orientation `quat` (MtQuaternion
 	// x y z w), unit line 0x14, group / material masks -1, `owner` as its owner. With `register_on_owner` the effect is

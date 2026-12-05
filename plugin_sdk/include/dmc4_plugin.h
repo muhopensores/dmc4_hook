@@ -43,7 +43,7 @@ extern "C" {
 #endif
 
 #define DMC4_PLUGIN_ABI 1          /* breaking changes: a plugin built for another ABI isn't loaded */
-#define DMC4_PLUGIN_API_VERSION 13 /* additions: functions appended to dmc4_api (and to the tables it points to) */
+#define DMC4_PLUGIN_API_VERSION 16 /* additions: functions appended to dmc4_api (and to the tables it points to) */
 
 #define DMC4_PLUGIN_EXPORT DMC4_EXTERN_C __declspec(dllexport)
 #define DMC4_PLUGIN_ABI_EXPORT() DMC4_PLUGIN_EXPORT uint32_t dmc4_plugin_abi(void) { return DMC4_PLUGIN_ABI; }
@@ -187,6 +187,14 @@ typedef struct dmc4_game_api {
     uint32_t (*unit_state)(void* unit);
     /* an actor's status bits (uActor::mActorStatus +0xEA8, dmc4_actor_status), 0 for NULL */
     uint32_t (*actor_status)(void* actor);
+
+    /* ---- version 15 ---- */
+
+    /* an effect (.efl path without extension) following joint `joint` (a joint NUMBER, -1 = the root) of `parent` (a
+     * model), at ofs3 (cm, the joint's frame) turned by quat4 (x y z w; NULL = none), on line 0x14. Group / material masks
+     * as effect(). The uDevil4Effect, NULL if it couldn't be made */
+    void* (*effect_joint)(const char* efl_path, void* parent, int joint, const float* ofs3, const float* quat4,
+                          uint32_t group, uint32_t material);
 } dmc4_game_api;
 
 /* ---- player classes (api->players, version 10): new characters made from the game's ----
@@ -239,13 +247,27 @@ typedef struct dmc4_player_class {
      * (moveActionLower) runs the actions it adds (players->set_action starts one). NULL = the base's. */
     const uint32_t* actions;
     int action_count;
+    /* (version 16) which block plays when the game asks the player's body or coat for `motion` (bank << 8 | index):
+     * the motion to play instead, or DMC4_MOTION_FILE for the character file's <remap>s. The layer keeps the number
+     * asked for (shared code compares it: walk 1, run 2 / 3), as with <remap>. For motions that depend on the class's
+     * state (a held weapon's walk); a change shows at the next request of that motion. Game thread, on every motion
+     * set: keep it cheap. NULL = the <remap>s only. */
+    uint32_t (*motion)(void* player, uint32_t motion, void* user);
 } dmc4_player_class;
+
+#define DMC4_MOTION_FILE 0xFFFFFFFFu   /* dmc4_player_class::motion: the character file's <remap>s decide */
 
 /* dmc4_player_class::flags (version 11)
  * DMC4_CLASS_OWN_MOVES: the class has an attack table of its own instead of its base's (uPlayer's kAtckDefTbl rows,
  * which decide what each button press starts): none of the base's attacks, only rows its own moves add. Empty for now,
  * so the class has no attacks until its moves are added (Vibed/Vergil/v3_moves.md). */
 #define DMC4_CLASS_OWN_MOVES 0x1u
+/* DMC4_CLASS_OWN_OBJECT (version 14): the object is a plain uPlayer with the hook's own head / hair / coat / collision,
+ * set up from the character file (nativePC\character\<name>.xml), not the base's object: the base is only the role
+ * (player ID, bindings, save block). base_slot() then gives the hook's defaults (uPlayer's slots plus what a player
+ * needs: jump, joints, sub-models); the class's fields start after the hook's block; new slots start at 185.
+ * Vibed/RE/own_player_class.md. */
+#define DMC4_CLASS_OWN_OBJECT 0x2u
 
 /* ---- the players (api->players, version 3): which player is which, with and without co-op ---- */
 typedef struct dmc4_players_api {
@@ -356,6 +378,17 @@ typedef struct dmc4_players_api {
     void (*set_action_land)(void* player);
     /* the playing motion's speed (body and coat, as MoveDef's <speed>): 1 = normal; it holds until the next motion */
     void (*set_motion_speed)(void* player, float speed);
+
+    /* ---- version 15: motion flags, own-object weapons ---- */
+
+    /* `count` bits from bit `bit` of the playing body motion's event table `page` (0 = the first, 1 = the second) at
+     * its current frame (uActor::getNumberFromMotSeq 0x4AAE70; SE's kMotSeqParam {page, bit, count}). 0 = none set */
+    uint32_t (*motion_seq)(void* player, int page, int bit, int count);
+    /* an own-object character's sword (character file <weapon>): the blade on the player's joint `blade_joint` (-1 = in
+     * the sheath, at its root), the sheath on joint `sheath_joint` (-1 = where it is). Joint numbers. 0 = no such models */
+    int (*own_weapon)(void* player, int blade_joint, int sheath_joint);
+    /* its sword's models (character file <weapon>): 0 = the blade, 1 = the sheath; NULL = none */
+    void* (*own_weapon_model)(void* player, int which);
 } dmc4_players_api;
 
 /* ---- rooms (api->rooms, version 4): new room classes, derived from the game's ----
@@ -586,6 +619,125 @@ typedef struct dmc4_units_api {
     void (*despawn_all)(dmc4_plugin* self);
 } dmc4_units_api;
 
+/* ---- shells (api->shells, version 15): a character's hit objects (summoned swords, slashes, projectiles) ----
+ *
+ * Game units on the shell line owned by a player. They hit with the owner's character file <shells col= atk=> (its
+ * .col groups and .atk entries, as SE's characters' shells do), and can carry a model, fly straight with a wall test and
+ * stick to an enemy's joint. A shell is a handle (dmc4_shell, 0 = none): a room change, its owner going away or a
+ * rollback rewind can free it any frame, and every function takes a dead handle quietly (NULL / 0).
+ * Threads: update runs in the shell's own tick, on a job thread: read the game, change this shell (the functions below on
+ * it); hit runs in the collision pass, destroy when the game frees it. spawn works from any thread. Positions are game
+ * cm, game axes (Y up). */
+typedef uint32_t dmc4_shell;
+
+typedef struct dmc4_shell_hit {
+    void* victim;       /* the struck actor, NULL if none */
+    void* group;        /* the struck cCollisionGroup */
+    void* own_group;    /* the shell's group that hit */
+    float pos[3];       /* where */
+    int can_stick;      /* the struck body lets weapons stick in it (Lucifer's pins; SE's swords use the same flag) */
+} dmc4_shell_hit;
+
+typedef struct dmc4_shell_class {
+    uint32_t size;          /* sizeof(dmc4_shell_class) */
+    const char* name;
+    uint32_t fields_size;   /* the class's own bytes per shell (zeroed at spawn): shells->fields */
+    /* each tick from its first; dt = game frames */
+    void (*update)(dmc4_shell shell, void* fields, float dt);
+    /* one of its groups hit something */
+    void (*hit)(dmc4_shell shell, void* fields, const dmc4_shell_hit* hit);
+    /* its velocity carried it into the stage (wall test on): it stopped at pos3; normal3 = the surface's */
+    void (*wall)(dmc4_shell shell, void* fields, const float* pos3, const float* normal3);
+    /* it is going away (end, its owner gone, a room change): the last call with this handle */
+    void (*destroy)(dmc4_shell shell, void* fields);
+} dmc4_shell_class;
+
+typedef struct dmc4_shells_api {
+    uint32_t size;   /* sizeof(dmc4_shells_api) in the hook: functions are only appended */
+
+    /* ---- version 15 ---- */
+
+    /* the class id (>= 0), -1 = failed. From init */
+    int (*register_class)(dmc4_plugin* self, const dmc4_shell_class* cls);
+    /* a shell of class `cls` owned by player `owner` at pos3, facing yaw (radians about +Y). 0 = failed */
+    dmc4_shell (*spawn)(int cls, void* owner, const float* pos3, float yaw);
+    void* (*fields)(dmc4_shell shell);     /* its class's state, NULL when gone */
+    void* (*unit)(dmc4_shell shell);       /* the game unit (a uActor), NULL when gone */
+    void* (*owner)(dmc4_shell shell);
+    int (*get_pos)(dmc4_shell shell, float* pos3);
+    void (*set_pos)(dmc4_shell shell, const float* pos3);
+    void (*set_rot)(dmc4_shell shell, const float* quat4);    /* x y z w */
+    void (*look_along)(dmc4_shell shell, const float* dir3);  /* its +Z along dir3, +Y up (SE's setOrientationZY) */
+    /* cm per frame, applied every tick after update; wall_test: stops at the stage (the class's wall callback) */
+    void (*set_velocity)(dmc4_shell shell, const float* vel3, int wall_test);
+    /* a model drawn at the shell from now on (path without extension), lit as its owner. 1 = loaded */
+    int (*set_model)(dmc4_shell shell, const char* path);
+    void (*show)(dmc4_shell shell, int visible);
+    /* a hit group: .col group `col_group` with .atk entry `atk_entry` of the owner's <shells> files, for `life` frames,
+     * following the shell; `through` = it goes on after a hit (else it stops at its first). Every call is a new group,
+     * so what one already hit is hit again. 1 = made */
+    int (*set_collision)(dmc4_shell shell, int col_group, int atk_entry, float life, int through);
+    void (*clear_collision)(dmc4_shell shell);   /* its groups end now */
+    /* follows `actor`'s joint nearest pos3 from now on, keeping its place and turn against it (and stops moving).
+     * 1 = stuck */
+    int (*stick)(dmc4_shell shell, void* actor, const float* pos3);
+    void (*unstick)(dmc4_shell shell);
+    void* (*stuck_to)(dmc4_shell shell);   /* the actor it is stuck in, NULL if none */
+    /* it goes away: its groups end, its following effects fade (it stays hidden 30 frames for them), then destroy */
+    void (*end)(dmc4_shell shell);
+    /* live shells of a class (-1 = any) and owner (NULL = any): their handles into out (up to max), the count */
+    int (*list)(int cls, void* owner, dmc4_shell* out, int max);
+    /* an effect (.efl path without extension) at the shell: following it (it fades when the shell ends) or placed where
+     * the shell is, turned as it is. group = the .efl GroupFlag mask of the owner's variant. The uDevil4Effect, NULL = none */
+    void* (*effect)(dmc4_shell shell, const char* efl_path, int follow, uint32_t group);
+} dmc4_shells_api;
+
+/* ---- weapons (api->weapons, version 16): a character's weapons as real game weapons ----
+ *
+ * uPlWeapon objects in a player's weapon controller (sdk/PlayerWeapons), made at an own-object character's setup from
+ * its character file's <weapons> list (<weapon id= class= [long] [start] [pose]>, class = a name registered here). The
+ * game switches them (the weapon change buttons, cWeaponCtrl::update: enable(0) on the old one, enable(1) on the new,
+ * then the class's player slots 141 / 140), rows with a weapon word match the held ids, MoveDef's held weapon is one.
+ * A weapon draws nothing itself: a class shows its models from its callbacks (players->own_weapon_model, ...). Ids
+ * outside Dante's 0-9. Callbacks run on the game thread, in the player's update. */
+typedef struct dmc4_weapon_class {
+    uint32_t size;          /* sizeof(dmc4_weapon_class) */
+    const char* name;       /* what the character file's class= names (also its DTI class name, MoveDef weapon_class) */
+    uint32_t fields_size;   /* the class's own bytes per weapon (zeroed at creation): weapons->fields */
+    void (*setup)(void* weapon, void* fields, void* player);              /* made, during the player's setup */
+    void (*update)(void* weapon, void* fields, void* player);             /* each tick while enabled */
+    void (*enable)(void* weapon, void* fields, void* player, int on);     /* switched to (1) / away from (0) */
+    void (*destroy)(void* weapon, void* fields, void* player);            /* its player is going away */
+} dmc4_weapon_class;
+
+typedef struct dmc4_weapons_api {
+    uint32_t size;   /* sizeof(dmc4_weapons_api) in the hook: functions are only appended */
+
+    /* ---- version 16 ---- */
+
+    /* the class id (>= 0), -1 = refused (no name, or a class of that name exists). From init, before players exist */
+    int (*register_class)(dmc4_plugin* self, const dmc4_weapon_class* cls);
+    void* (*of)(void* player, int id);          /* the player's weapon with that id, NULL = none */
+    void* (*fields)(void* weapon);              /* a plugin weapon's class fields, NULL for any other weapon */
+    int (*id_of)(void* weapon);                 /* its id (uPlWeapon mID), -1 = none */
+    int (*short_id)(void* player);              /* the weapon controller's mShortId / mLongId / mGripId (the one held */
+    int (*long_id)(void* player);               /* by the current attack); -1 = none */
+    int (*grip_id)(void* player);
+    /* +1 / -1 along the player's short change list (wraps); the switch happens at the weapon controller's next update.
+     * 1 = changed */
+    int (*change_short)(void* player, int step);
+    /* a weapon's model: a .mod (path without extension) following the player's joint `joint` (a joint NUMBER, -1 = the
+     * root), drawn after the player each frame (sdk/ModelAttach). A room change removes it: spawn it again when
+     * model_owner says NULL. The model (a uDevil4Model), NULL = the .mod didn't load */
+    void* (*attach_model)(void* player, const char* mod_path, int joint);
+    void (*model_parent)(void* model, void* parent, int joint);   /* hang it on `parent` (its player or another model) */
+    void* (*model_owner)(void* model);                             /* its player, NULL once it is gone */
+    /* which of its parts draw (uModel::mPartsDisp[0], parts 0-31): 0 hides it */
+    uint32_t (*model_parts)(void* model);
+    void (*set_model_parts)(void* model, uint32_t parts);
+    void (*remove_model)(void* model);
+} dmc4_weapons_api;
+
 typedef struct dmc4_api {
     uint32_t abi;             /* DMC4_PLUGIN_ABI of the hook */
     uint32_t version;         /* DMC4_PLUGIN_API_VERSION of the hook: the functions up to that version are present */
@@ -670,6 +822,16 @@ typedef struct dmc4_api {
 
     /* rendering: the D3D9 device, callbacks in the frame, its depth and matrices (dmc4_render_api above) */
     const dmc4_render_api* render;
+
+    /* ---- version 15 ---- */
+
+    /* a character's hit objects: shells with the owner's .col / .atk, models, flight, sticking (dmc4_shells_api above) */
+    const dmc4_shells_api* shells;
+
+    /* ---- version 16 ---- */
+
+    /* a character's weapons as real game weapons: classes, ids, switching (dmc4_weapons_api above) */
+    const dmc4_weapons_api* weapons;
 } dmc4_api;
 
 #ifdef __cplusplus

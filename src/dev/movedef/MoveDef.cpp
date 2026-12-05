@@ -28,6 +28,9 @@
 #include <string>
 #include <vector>
 #include "../../sdk/Rollback.hpp"
+#include "../../sdk/BlownRate.hpp"
+#include "../../sdk/HitSlow.hpp"
+#include "../../sdk/OwnObject.hpp"
 
 using namespace wallrun;
 
@@ -150,6 +153,26 @@ void exit_move(uintptr_t pl) {
     else devil4_sdk::neutral_air_transition((uPlayer_old*)pl);
 }
 
+// uPlayer::setActionFall 0x7AA410 (eax = the player, edi = the jump type, xmm1 = gravity (1000000 = the player's); stack:
+// interp, speed y, the drag 0.98, keep-facing 1; retn 10h): type 8 ATCK_AFTER, as SE's attack falls
+void fall_with(uintptr_t pl, float interp, float gravity) {
+    const uintptr_t fn = 0x007AA410;
+    const float drag = 0.98f;
+    const float speed_y = at<float>(pl, 0xEC4);
+    __asm {
+        pushad
+        push 1
+        push drag
+        push speed_y
+        push interp
+        mov eax, pl
+        mov edi, 8
+        movss xmm1, gravity
+        call fn
+        popad
+    }
+}
+
 // uPlayer::checkEmJumpBegin: the enemy step (jump cancel) reads no cancel window, only a jump press, the upgrade and an
 // enemy to step on; on success it starts action 25 itself. Called by the move while its gate is still off.
 bool check_enemy_step(uintptr_t pl) {
@@ -198,6 +221,11 @@ struct PlayerState {                   // what the phase word can't hold, per pl
     int weapon_prev = -1;              // its motion before (0xFFFF = none: it goes back to none when the move ends)
     bool snap = false;                 // the stage started standing: it follows the floor (mActLimit.fall) until a launch rises
     uint32_t attrs_fired = 0;          // <attr>s applied this entry (bit per event)
+    float gravity = 0.0f;              // the stage's gravity now (<gravity> changed it: gravity_set)
+    bool gravity_set = false;
+    uint32_t gravities_fired = 0;      // <gravity>s applied this entry (bit per event)
+    uint32_t statuses_fired = 0;       // <status>es applied this entry (bit per event)
+    bool turn_wait = false;            // wait_turn: the motion holds until the lock-on turn ends
     uint32_t released = 0;             // buttons let go on some tick since the move started from its row (<next
                                        // held="since_start">); a hand-off hands it on
     bool handoff = false;              // the next entry is a hand-off: keep `released`
@@ -205,6 +233,47 @@ struct PlayerState {                   // what the phase word can't hold, per pl
 constexpr uint32_t kIdleButtons[4] = { 0x1, 0x2, 0x4, 0x200 };
 
 int idle_index(uint32_t button) { for (int i = 0; i < 4; ++i) if (kIdleButtons[i] & button) return i; return -1; }
+
+// <next presses= within=>: each player's presses over game time, whatever moves ran (logged every tick from
+// after_update_motion), so a move entered from its row can count the presses made during the move before it (SE's
+// Million Stab: FE A combo 2 decides at its start from the presses during A combo 1). DLL memory: a rewind re-logs.
+struct PressLog {
+    uintptr_t pl = 0;
+    uint32_t tick = 0;                 // this player's ticks
+    uint32_t at[4][32] = {};           // the ticks of the last 32 presses of each kIdleButtons button (0 = none)
+    uint8_t head[4] = {};
+};
+PressLog g_presses[8];
+
+PressLog* press_log(uintptr_t pl, bool add) {
+    PressLog* empty = nullptr;
+    for (PressLog& L : g_presses) {
+        if (L.pl == pl) return &L;
+        if (!L.pl && !empty) empty = &L;
+    }
+    if (!add) return nullptr;
+    if (!empty) empty = &g_presses[(pl >> 4) % 8];     // all taken (players come and go): reuse one
+    *empty = PressLog{};
+    empty->pl = pl;
+    return empty;
+}
+
+void log_presses(uintptr_t pl) {
+    PressLog* L = press_log(pl, true);
+    ++L->tick;
+    const uint32_t trg = at<uint32_t>(pl, pl::mBtnTrg);
+    for (int i = 0; i < 4; ++i)
+        if (trg & kIdleButtons[i]) L->at[i][L->head[i]++ & 31] = L->tick;
+}
+
+int presses_within(uintptr_t pl, int button_index, int within) {
+    const PressLog* L = press_log(pl, false);
+    if (!L || button_index < 0) return 0;
+    int n = 0;
+    for (uint32_t t : L->at[button_index])
+        if (t && L->tick - t < (uint32_t)within) ++n;
+    return n;
+}
 
 void count_idle(PlayerState& s, uintptr_t pl) {
     const uint32_t trg = at<uint32_t>(pl, pl::mBtnTrg);
@@ -911,8 +980,11 @@ void launch_shells(const Move& m, PlayerState& s, uintptr_t pl) {
 // Mustang and Air Mustang read it), Nero +0xCD81. Both skip some of their own attack ids (Dante 8 / 9 / 38 / 41: only
 // some hits; Nero 0x1C / 0x1D / 0x26 / 0x24 / 0x25 / 0x21 / 0x29 / 9-0x1A), which a class's own ids share.
 bool attack_hit(uintptr_t pl, int character) {
+    if (!player_types::has_base_object(pl)) return own_object::attack_hit(pl);   // an own object keeps it (sdk/OwnObject)
     return at<uint8_t>(pl, base_of(character) == player_types::kNero ? 0xCD81 : 0x14D95) != 0;
 }
+
+bool check_wall(uintptr_t pl);
 
 bool next_fires(const xmlmove::Next& n, const PlayerState& s, uintptr_t pl) {
     if (n.always) return true;
@@ -925,7 +997,11 @@ bool next_fires(const xmlmove::Next& n, const PlayerState& s, uintptr_t pl) {
     if (n.frame >= 0.0f && at<float>(pl, pl::mMotionFrame0) < n.frame) return false;
     if (n.ticks >= 0 && s.stage_ticks < n.ticks) return false;
     if (n.byte >= 0 && contact_value(pl, n.byte) != (uint8_t)n.value) return false;
-    if (n.button && n.idle >= 0) {                      // the mash stopped: no press of that button for `idle` ticks
+    if (n.button && (n.presses > 0 || n.presses_below > 0)) {   // at least / fewer than N presses in the last `within` ticks
+        const int count = presses_within(pl, idle_index(n.button), n.within);
+        if (n.presses > 0 && count < n.presses) return false;
+        if (n.presses_below > 0 && count >= n.presses_below) return false;
+    } else if (n.button && n.idle >= 0) {               // the mash stopped: no press of that button for `idle` ticks
         const int i = idle_index(n.button);
         if (i < 0 || s.idle[i] < n.idle) return false;
     } else if (n.button) {
@@ -934,8 +1010,10 @@ bool next_fires(const xmlmove::Next& n, const PlayerState& s, uintptr_t pl) {
         if (n.held_since && (s.released & n.button)) return false;   // let go since the move started: never again
     }
     if (n.stick_neutral && at<int>(pl, pl::mAnlgPow) != 0) return false;
+    if (n.wall && !check_wall(pl)) return false;
     if (n.hit && !attack_hit(pl, character_of(pl))) return false;
-    return n.frame >= 0.0f || n.ticks >= 0 || n.motion_end || n.landing || n.byte >= 0 || n.button || n.hit;   // no condition = never
+    return n.frame >= 0.0f || n.ticks >= 0 || n.motion_end || n.landing || n.byte >= 0 || n.button || n.hit || n.wall ||
+           n.presses > 0 || n.presses_below > 0;   // no condition = never
 }
 
 // Returns true when the stage ended (the caller returns at once). "exit" leaves through the neutral transition; a move
@@ -1004,7 +1082,14 @@ bool run_nexts(Move& m, uintptr_t pl) {
         if (!next_fires(n, s, pl)) continue;
         if (n.to == "exit") {
             note("%s: exit (<next>)", m.def.name.c_str());
-            exit_move(pl);
+            if (!(at<uint32_t>(pl, pl::mActStat) & 0x1) && (n.fall_interp >= 0.0f || n.fall_gravity_mode)) {
+                // SE's attack falls (UpSwordJump, Rasen Tensho): their blend, the stage's own gravity kept
+                const float g = n.fall_gravity_mode == 1 ? (s.gravity_set ? s.gravity : st.launch.gravity)
+                              : n.fall_gravity_mode == 2 ? n.fall_gravity : 1000000.0f;
+                fall_with(pl, n.fall_interp >= 0.0f ? n.fall_interp : 20.0f, g);
+            } else {
+                exit_move(pl);
+            }
             return true;
         }
         Move* other = find_move_by_name(n.to);
@@ -1070,6 +1155,129 @@ void request_attr(uintptr_t pl, uint32_t attr) {
         call fn
         popad
     }
+}
+
+// requestSetMotionAttribute's opposite (DX9 has none as a function): the lower layer's clear word +0x28C0 gets the
+// bits, its set word +0x28BE loses them, the coats' copies (+0x2972 / +0x2974 with mpCoatMdl +0x20C0, +0x29AE / +0x29B0
+// with +0x20C4) the same, as 0x8213B0 writes them the other way
+void clear_attr(uintptr_t pl, uint32_t attr) {
+    const uint16_t a = (uint16_t)attr;
+    at<uint16_t>(pl, 0x28C0) |= a;   at<uint16_t>(pl, 0x28BE) &= (uint16_t)~a;
+    if (at<uintptr_t>(pl, 0x20C0)) { at<uint16_t>(pl, 0x2974) |= a; at<uint16_t>(pl, 0x2972) &= (uint16_t)~a; }
+    if (at<uintptr_t>(pl, 0x20C4)) { at<uint16_t>(pl, 0x29B0) |= a; at<uint16_t>(pl, 0x29AE) &= (uint16_t)~a; }
+}
+
+// the lock-on target's point (vtable slot 170 getLockOnTarget(1, 0, 0): cLockOnTarget +0x10), false = none
+bool lockon_point(uintptr_t pl, float out[3]) {
+    using Fn = uintptr_t(__fastcall*)(uintptr_t, void*, int, int, int);
+    const uintptr_t t = ((Fn)(*(const uintptr_t* const*)pl)[170])(pl, nullptr, 1, 0, 0);
+    if (!t || !*(const uintptr_t*)(t + 8)) return false;
+    std::memcpy(out, (const void*)(t + 0x10), 12);
+    return true;
+}
+
+// uPlayer::checkStingerWall 0x804C90 (eax = the player; al): a wall (channel 0x20000) 45 cm up, 100 cm ahead
+bool check_wall(uintptr_t pl) {
+    uint8_t r = 0;
+    const uintptr_t fn = 0x00804C90;
+    __asm {
+        pushad
+        mov eax, pl
+        call fn
+        mov r, al
+        popad
+    }
+    return r != 0;
+}
+
+// The stinger jump off a ledge, as Dante's sub_7B8D90 starts it with his parameters: uPlayer::checkStingerJump 0x804020
+// (eax = the player, push yaw = mRotate.mTarget; al) against FALLSTOP faces ahead, then mSJumpParam +0x1520 (valid,
+// event 0, speeds +0x1524 / +0x1528 / +0x152C, yaw +0x1530, start point +0x1540), setAction(9) and moveActStingerJump
+// 0x8227E0 (eax = the player) this tick. True = he jumped (action 9 took over).
+bool stinger_jump(const xmlmove::Stage& st, uintptr_t pl) {
+    float yaw = at<float>(pl, 0x170C);
+    uint8_t hit = 0;
+    const uintptr_t check = 0x00804020;
+    __asm {
+        pushad
+        mov eax, pl
+        push yaw
+        call check
+        mov hit, al
+        popad
+    }
+    if (hit != 1) return false;
+    at<float>(pl, 0x1530) = yaw;
+    at<float>(pl, 0x1524) = st.stinger_xz;
+    at<float>(pl, 0x1528) = st.stinger_y;
+    at<float>(pl, 0x152C) = st.stinger_add;
+    at<uint8_t>(pl, 0x1520) = 1;
+    at<uint8_t>(pl, 0x1521) = 0;
+    at<float>(pl, 0x1540) = at<float>(pl, 0x30);
+    at<float>(pl, 0x1544) = at<float>(pl, 0x34);
+    at<float>(pl, 0x1548) = at<float>(pl, 0x38);
+    using SetAction = void(__fastcall*)(uintptr_t, void*, int);
+    ((SetAction)(*(const uintptr_t* const*)pl)[101])(pl, nullptr, 9);
+    const uintptr_t move = 0x008227E0;
+    __asm {
+        pushad
+        mov eax, pl
+        call move
+        popad
+    }
+    return true;
+}
+
+// the player's fall gravity, pl_param[94] (+0x1E9C, +376 = -1.5), what setActionFall's 1000000 stands for
+float player_fall_gravity(uintptr_t pl) {
+    const uintptr_t data = at<uintptr_t>(pl, 0x1E9C);
+    return data ? *(const float*)(data + 376) : -1.5f;
+}
+
+// The stage's per-tick SE pieces besides <ground> / <drift>: the turn wait, the near-target attribute, the <gravity>
+// events, the stinger jump. True = the stinger jump took over.
+bool drive_stage_extras(const xmlmove::Stage& st, PlayerState& s, uintptr_t pl) {
+    const float frame = at<float>(pl, pl::mMotionFrame0);
+    if (s.turn_wait) {
+        if (!at<uint8_t>(pl, 0x1708)) {          // mRotate.mIsMove: the turn is done, the motion plays
+            s.turn_wait = false;
+            at<float>(pl, kModelSlot0Speed) = st.speed;
+            if (const uintptr_t coat = at<uintptr_t>(pl, 0x20C4)) at<float>(coat, kModelSlot0Speed) = st.speed;
+        } else {
+            at<float>(pl, kModelSlot0Speed) = 0.0f;
+            if (const uintptr_t coat = at<uintptr_t>(pl, 0x20C4)) at<float>(coat, kModelSlot0Speed) = 0.0f;
+        }
+    }
+    if (st.near_dist > 0.0f) {
+        float t[3];
+        const float* p = &at<float>(pl, 0x30);
+        const bool in_range = lockon_point(pl, t) && (t[0] - p[0]) * (t[0] - p[0]) + (t[2] - p[2]) * (t[2] - p[2]) < st.near_dist * st.near_dist;
+        if (in_range) request_attr(pl, st.near_attr);
+        else clear_attr(pl, st.near_attr);
+    }
+    for (size_t i = 0; i < st.gravities.size(); ++i) {
+        if (frame < st.gravities[i].frame || (s.gravities_fired & (1u << i))) continue;
+        s.gravities_fired |= 1u << i;
+        s.gravity = st.gravities[i].fall ? player_fall_gravity(pl) : st.gravities[i].value;
+        s.gravity_set = true;
+    }
+    for (size_t i = 0; i < st.statuses.size(); ++i) {    // <status>: SE setJumpStat(1) / setLandStat(1) from that frame
+        if (frame < st.statuses[i].frame || (s.statuses_fired & (1u << i))) continue;
+        s.statuses_fired |= 1u << i;
+        uint32_t& stat = at<uint32_t>(pl, pl::mActStat);
+        if (st.statuses[i].jump) {                       // air: AST_JUMP, no ground snap, mJump.moveAng = mRotate.mTarget
+            at<uint32_t>(pl, pl::mActLimit) &= ~1u;
+            stat = (stat & ~3u) | 2u;
+            at<float>(pl, 0x16C0) = at<float>(pl, 0x170C);
+            s.snap = false;
+        } else {                                         // ground: AST_STAND, the snap on
+            stat = (stat & ~3u) | 1u;
+            at<uint32_t>(pl, pl::mActLimit) |= 1u;
+            s.snap = true;
+        }
+    }
+    if (st.stinger && frame >= st.stinger_from && (at<uint32_t>(pl, pl::mActStat) & 0x1) && stinger_jump(st, pl)) return true;
+    return false;
 }
 
 // <ground> / <drift> in their frames, then the <attr>s reached (xmlmove::MoveRange)
@@ -1143,6 +1351,7 @@ void run_stage(Move& m, uintptr_t pl) {
         if (st.ctn_bank >= 0) devil4_sdk::borrow_ctn((void*)pl, (uint32_t)st.ctn_bank, (uint32_t)st.ctn_slot);
         request_motion(pl, motion, st.attr, st.interp, st.start, st.speed);
         if (st.lockon_turn >= 0.0f) lockon_turn(pl, st.lockon_turn);
+        s.turn_wait = st.wait_turn && at<uint8_t>(pl, 0x1708) != 0;     // mRotate.mIsMove: hold the motion until it ends
         {   // the held weapon mirrors the block of the move's own LMT (<lmt weapon=>): drive_weapon from the next tick
             const xmlmove::Slot* sl = slot_for(st, dir);
             const int block = sl ? sl->block : st.block;
@@ -1158,6 +1367,7 @@ void run_stage(Move& m, uintptr_t pl) {
         s.snap = (at<uint32_t>(pl, pl::mActStat) & 0x1) != 0;          // action 12 keeps the stand / jump bits it found
         snap_ground(s, pl);
         s.attrs_fired = 0;
+        s.gravity_set = false; s.gravities_fired = 0; s.statuses_fired = 0;
         s.fx_fired = 0; s.fx_prev = -1.0f; s.fx_motion = 0xFFFF;
         s.entry_serial = ++g_entry_serial; s.shells_fired = 0;          // the previous entry's shells end
         note("%s start: %s, motion %04X, player %p", m.def.name.c_str(), xmlmove::dir_name(dir), motion, (void*)pl);
@@ -1174,6 +1384,7 @@ void run_stage(Move& m, uintptr_t pl) {
         if (direct_normals(st)) drive_normals(st, pl);
         if (!st.speeds.empty()) drive_speed(st, pl);
         drive_moves(st, s, pl);
+        if (drive_stage_extras(st, s, pl)) return;                     // the stinger jump took over
         open_cancel_gate(st, pl);
         run_fx(m, st, s, pl);
         drive_weapon(m, s, pl);
@@ -1230,6 +1441,7 @@ void run_stage(Move& m, uintptr_t pl) {
         if (direct_normals(st)) drive_normals(st, pl);
         if (!st.speeds.empty()) drive_speed(st, pl);
         drive_moves(st, s, pl);
+        if (drive_stage_extras(st, s, pl)) return;                     // the stinger jump took over
         open_cancel_gate(st, pl);
         run_fx(m, st, s, pl);
         drive_weapon(m, s, pl);
@@ -1239,7 +1451,7 @@ void run_stage(Move& m, uintptr_t pl) {
         const uintptr_t coll = at<uintptr_t>(pl, pl::mCollMgr);
         if (st.land == "exit" && L.present && vel.y <= 0.0f && coll && at<bool>(coll, 0x1C)) { set_action_land(pl); return; }   // mLand (ballistic moves only)
         if (L.present) {
-            vel.y += L.gravity * at<float>(pl, pl::m_delta_time);
+            vel.y += (s.gravity_set ? s.gravity : L.gravity) * at<float>(pl, pl::m_delta_time);
             if (vel.y < -L.max_fall) vel.y = -L.max_fall;
         }
         acc.x = acc.y = acc.z = 0.0f;
@@ -1549,6 +1761,7 @@ bool build_overlay_script(const xmlmove::Stage& st, const uint8_t* game, PlayerS
 // After updateMotion: a lower-half script that hasn't run yet, on an attack an overlay covers, on the motion it names.
 void __stdcall after_update_motion(uintptr_t pl) {
     if (pl) restore_weapons(pl);                       // every tick, whatever the action: leaving the move restores
+    if (pl) log_presses(pl);                           // <next presses=>: presses over game time
     if (!mod_enabled || !pl || at<uint32_t>(pl, pl::mBdyActionLowerNo) != 12) return;
     const uintptr_t mgr = pl + kLowerCharTblMgr;
     const uint8_t* top = at<const uint8_t*>(mgr, 0x0C);
@@ -1786,6 +1999,8 @@ using namespace movedef;
 
 std::optional<std::string> MoveDef::on_initialize() {
     rollback::add("MoveDef states", &movedef::save_rollback, &movedef::load_rollback);
+    blown_rate::install();   // SE's launch-speed rates from any .atk's "ATKX" block (sdk/BlownRate)
+    hit_slow::install();     // and its per-hit slows (sdk/HitSlow)
     load_all();
     player_types::on_added(&on_character_added);   // files naming a character added later (a plugin's) load then
     move_registry::set_vanilla_tick(&overlay_tick);

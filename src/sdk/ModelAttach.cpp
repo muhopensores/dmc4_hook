@@ -166,6 +166,12 @@ void despawn(uintptr_t model) {
     if ((f & 7) == 1 || (f & 7) == 2) f = (f & ~7u) | 3;   // dying: sUnit runs the deleting destructor (it frees the block)
 }
 
+void set_parent(uintptr_t model, uintptr_t parent, int joint) {
+    if (!is_attachment(model) || at<int>(model, kMode) != RIGID || !parent) return;
+    at<uintptr_t>(model, kParent) = parent;
+    at<int>(model, kParentNo) = joint;
+}
+
 bool is_skin_constraint(uintptr_t model, uintptr_t constraint) {
     if (!is_attachment(model) || at<int>(model, kMode) != SKIN) return false;
     const uintptr_t lo = model + kCns;

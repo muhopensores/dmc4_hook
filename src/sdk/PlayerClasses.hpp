@@ -23,6 +23,8 @@
 #include <cstdint>
 #include <string>
 
+namespace character_files { struct Files; }
+
 namespace player_classes {
 
 struct Slot {
@@ -49,6 +51,9 @@ struct ClassDesc {
     // status word, as the game's tables), over its base's (Dante 35-57, Nero 35-39); copied. nullptr = the base's.
     const uint32_t* actions;
     int action_count;
+    // which block plays for an asked motion (the body's or a coat's), before the character file's <remap>s;
+    // 0xFFFFFFFF = the <remap>s decide. nullptr = the <remap>s only.
+    uint32_t (*motion)(uintptr_t player, uint32_t motion, void* user);
 };
 
 // ClassDesc::flags
@@ -56,6 +61,11 @@ struct ClassDesc {
 // 0x803B70) in place of its base's, set right after the base's constructor: none of the base's moves, only rows the
 // class's own moves add (V3: MoveDef and plugin rows; empty until then, so the class has no attacks).
 constexpr uint32_t kOwnMoves = 1;
+// kOwnObject: the object is a plain uPlayer (sdk/OwnObject: head / hair / coat / collision of its own, set up from the
+// character file), not the base's: the base is only its role (mPlayerID, bindings, save block). Its vtable starts from
+// uPlayer's (own_object::fill_vtable, 185 slots: new slots from 185); `base_slot` gives those defaults; its fields sit
+// after own_object::kObjectSize.
+constexpr uint32_t kOwnObject = 2;
 
 // The class's own attack table (kOwnMoves), nullptr for other characters: rows of 14 dwords, ended by a row whose
 // first dword is 3.
@@ -80,6 +90,7 @@ int class_of(uintptr_t player);            // the character number of a register
 // counts as that base (a pure lookup: safe on a vtable read from any unit).
 uintptr_t base_vtable(uintptr_t vtable);
 void* fields(uintptr_t player);            // its extra memory, nullptr for any other player
+const character_files::Files* files_of(uintptr_t player);   // its character file's contents, nullptr for any other player
 uintptr_t base_slot(int character, int slot);   // the base class's function in that slot (to call from an override)
 // uPlayer's own function in that slot (its vtable 0xBE30E0, written by uPlayer::uPlayer 0x7A5B40; 181 slots), the
 // shared code under both bases; 0 past them and where uPlayer has a do-nothing stub (0x507330) or none

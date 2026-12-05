@@ -133,6 +133,13 @@ int __cdecl spawn_enemy(int type) {
 uint32_t __cdecl unit_state(void* unit) { return unit ? *reinterpret_cast<uint32_t*>((uintptr_t)unit + 0x14) : 0; }
 uint32_t __cdecl actor_status(void* actor) { return actor ? *reinterpret_cast<uint32_t*>((uintptr_t)actor + 0xEA8) : 0; }
 
+// version 15: an effect on a joint (SE uMotionEffect's following effects)
+void* __cdecl effect_joint(const char* path, void* parent, int joint, const float* ofs3, const float* quat4, uint32_t group,
+                           uint32_t material) {
+    if (!path || !parent) return nullptr;
+    return devil4_sdk::effect_joint(const_cast<char*>(path), parent, joint, ofs3, quat4, group, material);
+}
+
 const dmc4_game_api g_game = {
     sizeof(dmc4_game_api),
     object,
@@ -175,6 +182,7 @@ const dmc4_game_api g_game = {
     think_remove,
     unit_state,
     actor_status,
+    effect_joint,
 };
 
 } // namespace

@@ -466,6 +466,52 @@ namespace devil4_sdk {
 		return uDevil4Effect;
 	}
 
+	// setParamConst 0x96A0A0 (userpurge: ecx = the joint number, eax = 4, edi = the offset; stack effect, effect list,
+	// group, material, quat*, parent; retn 18h), then what TrackingEfxInit does after it: the owner at +0x1D0, +0x1D4 /
+	// +0x1D5 = 1, the creation reference on the list released, the flags at +0xE0.
+	MtObject* __stdcall effect_joint(char* efl_path, void* parent, int joint, const float* ofs, const float* quat,
+	                                 uint32_t group, uint32_t material, uint8_t line) {
+		MtObject* list = read_efl_file(efl_path);
+		if (!list || !parent) return nullptr;
+		MtObject* fx = uDevil4Effect_constructor(mt_allocate_heap(0x200, 0x10));
+		spawn_or_something((void*)0x00E552CC, fx, line);
+		float o[4] = {ofs ? ofs[0] : 0.0f, ofs ? ofs[1] : 0.0f, ofs ? ofs[2] : 0.0f, 0.0f};
+		float q[4] = {quat ? quat[0] : 0.0f, quat ? quat[1] : 0.0f, quat ? quat[2] : 0.0f, quat ? quat[3] : 1.0f};
+		float* po = o;
+		float* pq = q;
+		constexpr uintptr_t set_param = 0x0096A0A0, release = 0x008DDA00;
+		_asm {
+			pushad
+			mov ebx, esp
+			push parent
+			push pq
+			push material
+			push group
+			push list
+			push fx
+			mov eax, 4
+			mov ecx, joint
+			mov edi, po
+			call set_param
+			mov esp, ebx
+			mov esi, fx
+			mov ecx, parent
+			mov [esi+0x1D0], ecx
+			mov byte ptr [esi+0x1D4], 1
+			mov byte ptr [esi+0x1D5], 1
+			mov edx, [esi+0xE0]
+			and edx, 0xFFFFFF7F
+			or edx, 0x800
+			mov [esi+0xE0], edx
+			mov eax, [sDevil4Resource]
+			mov eax, [eax]
+			mov edi, list
+			call release
+			popad
+		}
+		return fx;
+	}
+
 	void __stdcall effect_cleanup(uintptr_t effect_ptr) {
             uintptr_t methods = *(uintptr_t*)effect_ptr;
             uintptr_t func = *(uintptr_t*)(methods + 0x30); // effect culling

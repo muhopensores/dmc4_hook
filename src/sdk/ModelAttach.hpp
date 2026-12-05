@@ -35,6 +35,11 @@ uintptr_t spawn(uintptr_t owner, const char* mod_path, Mode mode, int joint = -1
 // Lets go of the owner (its constraints off the model's joints) and kills the unit (the game frees it two passes later).
 void despawn(uintptr_t model);
 
+// RIGID: what it hangs on from now on: `parent` (a model; the owner or another attachment of it) and its joint number
+// (-1 = its root), the offset kept. The owner (visibility, lifetime) stays. An attachment on another attachment must
+// have been spawned after it (same line: the parent's matrices are updated first).
+void set_parent(uintptr_t model, uintptr_t parent, int joint);
+
 bool      is_attachment(uintptr_t model);   // one of ours (a tag in the block after the model)
 uintptr_t owner_of(uintptr_t model);        // 0 once let go
 bool      is_skin_constraint(uintptr_t model, uintptr_t constraint);   // `constraint` is one of this SKIN attachment's own
