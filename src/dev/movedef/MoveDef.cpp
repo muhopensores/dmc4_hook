@@ -1193,21 +1193,24 @@ bool check_wall(uintptr_t pl) {
 // The stinger jump off a ledge, as Dante's sub_7B8D90 starts it with his parameters: uPlayer::checkStingerJump 0x804020
 // (eax = the player, push yaw = mRotate.mTarget; al) against FALLSTOP faces ahead, then mSJumpParam +0x1520 (valid,
 // event 0, speeds +0x1524 / +0x1528 / +0x152C, yaw +0x1530, start point +0x1540), setAction(9) and moveActStingerJump
-// 0x8227E0 (eax = the player) this tick. True = he jumped (action 9 took over).
+// 0x8227E0 (eax = the player) this tick. True = he jumped (action 9 took over). The yaw is his facing (mRotate.mNow
+// +0x1710, what <ground> moves along without angle="target"), not Dante's mRotate.mTarget. It is read from memory again
+// after the call: a float local can live in an xmm register across an __asm block, and checkStingerJump uses them (the
+// jump took garbage angles, -4802 rad, and turned Vergil's Rapid Slash around at every ledge until 2026-12-05).
 bool stinger_jump(const xmlmove::Stage& st, uintptr_t pl) {
-    float yaw = at<float>(pl, 0x170C);
+    const uint32_t yaw_bits = at<uint32_t>(pl, 0x1710);
     uint8_t hit = 0;
     const uintptr_t check = 0x00804020;
     __asm {
         pushad
         mov eax, pl
-        push yaw
+        push yaw_bits
         call check
         mov hit, al
         popad
     }
     if (hit != 1) return false;
-    at<float>(pl, 0x1530) = yaw;
+    at<uint32_t>(pl, 0x1530) = at<uint32_t>(pl, 0x1710);
     at<float>(pl, 0x1524) = st.stinger_xz;
     at<float>(pl, 0x1528) = st.stinger_y;
     at<float>(pl, 0x152C) = st.stinger_add;
@@ -1228,6 +1231,13 @@ bool stinger_jump(const xmlmove::Stage& st, uintptr_t pl) {
     return true;
 }
 
+// the stage's motion frame for its frame gates: 0 on the stage's first tick, whose frame is still the previous
+// motion's (the stage's motion is only requested; the game applies it after the action runs). The stinger jump fired on
+// Rapid Slash's first tick that way, before its start motion's frame 5.
+float stage_frame(const PlayerState& s, uintptr_t pl) {
+    return s.stage_ticks <= 1 ? 0.0f : at<float>(pl, pl::mMotionFrame0);
+}
+
 // the player's fall gravity, pl_param[94] (+0x1E9C, +376 = -1.5), what setActionFall's 1000000 stands for
 float player_fall_gravity(uintptr_t pl) {
     const uintptr_t data = at<uintptr_t>(pl, 0x1E9C);
@@ -1237,7 +1247,7 @@ float player_fall_gravity(uintptr_t pl) {
 // The stage's per-tick SE pieces besides <ground> / <drift>: the turn wait, the near-target attribute, the <gravity>
 // events, the stinger jump. True = the stinger jump took over.
 bool drive_stage_extras(const xmlmove::Stage& st, PlayerState& s, uintptr_t pl) {
-    const float frame = at<float>(pl, pl::mMotionFrame0);
+    const float frame = stage_frame(s, pl);
     if (s.turn_wait) {
         if (!at<uint8_t>(pl, 0x1708)) {          // mRotate.mIsMove: the turn is done, the motion plays
             s.turn_wait = false;
@@ -1282,7 +1292,7 @@ bool drive_stage_extras(const xmlmove::Stage& st, PlayerState& s, uintptr_t pl) 
 
 // <ground> / <drift> in their frames, then the <attr>s reached (xmlmove::MoveRange)
 void drive_moves(const xmlmove::Stage& st, PlayerState& s, uintptr_t pl) {
-    const float frame = at<float>(pl, pl::mMotionFrame0);
+    const float frame = stage_frame(s, pl);
     for (const xmlmove::MoveRange& r : st.moves) {
         if (frame < r.from || frame >= r.to) continue;
         float& speed = at<float>(pl, pl::mMoveVel);
