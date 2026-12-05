@@ -453,6 +453,7 @@ set(DEV_SRC
   dev/tonemap/ToneMap.cpp
   dev/postfx/PostFX.hpp
   dev/postfx/PostFX.cpp
+  dev/postfx/WaterSSR.cpp
   dev/postfx/Cel.hpp
   dev/postfx/Cel.cpp
   dev/postfx/Tags.hpp

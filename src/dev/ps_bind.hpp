@@ -10,7 +10,7 @@ namespace ps_bind {
 
 using Listener = void(__stdcall*)(IDirect3DDevice9* device, IDirect3DPixelShader9* ps);
 
-constexpr int kMax = 4;
+constexpr int kMax = 8;
 inline Listener listeners[kMax] = {};
 
 inline void add(Listener fn) {

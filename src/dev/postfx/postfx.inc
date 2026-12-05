@@ -110,6 +110,112 @@ float4 ps_ao(float2 uv : TEXCOORD0, float2 vpos : VPOS) : COLOR0 {
     return float4(ao, ao, ao, 1);
 }
 
+)hlsl" R"hlsl(// ---- GTAO (ground-truth ambient occlusion: Jimenez et al. 2016, as Intel's XeGTAO writes it) ----
+// Per pixel, kSlices directions on screen (turned per pixel and frame; the blur and the temporal pass average them). In
+// each direction's slice through the view vector, the highest horizon on both sides is searched (kSteps depth samples a
+// side, closer ones denser), and the visible part of the hemisphere around the normal projected into the slice is
+// integrated with the cosine weight. 1 = open, 0 = closed. gAoParam.y = strength (an exponent on the visibility).
+static const int kSlices = 3;
+static const int kSteps = 6;
+
+float fast_acos(float x) {
+    float a = abs(x);
+    float r = (-0.156583 * a + 1.570796) * sqrt(max(1.0 - a, 0.0));
+    return x >= 0 ? r : 3.14159265 - r;
+}
+
+float4 ps_gtao(float2 uv : TEXCOORD0, float2 vpos : VPOS) : COLOR0 {
+    uv -= gHalf.y * gScreen.xy;   // (a half-resolution pixel's centre is a texel border: the depth reads would flip)
+    float z = raw_depth(uv);
+    if (z >= 0.99999) return 1;                              // nothing drawn here (sky)
+    float3 p = position(uv, z);
+    float fade = saturate((gAoParam2.x - p.z) / max(gAoParam2.x - gAoParam.w, 1.0));
+    if (fade <= 0) return 1;
+
+    float3 n = normal_at(uv, p);
+    float3 v = normalize(-p);
+
+    float radius = gAoParam.x;
+    float2 r_uv = radius * 0.5 * abs(gProj.xy) / p.z;        // the radius on screen at this distance
+    float k = min(1.0, gAoParam2.y / max(r_uv.x, r_uv.y));   // near the camera the disk would cover the screen
+    r_uv *= k;
+    radius *= k;
+    // samples fade out from 38 % of the radius to the radius
+    float fall_mul = -1.0 / (0.615 * radius), fall_add = (1.0 - 0.615) / 0.615 + 1.0;
+
+    float2 cell = fmod(vpos, 4.0);
+    float noise_slice = frac((cell.x * 4.0 + cell.y) / 16.0 + gAoParam2.w * 0.618034);
+    float noise_step = frac((cell.y * 4.0 + cell.x) / 16.0 * 7.0 + gAoParam2.w * 0.7548777 + 0.5 / 16.0);
+    float min_step = 1.3 * max(gScreen.x, gScreen.y) * gHalf.x;   // past the pixel's own texel
+
+    float vis = 0;
+    [loop] for (int s = 0; s < kSlices; ++s) {
+        float phi = (s + noise_slice) * (3.14159265 / kSlices);
+        float2 omega = float2(cos(phi), sin(phi));
+        float3 dir = float3(omega, 0);                       // camera space (x right, y up)
+        float2 off_uv = omega * float2(1, -1) * r_uv;         // the same on screen (v down)
+        float3 ortho = dir - dot(dir, v) * v;
+        float3 axis = normalize(cross(ortho, v));
+        float3 pn = n - axis * dot(n, axis);
+        float pn_len = length(pn);
+        float cos_n = saturate(dot(pn, v) / max(pn_len, 1e-4));
+        float sign_n = dot(ortho, pn) >= 0 ? 1.0 : -1.0;
+        float nang = sign_n * fast_acos(cos_n);
+        float low0 = cos(nang + 1.5707963), low1 = cos(nang - 1.5707963);
+        float hc0 = low0, hc1 = low1;
+        [unroll] for (int i = 0; i < kSteps; ++i) {
+            float t = (i + noise_step) / kSteps;
+            t = t * t;
+            float2 o = off_uv * t;
+            o += normalize(off_uv + 1e-6) * min_step;
+            float2 t0 = uv + o, t1 = uv - o;
+            float3 d0 = position_at(t0) - p, d1 = position_at(t1) - p;
+            float l0 = length(d0), l1 = length(d1);
+            float c0 = dot(d0 / max(l0, 1e-3), v), c1 = dot(d1 / max(l1, 1e-3), v);
+            float w0 = saturate(l0 * fall_mul + fall_add), w1 = saturate(l1 * fall_mul + fall_add);
+            if (any(t0 != saturate(t0))) w0 = 0;              // off screen: no occluder
+            if (any(t1 != saturate(t1))) w1 = 0;
+            hc0 = max(hc0, lerp(low0, c0, w0));
+            hc1 = max(hc1, lerp(low1, c1, w1));
+        }
+        float h0 = -fast_acos(hc1), h1 = fast_acos(hc0);
+        h0 = nang + clamp(h0 - nang, -1.5707963, 1.5707963);
+        h1 = nang + clamp(h1 - nang, -1.5707963, 1.5707963);
+        float sn = sin(nang);
+        float a0 = (cos_n + 2.0 * h0 * sn - cos(2.0 * h0 - nang)) * 0.25;
+        float a1 = (cos_n + 2.0 * h1 * sn - cos(2.0 * h1 - nang)) * 0.25;
+        vis += lerp(pn_len, 1.0, 0.05) * (a0 + a1);
+    }
+    vis = saturate(vis / kSlices);
+    float ao = pow(vis, max(gAoParam.y, 0.0) * 0.5);
+    ao = lerp(1, ao, fade);
+    return float4(ao, ao, ao, 1);
+}
+
+)hlsl" R"hlsl(// ---- the depth pyramid (screen-space reflections' Hi-Z trace; built at the main scene's first solid tag) ----
+// R32F, linear distance ahead (cm), every level the nearest of the 2 x 2 texels under it (the third row / column too at an
+// odd edge). Level 0 from the packed depth (gDepth, s0); the others from the level above it, bound at s0 (point, mips).
+float4 gHiz : register(c170);   // x the source level, y / z its size in texels
+
+float4 ps_linz(float2 uv : TEXCOORD0) : COLOR0 {
+    float z = raw_depth(uv);
+    return float4(z >= 0.99999 ? 1e9 : distance_of(z), 0, 0, 1);
+}
+
+float4 ps_hiz(float2 uv : TEXCOORD0, float2 vpos : VPOS) : COLOR0 {
+    float2 src = floor(vpos) * 2.0;
+    float2 inv = 1.0 / gHiz.yz;
+    float2 last = gHiz.yz - 1.0;
+    bool wide = src.x + 2.0 == last.x, tall = src.y + 2.0 == last.y;   // an odd size: this texel takes the edge too
+    float m = 1e10;
+    [unroll] for (int y = 0; y < 3; ++y) {
+        [unroll] for (int x = 0; x < 3; ++x) {
+            if ((x < 2 || wide) && (y < 2 || tall))
+                m = min(m, tex2Dlod(gDepth, float4((src + float2(x, y) + 0.5) * inv, 0, gHiz.x)).r);
+        }
+    }
+    return float4(m, 0, 0, 1);
+}
 float4 ps_blur(float2 uv : TEXCOORD0) : COLOR0 {
     float dc = distance_of(raw_depth(uv));
     if (gAoParam2.z > 1.5) { float g = frac(dc / 1000.0); return float4(g, g, g, 1); }   // depth: bands every 10 m
@@ -508,6 +614,87 @@ float4 ps_gi(float2 uv : TEXCOORD0, float2 vpos : VPOS) : COLOR0 {
         sum += L * c * saturate(1.0 - dd / (radius * radius));
     }
     return float4(sum * (2.0 / 12.0), 1.0);
+}
+
+)hlsl" R"hlsl(// SSGI with a visibility bitmask (Therrien, Levesque, Gilet 2023): GTAO's slices, but each sample is a surface of
+// kGiThick cm (from its depth back), covering an arc of the slice; the slice's half circle is 16 sectors (four float4 masks:
+// ps_3_0 has no integer bits), and a sample adds its light (last frame's picture at that world point) only through sectors
+// nothing nearer covered yet, each weighted by its cosine to the normal x |sin| (the slice measure). Normalised so a fully
+// covered hemisphere of radiance L gives L, as ps_gi. Out: rgb linear.
+static const int kGiSlices = 2;
+static const int kGiSteps = 8;
+static const float kGiThick = 30.0;
+static const float4 kSec0 = float4(-1.4726216, -1.2762720, -1.0799225, -0.8835729);   // sector centres: -pi/2 + (k + .5) pi / 16
+static const float4 kSec1 = float4(-0.6872234, -0.4908739, -0.2945243, -0.0981748);
+static const float4 kSec2 = float4(0.0981748, 0.2945243, 0.4908739, 0.6872234);
+static const float4 kSec3 = float4(0.8835729, 1.0799225, 1.2762720, 1.4726216);
+
+float4 ps_ssgi(float2 uv : TEXCOORD0, float2 vpos : VPOS) : COLOR0 {
+    uv -= gHalf.y * gScreen.xy;
+    float z = raw_depth(uv);
+    if (z >= 0.99999) return 0;
+    float3 p = position(uv, z);
+    float3 n = normal_at(uv, p);
+    float3 v = normalize(-p);
+    float radius = gGi.x;
+    float2 r_uv = radius * 0.5 * abs(gProj.xy) / p.z;
+    float k = min(1.0, 0.25 / max(r_uv.x, r_uv.y));          // near the camera the disc would cover the screen
+    r_uv *= k;
+    radius *= k;
+    float noise = ign(vpos);
+    float noise_slice = frac(noise + gGi.w * 0.618034);
+    float noise_step = frac(noise * 7.0 + gGi.w * 0.7548777);
+    float min_step = 1.3 * max(gScreen.x, gScreen.y) * gHalf.x;
+    float3 sum = 0;
+    [loop] for (int s = 0; s < kGiSlices; ++s) {
+        float phi = (s + noise_slice) * (3.14159265 / kGiSlices);
+        float2 omega = float2(cos(phi), sin(phi));
+        float3 dir = float3(omega, 0);
+        float2 off_uv = omega * float2(1, -1) * r_uv;
+        float3 ortho = dir - dot(dir, v) * v;
+        float3 axis = normalize(cross(ortho, v));
+        float3 pn = n - axis * dot(n, axis);
+        float pn_len = length(pn);
+        float nang = (dot(ortho, pn) >= 0 ? 1.0 : -1.0) * fast_acos(saturate(dot(pn, v) / max(pn_len, 1e-4)));
+        // each side covers its own half of the slice: angles 0 .. pi/2 from the view direction toward it, 8 sectors
+        // (kSec2, kSec3); weight = cos to the normal (the normal's angle mirrored for the minus side) x sin (slice measure)
+        float wsum = dot(max(0, cos(kSec2 - nang)) * sin(kSec2) + max(0, cos(kSec3 - nang)) * sin(kSec3), 1.0) +
+                     dot(max(0, cos(kSec2 + nang)) * sin(kSec2) + max(0, cos(kSec3 + nang)) * sin(kSec3), 1.0);
+        if (wsum < 1e-4) continue;
+        float3 slice = 0;
+        [loop] for (int side = 0; side < 2; ++side) {
+            float sgn = side == 0 ? 1.0 : -1.0;
+            float4 wa = max(0, cos(kSec2 - sgn * nang)) * sin(kSec2), wb = max(0, cos(kSec3 - sgn * nang)) * sin(kSec3);
+            float4 ma = 0, mb = 0;
+            [loop] for (int i = 0; i < kGiSteps; ++i) {
+                float t = (i + noise_step) / kGiSteps;
+                t = t * t;
+                float2 o = off_uv * t + normalize(off_uv + 1e-6) * min_step;
+                float2 tq = uv + sgn * o;
+                if (any(tq != saturate(tq))) break;
+                float zt = raw_depth(tq);
+                if (zt >= 0.99999) continue;                  // the sky: the game's own ambient covers it
+                float3 q = position(tq, zt);
+                float3 dq = q - p;
+                float len = length(dq);
+                if (len > radius || len < 1e-3) continue;
+                float3 qb = q * (1.0 + kGiThick / length(q));  // its back: kGiThick further along its view ray
+                float af = fast_acos(clamp(dot(dq / len, v), -1.0, 1.0));
+                float ab = fast_acos(clamp(dot(normalize(qb - p), v), -1.0, 1.0));
+                float lo = min(af, ab), hi = max(af, ab);
+                float4 oa = step(lo, kSec2) * step(kSec2, hi), ob = step(lo, kSec3) * step(kSec3, hi);
+                float got = dot(oa * (1 - ma), wa) + dot(ob * (1 - mb), wb);
+                ma = max(ma, oa);
+                mb = max(mb, ob);
+                if (got <= 0) continue;
+                float2 puv = gi_uv_then(world_at(tq, zt));
+                if (any(puv != saturate(puv))) continue;
+                slice += scene_lin(tex2Dlod(gPrevScene, float4(puv, 0, 1.0)).rgb) * got;
+            }
+        }
+        sum += slice / wsum;
+    }
+    return float4(sum / kGiSlices, 1.0);
 }
 
 // the gathered light blended with last frame's result at the same world point (as ps_temporal); out: rgb, a distance (cm)

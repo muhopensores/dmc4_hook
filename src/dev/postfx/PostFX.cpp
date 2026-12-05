@@ -5,6 +5,7 @@
 #include "Tags.hpp"
 #include "TexFilter.hpp"
 #include "Remix.hpp"
+#include "WaterSSR.hpp"
 #include "../shadows/Shadows.hpp"
 #include "../../ModFramework.hpp"
 #include "../shader_file.hpp"
@@ -71,6 +72,7 @@ std::vector<uint8_t>   g_code_ao, g_code_blur, g_code_outline, g_code_contact, g
 std::vector<uint8_t>   g_code_temporal, g_code_apply;   // guarded by g_mutex
 std::vector<uint8_t>   g_code_echo_update, g_code_echo_apply;   // guarded by g_mutex
 std::vector<uint8_t>   g_code_gi, g_code_gi_temporal, g_code_gi_apply;   // guarded by g_mutex
+std::vector<uint8_t>   g_code_linz, g_code_hiz;                           // the depth pyramid's passes (g_mutex)
 std::string            g_error;                  // guarded by g_mutex
 int                    g_code_generation = 0;    // guarded by g_mutex: bumped by each finished compile
 bool                   g_from_file = false;      // guarded by g_mutex
@@ -120,16 +122,19 @@ void start_compile() {
         bool from_file = false;
         const std::string src = read_source(from_file);
         std::vector<uint8_t> ao, blur, outline, contact, fxaa, highlight, temporal, apply, echo_update, echo_apply;
-        std::vector<uint8_t> gi, gi_temporal, gi_apply;
+        std::vector<uint8_t> gi, gi_temporal, gi_apply, linz, hiz;
         std::string error;
-        const bool ok = compile_one(fn, src, "ps_ao", ao, error) && compile_one(fn, src, "ps_blur", blur, error) &&
+        // GTAO; the test switch DMC4_AO_OLD=1 compiles the 16-sample disc AO it replaced (2026-12-03), for A / B shots
+        const char* ao_entry = test_switch("DMC4_AO_OLD") ? "ps_ao" : "ps_gtao";
+        const bool ok = compile_one(fn, src, ao_entry, ao, error) && compile_one(fn, src, "ps_blur", blur, error) &&
                         compile_one(fn, src, "ps_outline", outline, error) && compile_one(fn, src, "ps_contact", contact, error) &&
                         compile_one(fn, src, "ps_fxaa", fxaa, error) && compile_one(fn, src, "ps_highlight", highlight, error) &&
                         compile_one(fn, src, "ps_temporal", temporal, error) && compile_one(fn, src, "ps_apply", apply, error) &&
                         compile_one(fn, src, "ps_echo_update", echo_update, error) &&
-                        compile_one(fn, src, "ps_echo_apply", echo_apply, error) && compile_one(fn, src, "ps_gi", gi, error) &&
+                        compile_one(fn, src, "ps_echo_apply", echo_apply, error) && compile_one(fn, src, test_switch("DMC4_GI_OLD") ? "ps_gi" : "ps_ssgi", gi, error) &&
                         compile_one(fn, src, "ps_gi_temporal", gi_temporal, error) &&
-                        compile_one(fn, src, "ps_gi_apply", gi_apply, error);
+                        compile_one(fn, src, "ps_gi_apply", gi_apply, error) && compile_one(fn, src, "ps_linz", linz, error) &&
+                        compile_one(fn, src, "ps_hiz", hiz, error);
         {
             std::lock_guard lock(g_mutex);
             g_from_file = from_file;
@@ -148,6 +153,8 @@ void start_compile() {
                 g_code_gi = std::move(gi);
                 g_code_gi_temporal = std::move(gi_temporal);
                 g_code_gi_apply = std::move(gi_apply);
+                g_code_linz = std::move(linz);
+                g_code_hiz = std::move(hiz);
                 ++g_code_generation;
             }
         }
@@ -171,6 +178,17 @@ IDirect3DPixelShader9* g_ps_echo_apply = nullptr;
 IDirect3DPixelShader9* g_ps_gi = nullptr;
 IDirect3DPixelShader9* g_ps_gi_temporal = nullptr;
 IDirect3DPixelShader9* g_ps_gi_apply = nullptr;
+IDirect3DPixelShader9* g_ps_linz = nullptr;
+IDirect3DPixelShader9* g_ps_hiz = nullptr;
+// the depth pyramid (R32F linear distance, nearest per 2 x 2, all levels) the reflections trace; each level above 0 is drawn
+// into a scratch target of its size and copied in (a texture can't be read and drawn into at once)
+IDirect3DTexture9*     g_pyr = nullptr;
+std::vector<IDirect3DTexture9*> g_pyr_scratch;   // [level], 0 unused
+IDirect3DStateBlock9*  g_pyr_state = nullptr;
+UINT                   g_pyr_w = 0, g_pyr_h = 0;
+int                    g_pyr_levels = 0;
+bool                   g_pyr_valid = false;      // built this frame (the main scene's first solid tag)
+int                    g_ssr_old = -1;           // test switch DMC4_SSR_OLD: the 20-step march on the packed depth
 // the streak: two echo targets in turn (r strength, g distance, b hue), last frame's view-projection
 IDirect3DTexture9*     g_echo[2] = {};          // D3DPOOL_DEFAULT A16B16G16R16F
 IDirect3DTexture9*     g_echo_joints = nullptr; // the players' joints, 24 x 4 A32B32G32R32F, dynamic (the shaders' s4)
@@ -426,6 +444,13 @@ void release_device_objects() {
     release(g_pick_sys);
     release(g_state);
     g_ao_w = g_ao_h = 0;
+    release(g_pyr);
+    for (IDirect3DTexture9*& t : g_pyr_scratch) release(t);
+    g_pyr_scratch.clear();
+    release(g_pyr_state);
+    g_pyr_w = g_pyr_h = 0;
+    g_pyr_levels = 0;
+    g_pyr_valid = false;
 }
 
 struct PsSlot {
@@ -437,7 +462,7 @@ const PsSlot kPs[] = {
     { &g_ps_contact, &g_code_contact }, { &g_ps_fxaa, &g_code_fxaa }, { &g_ps_highlight, &g_code_highlight },
     { &g_ps_temporal, &g_code_temporal }, { &g_ps_apply, &g_code_apply }, { &g_ps_echo_update, &g_code_echo_update },
     { &g_ps_echo_apply, &g_code_echo_apply }, { &g_ps_gi, &g_code_gi }, { &g_ps_gi_temporal, &g_code_gi_temporal },
-    { &g_ps_gi_apply, &g_code_gi_apply },
+    { &g_ps_gi_apply, &g_code_gi_apply }, { &g_ps_linz, &g_code_linz }, { &g_ps_hiz, &g_code_hiz },
 };
 
 bool ensure_shaders(IDirect3DDevice9* dev) {
@@ -593,6 +618,111 @@ struct Vertex {
 };
 
 // one triangle over the whole target (pixel centres on texel centres: D3D9's half-pixel offset)
+void draw_fullscreen(IDirect3DDevice9* dev, UINT w, UINT h);
+void set_point_clamp(IDirect3DDevice9* dev, DWORD stage, IDirect3DTexture9* tex);
+
+bool ensure_pyramid(IDirect3DDevice9* dev, UINT w, UINT h) {
+    if (g_pyr && g_pyr_w == w && g_pyr_h == h) return true;
+    release(g_pyr);
+    for (IDirect3DTexture9*& t : g_pyr_scratch) release(t);
+    g_pyr_scratch.clear();
+    g_pyr_valid = false;
+    if (FAILED(dev->CreateTexture(w, h, 0, D3DUSAGE_RENDERTARGET, D3DFMT_R32F, D3DPOOL_DEFAULT, &g_pyr, nullptr))) return false;
+    g_pyr_levels = static_cast<int>(g_pyr->GetLevelCount());
+    g_pyr_scratch.assign(g_pyr_levels, nullptr);
+    for (int l = 1; l < g_pyr_levels; ++l) {
+        D3DSURFACE_DESC d;
+        if (FAILED(g_pyr->GetLevelDesc(l, &d)) ||
+            FAILED(dev->CreateTexture(d.Width, d.Height, 1, D3DUSAGE_RENDERTARGET, D3DFMT_R32F, D3DPOOL_DEFAULT, &g_pyr_scratch[l], nullptr))) {
+            release(g_pyr);
+            for (IDirect3DTexture9*& t : g_pyr_scratch) release(t);
+            g_pyr_scratch.clear();
+            return false;
+        }
+    }
+    g_pyr_w = w;
+    g_pyr_h = h;
+    return true;
+}
+
+// The depth pyramid, at the main scene's first solid tag (the depth pass is done; the materials that trace draw after).
+// Inside sRender::dispatchCommands: the device's state is captured and put back (render target and depth surface by hand),
+// so the game's parameter cache stays right.
+void build_pyramid(IDirect3DDevice9* dev) {
+    g_pyr_valid = false;
+    const uintptr_t render = *reinterpret_cast<uintptr_t*>(kRenderInstance);
+    const uintptr_t camera = *reinterpret_cast<uintptr_t*>(kCameraInstance);
+    const uintptr_t depth_obj = render ? at<uintptr_t>(render, kDepthTexture) : 0;
+    IDirect3DTexture9* depth = depth_obj ? at<IDirect3DTexture9*>(depth_obj, kTexD3D) : nullptr;
+    if (!depth || !camera || !ensure_shaders(dev) || !g_ps_linz || !g_ps_hiz) return;
+    D3DSURFACE_DESC desc;
+    if (FAILED(depth->GetLevelDesc(0, &desc)) || !ensure_pyramid(dev, desc.Width, desc.Height)) return;
+    if (!g_pyr_state && FAILED(dev->CreateStateBlock(D3DSBT_ALL, &g_pyr_state))) return;
+    const MtMatrix& proj = reinterpret_cast<const sCamera*>(camera)->viewports[0].mProjMat;
+    const float c0[4] = { proj.m1.x, proj.m2.y, proj.m3.z, proj.m4.z };
+    const float c1[4] = { proj.m3.w, 0.0f, 0.0f, 0.0f };
+    if (c0[3] == 0.0f) return;
+    g_pyr_state->Capture();
+    IDirect3DSurface9* rt = nullptr;
+    IDirect3DSurface9* ds = nullptr;
+    dev->GetRenderTarget(0, &rt);
+    dev->GetDepthStencilSurface(&ds);
+    dev->SetDepthStencilSurface(nullptr);
+    dev->SetVertexShader(nullptr);
+    dev->SetFVF(D3DFVF_XYZRHW | D3DFVF_TEX1);
+    dev->SetRenderState(D3DRS_ZENABLE, FALSE);
+    dev->SetRenderState(D3DRS_ZWRITEENABLE, FALSE);
+    dev->SetRenderState(D3DRS_STENCILENABLE, FALSE);
+    dev->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
+    dev->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
+    dev->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
+    dev->SetRenderState(D3DRS_SCISSORTESTENABLE, FALSE);
+    dev->SetRenderState(D3DRS_SRGBWRITEENABLE, FALSE);
+    dev->SetRenderState(D3DRS_FOGENABLE, FALSE);
+    dev->SetRenderState(D3DRS_CLIPPLANEENABLE, 0);
+    dev->SetRenderState(D3DRS_COLORWRITEENABLE, 0xF);
+    dev->SetPixelShaderConstantF(0, c0, 1);
+    dev->SetPixelShaderConstantF(1, c1, 1);
+    // level 0: linear distance from the packed depth
+    IDirect3DSurface9* s = nullptr;
+    bool ok = SUCCEEDED(g_pyr->GetSurfaceLevel(0, &s));
+    if (ok) {
+        dev->SetRenderTarget(0, s);
+        release(s);
+        set_point_clamp(dev, 0, depth);
+        dev->SetPixelShader(g_ps_linz);
+        draw_fullscreen(dev, desc.Width, desc.Height);
+        // the levels above: the nearest of each 2 x 2 of the level below, into a scratch target, copied in
+        dev->SetTexture(0, g_pyr);
+        dev->SetSamplerState(0, D3DSAMP_MIPFILTER, D3DTEXF_POINT);
+        dev->SetSamplerState(0, D3DSAMP_MAXMIPLEVEL, 0);
+        dev->SetPixelShader(g_ps_hiz);
+        for (int l = 1; l < g_pyr_levels && ok; ++l) {
+            D3DSURFACE_DESC src, dst;
+            IDirect3DSurface9* scratch = nullptr;
+            IDirect3DSurface9* level = nullptr;
+            ok = SUCCEEDED(g_pyr->GetLevelDesc(l - 1, &src)) && SUCCEEDED(g_pyr->GetLevelDesc(l, &dst)) &&
+                 SUCCEEDED(g_pyr_scratch[l]->GetSurfaceLevel(0, &scratch)) && SUCCEEDED(g_pyr->GetSurfaceLevel(l, &level));
+            if (ok) {
+                const float c170[4] = { static_cast<float>(l - 1), static_cast<float>(src.Width), static_cast<float>(src.Height), 0.0f };
+                dev->SetPixelShaderConstantF(170, c170, 1);
+                dev->SetRenderTarget(0, scratch);
+                draw_fullscreen(dev, dst.Width, dst.Height);
+                ok = SUCCEEDED(dev->StretchRect(scratch, nullptr, level, nullptr, D3DTEXF_NONE));
+            }
+            release(scratch);
+            release(level);
+        }
+        dev->SetTexture(0, nullptr);
+    }
+    dev->SetRenderTarget(0, rt);
+    dev->SetDepthStencilSurface(ds);
+    release(rt);
+    release(ds);
+    g_pyr_state->Apply();
+    g_pyr_valid = ok;
+}
+
 void draw_fullscreen(IDirect3DDevice9* dev, UINT w, UINT h) {
     const float fw = static_cast<float>(w), fh = static_cast<float>(h);
     const Vertex v[3] = {
@@ -1321,6 +1451,9 @@ int __stdcall on_tag(const uint32_t* list, uint32_t index, uint32_t count) {
         if (solid_range && !g_solid_seen) {
             g_solid_seen = true;
             g_ssr_window = true;
+            if (g_ssr_old < 0) g_ssr_old = test_switch("DMC4_SSR_OLD") ? 1 : 0;
+            g_pyr_valid = false;
+            if (settings.ssr && !g_ssr_old) build_pyramid(dev);
             g_vp_fresh = g_vp_final = false;
             if (const uintptr_t camera = *reinterpret_cast<uintptr_t*>(kCameraInstance)) {
                 const MtMatrix& P = reinterpret_cast<const sCamera*>(camera)->viewports[0].mProjMat;
@@ -1495,6 +1628,7 @@ std::optional<std::string> PostFX::on_initialize() {
         spdlog::error("PostFX: failed to hook uModel::frustumCullAndLOD (0x9EDBB0)");
     cel::init();
     tags::init();
+    water_ssr::init();
     return Mod::on_initialize();
 }
 
@@ -1513,6 +1647,7 @@ void PostFX::on_frame(fmilliseconds& dt) {
     }
     cel::update();
     tex_filter::update();
+    water_ssr::update(settings.ssr && !remix::settings.on);
     tags::enabled = true;   // object IDs are cheap (a lookup per depth-pass command): always on, for pick
     tags::update();
 }
@@ -1617,8 +1752,18 @@ void post_fx::ssr::on_bind(IDirect3DDevice9* dev) {
         const uintptr_t render = *reinterpret_cast<uintptr_t*>(kRenderInstance);
         const uintptr_t depth_obj = render ? at<uintptr_t>(render, kDepthTexture) : 0;
         IDirect3DTexture9* depth = depth_obj ? at<IDirect3DTexture9*>(depth_obj, kTexD3D) : nullptr;
-        if (depth && g_proj3[1] != 0.0f) {
-            set_point_clamp(dev, 11, depth);
+        const bool pyramid = !g_ssr_old && g_pyr_valid && g_pyr;
+        if (depth && g_proj3[1] != 0.0f && (pyramid || g_ssr_old > 0)) {
+            if (pyramid) {
+                set_point_clamp(dev, 11, g_pyr);
+                dev->SetSamplerState(11, D3DSAMP_MIPFILTER, D3DTEXF_POINT);
+                dev->SetSamplerState(11, D3DSAMP_MAXMIPLEVEL, 0);
+            } else {
+                set_point_clamp(dev, 11, depth);
+            }
+            const float c189[4] = { static_cast<float>(g_pyr_w), static_cast<float>(g_pyr_h),
+                                    static_cast<float>((std::max)(g_pyr_levels - 1, 0)), pyramid ? 1.0f : 0.0f };
+            dev->SetPixelShaderConstantF(189, c189, 1);
             set_linear_clamp(dev, 12, g_prev_scene, g_prev_levels > 1);
             dev->SetPixelShaderConstantF(190, g_solid_vp, 4);
             dev->SetPixelShaderConstantF(194, g_prev_scene_vp, 4);
@@ -1645,6 +1790,11 @@ static void draw_gi_gui() {
         ImGui::SliderFloat(_("Strength"), &settings.ssr_strength, 0.0f, 1.0f, "%.2f");
         ImGui::SameLine();
         Mod::help_marker(_("How much a found reflection replaces the material's usual one."));
+        const water_ssr::Status ws = water_ssr::status();
+        if (!ws.found) ImGui::TextDisabled(_("Water: %s"), ws.waiting.c_str());
+        else ImGui::TextDisabled(_("Water: %d of %d surface shaders reflect the scene%s%s"), ws.replaced, ws.targets,
+                                 ws.compiling ? ", compiling..." : "", ws.from_file ? " (from nativePC)" : "");
+        if (ws.failed) ImGui::TextColored(ImVec4(1.0f, 0.6f, 0.3f, 1.0f), _("Water: %d failed: %s"), ws.failed, ws.error.c_str());
         ImGui::PopID();
         ImGui::Unindent(Mod::lineIndent);
     }

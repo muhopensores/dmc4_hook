@@ -731,12 +731,15 @@ float4 gSsrVP[4]     : register(c190);  // this frame's view-projection (rows: c
 float4 gSsrPrevVP[4] : register(c194);  // the one last frame's picture (s12) was drawn with
 float4 gSsr          : register(c198);  // x 1 = on (main scene, picture ready), y strength, z thickness (cm), w reach (cm)
 float4 gSsrProj      : register(c199);  // P22, P32, P23 of the projection (the depth's decode), the picture's last mip
-sampler2D gSsrDepth  : register(s11);   // the frame's depth texture (clip z packed in A, R, G), point
+sampler2D gSsrDepth  : register(s11);   // the depth pyramid (gSsrPyr.w 1: linear distance, mips) or the frame's depth texture
+                                        // (clip z packed in A, R, G), point
+float4 gSsrPyr       : register(c189);  // the pyramid: width, height (level 0), last level, 1 = s11 is it (Hi-Z trace)
 sampler2D gSsrScene  : register(s12);   // last frame's picture before the tone map, effects included (linear, mips)
 
 // distance ahead at uv (huge where nothing was drawn)
 float ssr_depth(float2 uv) {
     const float4 t = tex2Dlod(gSsrDepth, float4(uv, 0, 0));
+    if (gSsrPyr.w > 0.5) return t.r;
     const float z = dot(t.rga, float3(0.00389099144, 1.51991853e-005, 0.99609381));
     return z >= 0.99999 ? 1e9 : abs(gSsrProj.y / (z * gSsrProj.z - gSsrProj.x));
 }
@@ -750,6 +753,52 @@ float2 ssr_uv(float4 c) { return float2(c.x / c.w * 0.5 + 0.5, 0.5 - c.y / c.w *
 // that world point, blurrier with roughness), a how sure (0 = not found: the probe / SH reflection stays). The ray is
 // marched on screen in 20 steps that grow along it (perspective-correct depth), a step that ends up behind the depth by
 // less than the thickness is a hit, refined by halving 4 times.
+// Hi-Z (DMC4_SSR_OLD off, gSsrPyr.w = 1): s11 is the depth pyramid (linear distance, nearest per cell; PostFX builds it).
+// The ray (screen uv and 1 / distance, both linear in the screen fraction t) walks cell by cell: past a cell it's in front
+// of everything in, a level up; where it may reach the cell's nearest surface, a level down (moved to where it does);
+// at level 0 a hit when it's no further behind that surface than the thickness.
+float ssr_cell(float2 cell, float level, float2 size) {
+    return tex2Dlod(gSsrDepth, float4((cell + 0.5) / size, 0, level)).r;
+}
+float ssr_hiz(float2 uv0, float2 uv1, float iw0, float iw1, float noise, float bias) {
+    const float2 duv = uv1 - uv0;
+    const float2 full = gSsrPyr.xy;
+    const float len_px = length(duv * full);
+    if (len_px < 2.0) return -1.0;
+    // where the ray leaves the screen
+    const float2 dsafe = float2(abs(duv.x) < 1e-7 ? 1e-7 : duv.x, abs(duv.y) < 1e-7 ? 1e-7 : duv.y);
+    const float2 tedge = (step(0.0, duv) - uv0) / dsafe;
+    const float tmax = min(1.0, min(abs(duv.x) < 1e-7 ? 1.0 : tedge.x, abs(duv.y) < 1e-7 ? 1.0 : tedge.y));
+    const float2 ahead = step(0.0, duv);
+    const float eps = 0.02 / len_px;
+    float t = (1.5 + noise) / len_px;
+    float level = 0.0;
+    [loop] for (int i = 0; i < 48; ++i) {
+        if (t >= tmax) break;
+        const float2 size = max(floor(full / exp2(level)), 1.0);
+        const float2 uv = uv0 + duv * t;
+        const float2 cell = floor(uv * size);
+        const float2 tb = ((cell + ahead) / size - uv0) / dsafe;
+        const float t_exit = min(min(abs(duv.x) < 1e-7 ? 1e9 : tb.x, abs(duv.y) < 1e-7 ? 1e9 : tb.y), tmax);
+        const float zc = ssr_cell(cell, level, size);
+        const float da = 1.0 / lerp(iw0, iw1, t), db = 1.0 / lerp(iw0, iw1, t_exit);
+        const float near = min(da, db), far = max(da, db);
+        const float front = zc + bias;                // nearer than this = in front (the surface itself included)
+        if (far < front) {                            // in front of everything in this cell all the way through it
+            t = t_exit + eps;
+            level = min(level + 1.0, gSsrPyr.z);
+        } else if (level > 0.0) {                     // it may go behind here: closer look, from where it does
+            const float tc = (1.0 / front - iw0) / (iw1 - iw0 + 1e-12);
+            if (tc > t && tc < t_exit) t = tc;
+            level -= 1.0;
+        } else if (near <= zc + gSsr.z + zc * 0.02) {
+            return t;                                 // behind the surface by less than the thickness: a hit
+        } else {
+            t = t_exit + eps;                         // far behind a thin thing: go on past it
+        }
+    }
+    return -1.0;
+}
 float4 ssr_trace(float3 wpos, float3 R, float rough, float noise, float ofs) {
     if (gSsr.x < 0.5 || rough > 0.75) return 0;
     const float4 c0 = ssr_clip(wpos, gSsrVP[0], gSsrVP[1], gSsrVP[2], gSsrVP[3]);
@@ -765,6 +814,11 @@ float4 ssr_trace(float3 wpos, float3 R, float rough, float noise, float ofs) {
     const float iw0 = 1.0 / c0.w, iw1 = 1.0 / c1.w;
     const float bias = 1.0 + c0.w * 0.003;              // off the surface itself: depth precision
     float before = 0.0, hit = -1.0;
+    float b = -1.0;
+    if (gSsrPyr.w > 0.5) {
+        b = ssr_hiz(uv0, uv1, iw0, iw1, noise, bias);
+        if (b < 0.0) return 0;
+    } else {
     // 20 steps for sharp reflections, down to 10 for rough ones (read from a blurred mip: a near miss doesn't show)
     const float steps = floor(lerp(20.0, 10.0, saturate((rough - 0.3) / 0.3)));
     [loop] for (int k = 1; k <= 20; ++k) {
@@ -779,11 +833,13 @@ float4 ssr_trace(float3 wpos, float3 R, float rough, float noise, float ofs) {
         if (behind <= bias) before = t;
     }
     if (hit < 0.0) return 0;
-    float a = before, b = hit;
+    float a = before;
+    b = hit;
     [unroll] for (int r = 0; r < 4; ++r) {
         const float m = 0.5 * (a + b);
         const float d_ray = 1.0 / lerp(iw0, iw1, m);
         if (d_ray - ssr_depth(lerp(uv0, uv1, m)) > bias) b = m; else a = m;
+    }
     }
     // the world point there (screen fraction b -> ray fraction), seen with the camera of last frame's picture
     const float s = b * iw1 / lerp(iw0, iw1, b);
