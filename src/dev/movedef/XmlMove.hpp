@@ -170,6 +170,9 @@ struct Launch {                                         // <launch>: the ballist
     float speed = 0.0f, rise = 0.0f, gravity = 0.0f, max_fall = 30.0f, side_angle = 50.0f;
     bool keep_speed = false;                            // speed="keep": the horizontal move speed stays (mMoveVel, mAddSpd),
                                                         // vel.xz = 0, the jump direction = mRotate.mTarget (SE setJumpStat)
+    bool carry = false;                                 // speed="carry": keep_speed, but the jump direction stays the way he
+                                                        // was moving (a <drift angle="travel"> carries him on: inertia)
+    float carry_share = 1.0f;                           // carry="0.2": the share of the speed he keeps (with speed="carry")
     int face = 0;                                       // face="true" 1: turn toward forward / left / right (a back jump keeps
                                                         // facing, as Gerb's); "all" 2: back too; "false" 0
     Fx fx;
@@ -195,6 +198,7 @@ struct MoveRange {
     float speed = -1.0f;                                // < 0: keep mMoveVel
     float mul = 1.0f;
     bool target = false;                                // angle="target": mRotate.mTarget; "facing" (default): mRotate.mNow
+    bool travel = false;                                // angle="travel": mJump.moveAng, the way he is moving
     bool air = false;                                   // <drift>
 };
 

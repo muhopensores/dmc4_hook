@@ -1303,7 +1303,8 @@ void drive_moves(const xmlmove::Stage& st, PlayerState& s, uintptr_t pl) {
         float& speed = at<float>(pl, pl::mMoveVel);
         if (r.speed >= 0.0f) speed = r.speed;
         speed *= r.mul;
-        const float yaw = at<float>(pl, r.target ? 0x170C : 0x1710);   // mRotate.mTarget / mNow
+        const float yaw = r.travel ? at<float>(pl, pl::mJumpMoveAng)    // mJump.moveAng (the way he is moving)
+                                   : at<float>(pl, r.target ? 0x170C : 0x1710);   // mRotate.mTarget / mNow
         if (r.air) {
             calc_speed_xz(pl, yaw);
         } else {
@@ -1419,8 +1420,14 @@ void run_stage(Move& m, uintptr_t pl) {
         const float speed = sl && sl->speed >= 0.0f ? sl->speed : L.speed;
         const float rise  = sl && sl->has_rise ? sl->rise : L.rise;
         if (L.keep_speed) {                                       // SE: clearSpd, vel.y, setJumpStat (moveAng = mTarget)
+            const glm::vec3 had(vel.x, 0.0f, vel.z);
+            if (L.carry && glm::length(had) > at<float>(pl, pl::mMoveVel)) {   // moving by velocity: that becomes the speed
+                at<float>(pl, pl::mMoveVel) = glm::length(had);
+                at<float>(pl, pl::mJumpMoveAng) = yaw_of(had);
+            }
+            if (L.carry) at<float>(pl, pl::mMoveVel) *= L.carry_share;   // carry="0.2": keep that share
             vel.x = vel.z = 0.0f; vel.y = rise;
-            at<float>(pl, pl::mJumpMoveAng) = at<float>(pl, 0x170C);
+            if (!L.carry) at<float>(pl, pl::mJumpMoveAng) = at<float>(pl, 0x170C);   // carry: the direction stays
         } else {
             const glm::vec3 v = s.dir_vec * speed + glm::vec3(0.0f, rise, 0.0f);
             vel.x = v.x; vel.y = v.y; vel.z = v.z;

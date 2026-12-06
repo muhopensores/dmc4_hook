@@ -343,7 +343,9 @@ bool load(const char* path, File& out) {
             r.mul    = fnum(g.attribute("mul"), 1.0f);
             const char* an = g.attribute("angle").as_string("facing");
             r.target = ieq(an, "target");
-            if (!r.target && !ieq(an, "facing")) spdlog::warn("MoveDef: {}: <{} angle='{}'> unknown (facing, target); taken as facing", path, g.name(), an);
+            r.travel = ieq(an, "travel");
+            if (!r.target && !r.travel && !ieq(an, "facing"))
+                spdlog::warn("MoveDef: {}: <{} angle='{}'> unknown (facing, target, travel); taken as facing", path, g.name(), an);
             if (r.to <= r.from) { spdlog::warn("MoveDef: {}: <{}> needs from < to", path, g.name()); continue; }
             s.moves.push_back(r);
         }
@@ -522,7 +524,10 @@ bool load(const char* path, File& out) {
             L.present    = true;
             L.frame      = fnum(la.attribute("frame"), 0.0f);
             L.direction  = la.attribute("direction").as_string("stick");
-            L.keep_speed = ieq(la.attribute("speed").as_string(), "keep");
+            L.carry      = ieq(la.attribute("speed").as_string(), "carry");
+            L.carry_share = fnum(la.attribute("carry"), 1.0f);
+            if (L.carry_share < 0.0f) L.carry_share = 0.0f;
+            L.keep_speed = L.carry || ieq(la.attribute("speed").as_string(), "keep");
             L.speed      = L.keep_speed ? 0.0f : fnum(la.attribute("speed"), 0.0f);
             L.rise       = fnum(la.attribute("rise"), 0.0f);
             L.gravity    = fnum(la.attribute("gravity"), 0.0f);
