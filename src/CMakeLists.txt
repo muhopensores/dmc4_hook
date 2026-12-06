@@ -581,6 +581,8 @@ set(SDK_SRC
     sdk/BlownRate.cpp
     sdk/OwnObject.hpp
     sdk/OwnObject.cpp
+    sdk/Clones.hpp
+    sdk/Clones.cpp
     sdk/PlayerShells.hpp
     sdk/PlayerShells.cpp
     sdk/PlayerWeapons.hpp

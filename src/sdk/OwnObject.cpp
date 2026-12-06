@@ -220,6 +220,10 @@ constexpr uintptr_t kHead = 0x3270, kHair = 0x4340, kCoat = 0x52C0, kColl = 0xCF
 constexpr int kChains = 6;
 constexpr uintptr_t kChainBase = 0x1220, kChainStride = 0x11D0;   // in the coat: cloth controllers (chain = ctrl + 0x30)
 
+constexpr uintptr_t kForms = 0xD400;
+constexpr int kFormCount = 3;                      // 0 = human, 1 / 2 = <dt form=>
+enum { kResBody, kResHead, kResCoat, kResCollision, kResChain0, kResCount = kResChain0 + 6 };
+
 struct State {
     uint32_t tag;          // 'OWNP' once constructed
     uint32_t built;        // setup ran (teardown releases what it made)
@@ -230,10 +234,34 @@ struct State {
     int32_t short_list[6];    // <weapons>: the change lists cWeaponCtrl reads (+0x1DAC / +0x1DB0): 4 short and 2 long
     int32_t long_list[4];     // weapons at most (the 0x50 bytes this block has), two -1s at the end
 };
-static_assert(kState + sizeof(State) <= kObjectSize, "the module's state must fit before the class's fields");
+static_assert(kState + sizeof(State) <= kForms, "the module's state must fit before the forms' block");
+
+// the Devil Trigger forms (set_form): the resources each form uses (form 0's body / head / coat are State::model; its
+// chains and their collision are kept here so a form change can put them back), the coat's joint maps, the per-form
+// face parts and hair, and what's shown now
+struct Forms {
+    uint32_t tag;                         // 'FRMS' once setup filled it
+    int32_t form;                         // shown now
+    uint8_t hide_hair, hide_coat, face_parts, has_tint;
+    uintptr_t res[kFormCount][kResCount];
+    uint8_t map[kFormCount][8];
+    uint8_t map_n[kFormCount];
+    uint8_t parts[kFormCount];            // parts a face on the head
+    uint8_t hair_off[kFormCount];
+    uint8_t present[kFormCount];
+    float tint[3];
+    // a clone (sdk/Clones): the player it copies, and where it goes on its first input tick (set before its setup ran)
+    uintptr_t clone_owner;
+    float clone_pos[3];
+    float clone_yaw;
+    uint8_t clone_place;
+};
+static_assert(kForms + sizeof(Forms) <= kObjectSize, "the forms' block must fit before the class's fields");
 
 template <typename T> T& at(uintptr_t p, uintptr_t off) { return *reinterpret_cast<T*>(p + off); }
 State& state(uintptr_t pl) { return at<State>(pl, kState); }
+Forms& forms(uintptr_t pl) { return at<Forms>(pl, kForms); }
+bool forms_ok(uintptr_t pl) { return pl && state(pl).tag == 'OWNP' && forms(pl).tag == 'FRMS'; }
 
 // DTIs (sResource::create's class)
 constexpr uintptr_t kDtiModel = 0xEADF48, kDtiMotionList = 0xEAE348, kDtiParam = 0xE578F8, kDtiShape = 0xE575F8,
@@ -330,6 +358,13 @@ void sub_model(uintptr_t pl, uintptr_t sub, uintptr_t rsrc, const int* src, int 
     }
     model_common(sub, pl, true);
 }
+// a sub-model's constraints pointed at the body's joints again (after the body's setModel freed the old ones)
+void rebind(uintptr_t pl, uintptr_t sub, const int* src, int n) {
+    if (!at<uintptr_t>(sub, 0x2E4)) return;   // no model
+    for (int k = 0; k < n; ++k) {
+        if (const uintptr_t bj = joint(pl, src[k])) at<uintptr_t>(sub + 0xEA0 + k * 0x70, 0x60) = bj + 0x50;
+    }
+}
 // Dante's joint maps (the player skeleton's joint numbers; a character file field when a character needs others)
 const int kHeadMap[5] = {2, 3, 4, 5, 9};
 const int kHairMap[2] = {3, 4};
@@ -357,7 +392,9 @@ uintptr_t g_uplayer[181];   // uPlayer's vtable as the game has it (slots 0-180)
 void __fastcall s_move_ex(uintptr_t pl, void*) {
     for (int i = 0; i < kChains; ++i) at<uint8_t>(coat_chain(pl, i), 0x30 + 0x19) = 1;
     ((void(__fastcall*)(uintptr_t, void*))g_uplayer[7])(pl, nullptr);
+    const bool hair = !(forms_ok(pl) && forms(pl).hide_hair);   // a hidden hair isn't updated (SE's DT)
     for (const uintptr_t off : {kHead, kHair, kCoat}) {
+        if (off == kHair && !hair) continue;
         call_vslot(pl + off, 13);   // updateLocalMatrix
         call_vslot(pl + off, 14);   // updateWorldMatrix (the coat's chains solve here)
     }
@@ -379,7 +416,9 @@ void __fastcall s_draw(uintptr_t pl, void*, uintptr_t ctx) {
     if (at<uint8_t>(pl, 0x12DC) != 1 || !ctx) return;
     const uintptr_t view = at<uintptr_t>(ctx, 0x2A90);
     const uint8_t mode = view ? at<uint8_t>(view, 0x1FC) : 0xFF;
+    const bool ok = forms_ok(pl);
     for (const uintptr_t off : {kHead, kHair, kCoat}) {
+        if (ok && ((off == kHair && forms(pl).hide_hair) || (off == kCoat && forms(pl).hide_coat))) continue;
         if (at<uint8_t>(pl + off, 6) & mode) call_vslot1(pl + off, 9, ctx);
     }
 }
@@ -390,7 +429,11 @@ void __fastcall s_kill(uintptr_t pl, void*) {
 }
 void __fastcall s_update_material(uintptr_t pl, void*) {
     ((void(__fastcall*)(uintptr_t, void*))g_uplayer[29])(pl, nullptr);
-    for (const uintptr_t off : {kHead, kHair, kCoat}) call_vslot(pl + off, 29);
+    const bool hair = !(forms_ok(pl) && forms(pl).hide_hair);
+    for (const uintptr_t off : {kHead, kHair, kCoat}) {
+        if (off == kHair && !hair) continue;
+        call_vslot(pl + off, 29);
+    }
 }
 // 30 main (Dante's 0x7B4A40): the chains off until moveEx; the button mapping a script-driven player needs (+0x1509 /
 // +0x150A); uPlayer::main; the face parts (setFacePartsDisp 0x7B83F0: edi = the player, the head at +0x33AC); the
@@ -443,6 +486,19 @@ void __fastcall s_main(uintptr_t pl, void*) {
         mov edi, pl
         call face
         popad
+    }
+    // a head with other than 5 parts a face (SE's DT heads: 4, setFacePartsDisp 0x4E5230): the face Dante's function
+    // showed (parts 5n..5n+4 of the first 29) as parts p.n..p.n+p-1; faces from 3 on show face 0, as SE's
+    if (forms_ok(pl) && forms(pl).face_parts && forms(pl).face_parts != 5) {
+        uint32_t& parts = at<uint32_t>(pl, kHead + 0x13C);
+        unsigned n = 0;
+        for (unsigned i = 0; i < 29; ++i)
+            if (parts & (1u << i)) { n = i / 5; break; }
+        if (n >= 3) n = 0;
+        const unsigned p = forms(pl).face_parts;
+        uint32_t mask = 0;
+        for (unsigned i = n * p; i < n * p + p && i < 29; ++i) mask |= 1u << i;
+        parts = (parts & ~0x1FFFFFFFu) | mask;
     }
     const uintptr_t coat = pl + kCoat;
     const uint32_t n = at<uint32_t>(coat, 0xE4C);
@@ -510,6 +566,9 @@ void fill_vtable(uintptr_t* t, bool dante) {
     // Dante's functions that touch only uPlayer members (Vibed/RE/own_player_class.md): what uPlayer lacks
     t[107] = 0x7B84F0;                                   // getPoseMoveSpd (lock-on walk)
     t[120] = 0x7E2AF0;                                   // getCommonSaveData (the active save block: unlocks)
+    // slot 85 isEnableDevilTrg stays uPlayer's "no": Dante's / Nero's 0x7E92D0 (getCommonSaveData into a 56-byte stack
+    // buffer through slot 120) broke the caller's frame on this object (Vergil's Trick Up stopped, 2026-12-06); a
+    // class with a Devil Trigger answers it itself
     t[125] = 0x7B2060; t[126] = 0x7E1980; t[127] = 0x7B2060;
     t[128] = 0x8ABBE0; t[129] = 0x7B2070; t[130] = 0x507A20;   // joint numbers 1 13 1 2 16 20
     t[131] = (uintptr_t)&s_ankle_offset;
@@ -543,6 +602,7 @@ void construct(uintptr_t pl, bool dante) {
     State& s = state(pl);
     s = State{};
     s.tag = 'OWNP';
+    forms(pl) = Forms{};
     // the role's fields (Dante's constructor's values)
     at<int32_t>(pl, 0x1494) = dante ? 0 : 1;                 // mPlayerID: bindings, save block, enemy reactions
     at<uintptr_t>(pl, 0x1DD0) = dante ? 0xC3FE9C : 0xC3EE3C; // kActionData {air hikes, wall jumps, wall hikes}
@@ -558,9 +618,14 @@ void construct(uintptr_t pl, bool dante) {
 void setup(uintptr_t pl, const character_files::Files& f, bool dante) {
     State& s = state(pl);
     auto path = [&](const std::string& field) { return character_files::path_of(f, field, dante); };
-    // 1. models (kept: teardown releases them)
+    // 1. models (kept: teardown releases them); a clone (sdk/Clones, marked before its setup) takes the <clone> set
+    const bool clone = forms(pl).clone_owner != 0;
     const char* model_fields[4] = {"model.body", "model.head", "model.hair", "model.coat"};
-    for (int i = 0; i < 4; ++i) s.model[i] = create(kDtiModel, path(model_fields[i]).c_str());
+    const std::string* clone_paths[4] = {&f.clone.body, &f.clone.head, &f.clone.hair, &f.clone.coat};
+    for (int i = 0; i < 4; ++i) {
+        const std::string p = clone && !clone_paths[i]->empty() ? *clone_paths[i] : path(model_fields[i]);
+        s.model[i] = create(kDtiModel, p.c_str());
+    }
     // 2. the body and its sub-models
     if (s.model[0]) call_vslot1(pl, 16, s.model[0]);
     model_common(pl, pl, false);
@@ -625,9 +690,48 @@ void setup(uintptr_t pl, const character_files::Files& f, bool dante) {
             at<int32_t>(ctl, 0x10F4) = 16;
             const int32_t sel[9] = {0, 18, 1, 0, 19, 4, 0, 14, 4};   // (page, top bit, bits): reset?, blend, wind
             std::memcpy((void*)(ctl + 0x10FC), sel, sizeof sel);
-            release(rc);
+            forms(pl).res[0][kResChain0 + i] = rc;   // kept for a form change back (released by teardown)
         }
-        release(cs);
+        forms(pl).res[0][kResCollision] = cs;
+    }
+    // 5b. the Devil Trigger forms (<dt>): their models, chains and collision now, so a change doesn't load mid-fight
+    {
+        Forms& F = forms(pl);
+        F.form = 0;
+        F.present[0] = 1;
+        for (int k = 0; k < 8; ++k) F.map[0][k] = (uint8_t)kCoatMap[k];
+        F.map_n[0] = 8;
+        F.parts[0] = 5;
+        for (const character_files::DevilForm& d : f.devil) {
+            const int i = d.form;
+            if (i < 1 || i >= kFormCount || F.present[i]) continue;
+            uintptr_t* r = F.res[i];
+            const std::string& body = clone && !d.clone_body.empty() ? d.clone_body : d.body;
+            const std::string& head = clone && !d.clone_head.empty() ? d.clone_head : d.head;
+            const std::string& coat = clone && !d.clone_coat.empty() ? d.clone_coat : d.coat;
+            r[kResBody] = create(kDtiModel, body.c_str());
+            if (!r[kResBody]) continue;
+            r[kResHead] = head.empty() ? 0 : create(kDtiModel, head.c_str());
+            r[kResCoat] = coat.empty() ? 0 : create(kDtiModel, coat.c_str());
+            if (d.chains.empty()) {   // the human coat's chains and collision
+                for (int c = kResCollision; c < kResCount; ++c) {
+                    r[c] = F.res[0][c];
+                    add_ref(r[c]);
+                }
+            } else {
+                r[kResCollision] = create(kDtiShape, d.collision.c_str());
+                for (size_t c = 0; c < d.chains.size() && c < 6; ++c) r[kResChain0 + c] = create(kDtiChain, d.chains[c].c_str());
+            }
+            const size_t n = d.coat_joints.empty() ? 8 : d.coat_joints.size();
+            for (size_t k = 0; k < n && k < 8; ++k) F.map[i][k] = (uint8_t)(d.coat_joints.empty() ? kCoatMap[k] : d.coat_joints[k]);
+            F.map_n[i] = (uint8_t)(n < 8 ? n : 8);
+            F.parts[i] = (uint8_t)(d.face_parts > 0 && d.face_parts <= 29 ? d.face_parts : 5);
+            F.hair_off[i] = d.hide_hair ? 1 : 0;
+            F.present[i] = 1;
+            spdlog::info("OwnObject: {:x}: Devil Trigger form {} ({})", pl, i, d.body);
+        }
+        F.tint[0] = F.tint[1] = F.tint[2] = 1.0f;
+        F.tag = 'FRMS';
     }
     // 6. body collision (Dante's slot 188): its own uCollisionMgr in this block, the push capsule, mCollMgr
     {
@@ -668,7 +772,9 @@ void setup(uintptr_t pl, const character_files::Files& f, bool dante) {
             at<uintptr_t>(pl, 0x1684) = dfd;
             add_ref(dfd);
             const uintptr_t* entries = at<const uintptr_t*>(dfd, 0x64);
-            at<uintptr_t>(pl, 0x166C) = entries && entries[0] ? entries[0] + 0xC : 0;
+            // the defend status: the dword at entry 0 + 0xC (Dante's / Nero's setup 0x7E304C `mov edx, [eax+0Ch]`); it
+            // held that dword's address until 2026-12-06
+            at<uintptr_t>(pl, 0x166C) = entries && entries[0] ? at<uintptr_t>(entries[0], 0xC) : 0;
             release(dfd);
         }
     }
@@ -747,12 +853,14 @@ void setup(uintptr_t pl, const character_files::Files& f, bool dante) {
     // 15. the sword (<weapon>, SE uPlWpVergilYamato::setup 0x5254A0): the sheath on its joint, then the blade in it (its
     // root; the class moves it to the hand with place_weapon). Spawned in that order so the sheath updates first.
     s.blade = s.sheath = 0;
+    const std::string& sheath_path = clone && !f.clone.sheath.empty() ? f.clone.sheath : f.weapon.sheath;
+    const std::string& blade_path = clone && !f.clone.weapon.empty() ? f.clone.weapon : f.weapon.model;
     if (!f.weapon.sheath.empty()) {
-        s.sheath = model_attach::spawn(pl, f.weapon.sheath.c_str(), model_attach::RIGID, f.weapon.sheath_joint);
-        if (!s.sheath) spdlog::warn("OwnObject: no sheath model {}", f.weapon.sheath);
+        s.sheath = model_attach::spawn(pl, sheath_path.c_str(), model_attach::RIGID, f.weapon.sheath_joint);
+        if (!s.sheath) spdlog::warn("OwnObject: no sheath model {}", sheath_path);
     }
     if (!f.weapon.model.empty()) {
-        s.blade = model_attach::spawn(pl, f.weapon.model.c_str(), model_attach::RIGID, s.sheath ? -1 : f.weapon.hand_joint);
+        s.blade = model_attach::spawn(pl, blade_path.c_str(), model_attach::RIGID, s.sheath ? -1 : f.weapon.hand_joint);
         if (s.blade && s.sheath) model_attach::set_parent(s.blade, s.sheath, -1);
         if (s.blade) at<uint32_t>(s.blade, 0x13C) &= ~f.weapon.blade_hide;   // uModel::mPartsDisp[0]
         if (!s.blade) spdlog::warn("OwnObject: no weapon model {}", f.weapon.model);
@@ -824,6 +932,14 @@ void teardown(uintptr_t pl) {
         release(m);
         m = 0;
     }
+    if (forms(pl).tag == 'FRMS') {
+        for (auto& r : forms(pl).res)
+            for (uintptr_t& m : r) {
+                release(m);
+                m = 0;
+            }
+        forms(pl).tag = 0;
+    }
     s.tag = 0;
 }
 
@@ -835,6 +951,130 @@ uintptr_t weapon_model(uintptr_t pl, int which) {
     if (!pl || state(pl).tag != 'OWNP') return 0;
     const uintptr_t m = which == 0 ? state(pl).blade : which == 1 ? state(pl).sheath : 0;
     return m && model_attach::owner_of(m) == pl ? m : 0;
+}
+
+namespace {
+
+// the coat's chains for a form (setup's step 5 with the kept references): each cloth controller gets the form's chain
+// (none = off: s_coat_chains skips a chain without a file) and collision, and starts over (the reset byte)
+void bind_chains(uintptr_t pl, int form) {
+    const uintptr_t* r = forms(pl).res[form];
+    const uintptr_t coat = pl + kCoat, cs = r[kResCollision];
+    for (int i = 0; i < kChains; ++i) {
+        const uintptr_t ctl = coat_chain(pl, i), chn = ctl + 0x30, rc = r[kResChain0 + i];
+        release(at<uintptr_t>(chn, 0xFB0));
+        at<uintptr_t>(chn, 0xFB0) = 0;
+        if (!rc) continue;
+        at<uintptr_t>(chn, 0xFB0) = rc;
+        const uintptr_t copy = 0x42D160;   // cCnsChain::copyResource (esi = the chain): the chain's own reference
+        __asm {
+            pushad
+            mov esi, chn
+            call copy
+            popad
+        }
+        at<uintptr_t>(chn, 0xFB4) = coat;
+        call_vslot1(chn, 12, 1);
+        release(at<uintptr_t>(chn, 0xFBC));
+        at<uintptr_t>(chn, 0xFBC) = cs;
+        add_ref(cs);
+        at<uintptr_t>(chn, 0xFB8) = pl;
+        at<uint8_t>(chn, 0xFD0) = 1;       // reset: the next frames copy the animated pose
+    }
+}
+
+void apply_tint(uintptr_t pl) {
+    using Bmf = void(__fastcall*)(uintptr_t, void*, const float*);
+    const float* t = forms(pl).tint;
+    for (const uintptr_t m : {pl, pl + kHead, pl + kHair, pl + kCoat})
+        if (at<uintptr_t>(m, 0x2E4)) reinterpret_cast<Bmf>(0x9F7A80)(m, nullptr, t);   // uDevil4Model::setBaseMapFactor
+}
+
+} // namespace
+
+bool set_form(uintptr_t pl, int form) {
+    if (!forms_ok(pl) || form < 0 || form >= kFormCount) return false;
+    Forms& F = forms(pl);
+    if (!F.present[form]) return false;
+    if (F.form == form) return true;
+    const State& s = state(pl);
+    const uintptr_t* r = F.res[form];
+    const uintptr_t body = form ? r[kResBody] : s.model[0];
+    const uintptr_t head = form && r[kResHead] ? r[kResHead] : s.model[1];
+    const uintptr_t coat = form && r[kResCoat] ? r[kResCoat] : s.model[3];
+    // the body (DX9 Dante's setupMajinModel: setModel on the same uModel, motion banks kept), then everything that held
+    // its old joints: the head (and as the face model again), the hair's constraints, the coat (its form's joints)
+    call_vslot1(pl, 16, body);
+    model_common(pl, pl, false);
+    sub_model(pl, pl + kHead, head, kHeadMap, 5);
+    eax_call(0x7AC1D0, pl);   // setFaceModel: motion entry 3
+    rebind(pl, pl + kHair, kHairMap, 2);
+    int map[8];
+    for (int k = 0; k < F.map_n[form]; ++k) map[k] = F.map[form][k];
+    sub_model(pl, pl + kCoat, coat, map, F.map_n[form]);
+    eax_call(0x7AC270, pl);   // setCoatModel: motion entries 4-6
+    eax_call(0x7AF480, pl);   // setVibJointCnst
+    bind_chains(pl, form);
+    // the motions go on from where they were on the new models (Dante's: start frame = the motion's frame, its own
+    // attribute, the interpolation as it was, a set request): body 0-2, face 3, coat 4-6
+    for (int c = 0; c < 7; ++c) {
+        const uintptr_t mc = pl + 0x2894 + c * 0x3C;
+        const uintptr_t mot = at<uintptr_t>(mc, 0x10);
+        if (!mot) continue;
+        at<float>(mc, 0x20) = at<float>(mot, 0x18);
+        at<int16_t>(mc, 0x2A) = at<int16_t>(mc, 0x28);
+        at<int16_t>(mc, 0x2C) = 0;
+        at<float>(mc, 0x1C) = at<float>(mc, 0x38);
+        at<uint8_t>(mc, 0x4) = 1;
+        at<uint8_t>(mc, 0x5) = 1;
+    }
+    call_vslot1(pl, 123, at<uint8_t>(pl, 6));   // setDrawMode: the new models take the body's TransMode
+    F.hide_hair = F.hair_off[form];
+    F.face_parts = F.parts[form];
+    F.form = form;
+    if (F.has_tint) apply_tint(pl);
+    return true;
+}
+
+int form(uintptr_t pl) { return forms_ok(pl) ? forms(pl).form : -1; }
+
+bool mark_clone(uintptr_t pl, uintptr_t owner, const float* pos3, float yaw) {
+    if (!pl || state(pl).tag != 'OWNP') return false;
+    Forms& F = forms(pl);
+    F.clone_owner = owner;
+    for (int i = 0; i < 3; ++i) F.clone_pos[i] = pos3 ? pos3[i] : 0.0f;
+    F.clone_yaw = yaw;
+    F.clone_place = pos3 ? 1 : 0;
+    return true;
+}
+
+uintptr_t clone_owner(uintptr_t pl) {
+    return pl && state(pl).tag == 'OWNP' ? forms(pl).clone_owner : 0;
+}
+
+bool take_clone_place(uintptr_t pl, float* pos3, float* yaw) {
+    if (!clone_owner(pl) || !forms(pl).clone_place || !forms_ok(pl)) return false;   // after its setup only
+    Forms& F = forms(pl);
+    for (int i = 0; i < 3; ++i) pos3[i] = F.clone_pos[i];
+    *yaw = F.clone_yaw;
+    F.clone_place = 0;
+    return true;
+}
+
+bool has_form(uintptr_t pl, int form) {
+    return forms_ok(pl) && form >= 0 && form < kFormCount && forms(pl).present[form];
+}
+
+void set_coat_hidden(uintptr_t pl, bool hidden) {
+    if (forms_ok(pl)) forms(pl).hide_coat = hidden ? 1 : 0;
+}
+
+void set_tint(uintptr_t pl, const float rgb[3]) {
+    if (!forms_ok(pl) || !rgb) return;
+    Forms& F = forms(pl);
+    for (int i = 0; i < 3; ++i) F.tint[i] = rgb[i];
+    F.has_tint = (rgb[0] != 1.0f || rgb[1] != 1.0f || rgb[2] != 1.0f) ? 1 : 0;
+    apply_tint(pl);
 }
 
 bool place_weapon(uintptr_t pl, int blade_joint, int sheath_joint) {

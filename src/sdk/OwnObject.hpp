@@ -5,7 +5,8 @@
 //
 // The object: uPlayer (uPlayer::uPlayer 0x7A5B30, 0x3270 bytes), then this module's block, then the class's fields:
 //   +0x3270 head (kMdlHead, 0x10D0)   +0x4340 hair (kMdlHair, 0xF80)   +0x52C0 coat (kMdlCoat, 0x7D00, 6 cloth chains)
-//   +0xCFC0 body uCollisionMgr (0x3F0)   +0xD3B0 this module's state      +kObjectSize the class's fields
+//   +0xCFC0 body uCollisionMgr (0x3F0)   +0xD3B0 this module's state      +0xD400 the Devil Trigger forms' state
+//   +kObjectSize the class's fields
 // The head / hair / coat sit where Dante's do, so the game's routines that hard-code them (setFacePartsDisp's head
 // +0x33AC) work. setup() does Dante's setup (0x7B3850) with every path from the character file (Dante's when a field is
 // missing); the default vtable (fill_vtable) holds uPlayer's slots, the Dante functions that only touch uPlayer members
@@ -27,7 +28,7 @@ namespace character_files { struct Files; }
 
 namespace own_object {
 
-constexpr uint32_t kObjectSize = 0xD400;   // uPlayer + this module's block: the class's fields start here
+constexpr uint32_t kObjectSize = 0xD600;   // uPlayer + this module's blocks: the class's fields start here
 constexpr int kSlots = 185;                // the default vtable's slots (0-184); a class's own new slots start at 185
 constexpr uintptr_t kUPlayerCtor = 0x7A5B30, kUPlayerVtable = 0xBE30E0;
 
@@ -51,5 +52,26 @@ bool attack_hit(uintptr_t player);
 bool place_weapon(uintptr_t player, int blade_joint, int sheath_joint);
 // The sword's models (0 = the blade, 1 = the sheath), 0 = none / gone.
 uintptr_t weapon_model(uintptr_t player, int which);
+
+// Devil Trigger forms (character file <dt>; SE uPlayerVergil::setupMajinModel 0x4F4FC0 / setupVergilModel): form 0 =
+// the human models, 1 / 2 = the file's. The body, head and coat get the form's models on the same objects (motions
+// carry on from the frame they were at: the body's, face's and coat's motion controllers re-request theirs, as DX9
+// Dante's setupMajinModel 0x7B61C0 does), the head stays the face model (face_parts parts a face), the hair hides
+// while the form says so, the coat follows its form's joints and takes its form's chains (reset). False = not an own
+// object, or no such form.
+bool set_form(uintptr_t player, int form);
+int form(uintptr_t player);                     // the form shown, -1 = not an own object
+bool has_form(uintptr_t player, int form);      // the character file has it (0 always)
+// The coat not drawn (SE's wings out: mDevilAirAttack), as long as it's set.
+void set_coat_hidden(uintptr_t player, bool hidden);
+// Every model's base map factor (uDevil4Model::setBaseMapFactor 0x9F7A80 on the body, head, hair and coat): an RGB
+// multiplier, 1 1 1 = as authored (SE's DT flash; a clone's tint). Held until set again; a form change keeps it.
+void set_tint(uintptr_t player, const float rgb[3]);
+
+// Clones (sdk/Clones): an own object made as a copy of another player keeps its owner and spawn place in its block
+// (so a rollback rewinds them with it). take_clone_place hands the place out once, after the clone's setup.
+bool mark_clone(uintptr_t clone, uintptr_t owner, const float* pos3, float yaw);
+uintptr_t clone_owner(uintptr_t player);   // 0 = not a clone
+bool take_clone_place(uintptr_t clone, float* pos3, float* yaw);
 
 } // namespace own_object

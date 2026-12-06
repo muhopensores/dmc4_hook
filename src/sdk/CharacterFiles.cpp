@@ -240,6 +240,49 @@ bool load(const char* name, int base, Files& out)
             out.weapons.push_back(d);
         }
     }
+    for (const pugi::xml_node d : root.children("dt")) {
+        DevilForm f;
+        f.form = d.attribute("form").as_int(0);
+        f.body = game_path(d.attribute("body").as_string());
+        f.head = game_path(d.attribute("head").as_string());
+        f.coat = game_path(d.attribute("coat").as_string());
+        f.collision = game_path(d.attribute("collision").as_string());
+        f.clone_body = game_path(d.attribute("clone_body").as_string());
+        f.clone_head = game_path(d.attribute("clone_head").as_string());
+        f.clone_coat = game_path(d.attribute("clone_coat").as_string());
+        f.face_parts = d.attribute("face_parts").as_int(0);
+        f.hide_hair = std::strcmp(d.attribute("hide").as_string(), "hair") == 0;
+        if (d.attribute("hide") && !f.hide_hair) {
+            spdlog::warn("CharacterFiles: {}: <dt hide=\"{}\">: only \"hair\" can be hidden", path, d.attribute("hide").as_string());
+        }
+        for (const char* p = d.attribute("coat_joints").as_string(); *p;) {
+            char* end = nullptr;
+            const long j = std::strtol(p, &end, 0);
+            if (end == p) break;
+            if (j >= 0 && j < 255 && f.coat_joints.size() < 8) f.coat_joints.push_back((int)j);
+            p = end;
+        }
+        for (const pugi::xml_node c : d.children("chain")) {
+            if (f.chains.size() >= (size_t)kCoatChains) {
+                spdlog::warn("CharacterFiles: {}: <dt form=\"{}\">: at most {} chains; the rest are ignored", path, f.form, kCoatChains);
+                break;
+            }
+            f.chains.push_back(game_path(c.attribute("path").as_string()));
+        }
+        if (f.form < 1 || f.form > 2 || f.body.empty()) {
+            spdlog::warn("CharacterFiles: {}: <dt> needs form= (1 or 2) and body=; ignored", path);
+            continue;
+        }
+        out.devil.push_back(f);
+    }
+    if (const pugi::xml_node c = root.child("clone")) {
+        out.clone.body = game_path(c.attribute("body").as_string());
+        out.clone.head = game_path(c.attribute("head").as_string());
+        out.clone.hair = game_path(c.attribute("hair").as_string());
+        out.clone.coat = game_path(c.attribute("coat").as_string());
+        out.clone.weapon = game_path(c.attribute("weapon").as_string());
+        out.clone.sheath = game_path(c.attribute("sheath").as_string());
+    }
     if (const pugi::xml_node s = root.child("shells")) {
         out.shells.col = game_path(s.attribute("col").as_string());
         out.shells.atk = game_path(s.attribute("atk").as_string());
@@ -249,7 +292,7 @@ bool load(const char* name, int base, Files& out)
         }
     }
     // what isn't a field (a typo would otherwise silently keep the base's file)
-    struct Own { const char* tag; const char* attrs[6]; };
+    struct Own { const char* tag; const char* attrs[11]; };
     static const Own kOwn[] = {
         {"motion", {"bank", "body", "coat"}},
         {"remap", {"from", "to"}},
@@ -257,6 +300,9 @@ bool load(const char* name, int base, Files& out)
         {"weapon", {"model", "sheath", "hand_joint", "sheath_joint", "blade_hide"}},
         {"shells", {"col", "atk"}},
         {"weapons", {}},
+        {"dt", {"form", "body", "head", "coat", "coat_joints", "hide", "face_parts", "collision", "clone_body", "clone_head",
+                "clone_coat"}},
+        {"clone", {"body", "head", "hair", "coat", "weapon", "sheath"}},
     };
     for (const pugi::xml_node el : root.children()) {
         if (el.type() != pugi::node_element) {

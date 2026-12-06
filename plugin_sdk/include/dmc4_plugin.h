@@ -43,7 +43,7 @@ extern "C" {
 #endif
 
 #define DMC4_PLUGIN_ABI 1          /* breaking changes: a plugin built for another ABI isn't loaded */
-#define DMC4_PLUGIN_API_VERSION 16 /* additions: functions appended to dmc4_api (and to the tables it points to) */
+#define DMC4_PLUGIN_API_VERSION 17 /* additions: functions appended to dmc4_api (and to the tables it points to) */
 
 #define DMC4_PLUGIN_EXPORT DMC4_EXTERN_C __declspec(dllexport)
 #define DMC4_PLUGIN_ABI_EXPORT() DMC4_PLUGIN_EXPORT uint32_t dmc4_plugin_abi(void) { return DMC4_PLUGIN_ABI; }
@@ -389,6 +389,34 @@ typedef struct dmc4_players_api {
     int (*own_weapon)(void* player, int blade_joint, int sheath_joint);
     /* its sword's models (character file <weapon>): 0 = the blade, 1 = the sheath; NULL = none */
     void* (*own_weapon_model)(void* player, int which);
+
+    /* ---- version 17: Devil Trigger forms, clones, the input tick (own-object characters) ---- */
+
+    /* Devil Trigger forms (character file <dt form=>): 0 = the human models, 1 / 2 = the file's. The body, head and coat
+     * take the form's models on the same objects, the motions go on from the frame they were at, the head stays the
+     * face (the form's parts a face), the hair hides when the form says so, the coat takes its form's joints and
+     * chains. 1 = done (or already shown); 0 = not an own object, or no such form. */
+    int (*set_form)(void* player, int form);
+    int (*form)(void* player);                  /* the form shown, -1 = not an own object */
+    int (*has_form)(void* player, int form);
+    /* the coat not drawn while set (SE Vergil's wings out) */
+    void (*set_coat_hidden)(void* player, int hidden);
+    /* every model's colour multiplier (body, head, hair, coat; uDevil4Model::setBaseMapFactor): rgb, 1 1 1 = as
+     * authored. Kept until set again (a form change keeps it). */
+    void (*set_tint)(void* player, const float* rgb);
+    /* A clone: a new unit of the player's own class, playing on its own (it reads its inputs like any player; the input
+     * tick below can replace them), kept off the game's main player (camera, HUD, reticle and save stay on player 1),
+     * invincible, at pos3 facing yaw (game cm / radians) once its setup ran. players->index_of says -1 for it; the other
+     * players functions take it. Own-object players only. NULL = refused. */
+    void* (*clone_spawn)(void* player, const float* pos3, float yaw);
+    void (*clone_despawn)(void* clone);         /* it goes, with the shells it owns */
+    void* (*clone_owner)(void* unit);           /* the player a clone copies; NULL = not a clone */
+    int (*clone_alive)(void* clone);            /* still in the game (a room change or its kill removes it) */
+    /* fn(player, user) for every player and clone each tick, inside uPlayer::main right after its inputs became its
+     * interface (+0x140C buttons on, +0x1410 pressed, +0x1414 released, +0x1418 last tick's on, +0x141C stick level
+     * 0-2, +0x1420 stick yaw in the world, +0x1424 / +0x1428 / +0x142C digital stick on / pressed / released) and
+     * before they turn into the move angle, the input commands and actions: a callback may record them or replace them. */
+    int (*add_input_tick)(dmc4_plugin* self, void (*fn)(void* player, void* user), void* user);
 } dmc4_players_api;
 
 /* ---- rooms (api->rooms, version 4): new room classes, derived from the game's ----

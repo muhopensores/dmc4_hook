@@ -3,6 +3,7 @@
 #include "Devil4.hpp"
 #include "MtMemoryStream.hpp"
 #include "LoadedFiles.hpp"
+#include "PlayerTypes.hpp"
 
 #include <spdlog/spdlog.h>
 #include <algorithm>
@@ -312,7 +313,8 @@ namespace {
         if (t == PLAYER) {
             m.push_back({ 0, pl });
             m.push_back({ 1, pl + kCoat });
-            if (c == DANTE) m.push_back({ 1, pl + kCoatDevil });
+            // Dante's Devil Trigger coat; on a class's own object (sdk/OwnObject) +0xCFC0 is the collision manager
+            if (c == DANTE && player_types::has_base_object(pl)) m.push_back({ 1, pl + kCoatDevil });
         } else if (c == NERO) {
             const uintptr_t stand = *(uintptr_t*)(pl + kDevilStand);
             if (stand) {

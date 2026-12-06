@@ -953,7 +953,8 @@ void tint_player(uintptr_t pl, const float* f) {
     set_bmf(pl + kHeadMdl, f);
     set_bmf(pl + kHairMdl, f);
     set_bmf(pl + kCoatMdl, f);
-    if (*(uint32_t*)(pl + kTintPlayerId) == 0) {
+    // Dante's Devil Trigger coat; on a class's own object (sdk/OwnObject) +0xCFC0 is the collision manager
+    if (*(uint32_t*)(pl + kTintPlayerId) == 0 && player_types::has_base_object(pl)) {
         set_bmf(pl + kCoatDevilMdl, f);
     }
     for (int w = 0; w < 7; w++) {

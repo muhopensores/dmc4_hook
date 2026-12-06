@@ -62,6 +62,28 @@ struct WeaponDef {
     bool pose = false;
 };
 
+// <dt form= body= head= coat= [coat_joints=] [hide="hair"] [face_parts=] [collision=]><chain path=/>...</dt>: an
+// own-object character's Devil Trigger forms (sdk/OwnObject set_form; SE Vergil: 1 = pl032 with Yamato / Force Edge,
+// 2 = pl033 with Beowulf). The body / head / coat models replace the human ones on the same objects; coat_joints = the
+// body joints the coat's joints 0, 1 ... follow (default the human coat's 2 3 5 6 200 9 10 204); face_parts = parts per
+// face on the head (the human head has 5); hide="hair" hides the hair in that form; the chains (at most 6) and their
+// collision replace the coat's, or keep the human coat's when there are none.
+struct DevilForm {
+    int form = 0;                      // 1 and up
+    std::string body, head, coat, collision;
+    std::string clone_body, clone_head, clone_coat;   // a clone's models in this form (clone_body= ...), "" = the same
+    std::vector<std::string> chains;
+    std::vector<int> coat_joints;      // empty = the human coat's
+    int face_parts = 0;                // 0 = the human head's (5)
+    bool hide_hair = false;
+};
+
+// <clone body= head= hair= coat= weapon= sheath=>: the models a clone of the character (sdk/Clones) loads instead of its
+// own (SE Vergil's rim-glow afterimage set, uPlayerVergilVision: pl030_v ..., wp042_v / _v_01); "" = the same.
+struct CloneModels {
+    std::string body, head, hair, coat, weapon, sheath;
+};
+
 struct Files {
     std::string path;                  // the file read, empty = none
     std::vector<Redirect> redirects;
@@ -69,6 +91,8 @@ struct Files {
     Weapon weapon;
     Shells shells;
     std::vector<WeaponDef> weapons;
+    std::vector<DevilForm> devil;
+    CloneModels clone;
 };
 
 // Reads nativePC\character\<name>.xml for a character on `base` (player_types::kNero / kDante). No file = no redirects

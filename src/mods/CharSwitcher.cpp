@@ -1,3 +1,4 @@
+#include "../sdk/Clones.hpp"
 #include "CharSwitcher.hpp"
 #include "sdk/Devil4.hpp"
 #include "sdk/StringData.hpp"
@@ -328,6 +329,9 @@ naked void detour5(void) {
 }
 
 // Suspend inactive actor
+// a clone (sdk/Clones: a Doppelganger) moves as a player too: detour6 must not suspend it
+static bool __stdcall clone_unit(uintptr_t unit) { return clones::owner_of(unit) != 0; }
+
 naked void detour6(void) {
     _asm {
             cmp byte ptr [CharSwitcher::mod_enabled], 0
@@ -353,6 +357,12 @@ naked void detour6(void) {
 
         handler2:
             pop ebp
+            pushad
+            push edi
+            call clone_unit
+            test al, al
+            popad
+            jnz originalcode
         jmp_ret:
 			jmp dword ptr [CharSwitcher::jmp_ret6]
     }

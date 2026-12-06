@@ -1,0 +1,124 @@
+#include "Clones.hpp"
+#include "Devil4.hpp"
+#include "OwnObject.hpp"
+#include "PlayerShells.hpp"
+#include "PlayerTypes.hpp"
+#include "PlayerClasses.hpp"
+#include "../mods/CharSwitcher.hpp"
+#include "../utility/FunctionHook.hpp"
+#include <spdlog/spdlog.h>
+#include <memory>
+#include <vector>
+
+#undef naked
+#define naked __declspec(naked)
+
+namespace clones {
+namespace {
+
+constexpr int kLinePlayer = 13;
+constexpr uintptr_t kInputTickAt = 0x7A7EA2;   // uPlayer::main, after `call uPlayer::cInterface::update` (edi = player)
+
+template <typename T> T& at(uintptr_t p, uintptr_t off) { return *reinterpret_cast<T*>(p + off); }
+
+struct Tick {
+    InputTick fn;
+    void* user;
+};
+std::vector<Tick> g_ticks;
+std::unique_ptr<FunctionHook> g_hook;
+uintptr_t g_ret = 0;
+
+void __stdcall input_tick(uintptr_t pl) {
+    if (own_object::clone_owner(pl)) {
+        float pos[3], yaw = 0.0f;
+        if (own_object::take_clone_place(pl, pos, &yaw)) {   // its first tick after setup: beside its owner
+            for (int i = 0; i < 3; ++i) at<float>(pl, 0x30 + 4 * i) = pos[i];   // uCoord::mPos
+            at<float>(pl, 0x170C) = yaw;                                        // the turn's target and now
+            at<float>(pl, 0x1710) = yaw;
+        }
+        at<uint8_t>(pl, 0x150B) = 1;   // mIsInvincible: uPlayer::isNoDamage
+    }
+    for (const Tick& t : g_ticks) t.fn(pl, t.user);
+}
+
+// 8 bytes `movq xmm0, qword ptr [edi+141Ch]` replaced; the trampoline runs them and goes on at 0x7A7EAA. The callbacks
+// are C++: the xmm registers are kept around them.
+naked void detour() {
+    __asm {
+        pushad
+        sub esp, 0x80
+        movdqu [esp], xmm0
+        movdqu [esp + 0x10], xmm1
+        movdqu [esp + 0x20], xmm2
+        movdqu [esp + 0x30], xmm3
+        movdqu [esp + 0x40], xmm4
+        movdqu [esp + 0x50], xmm5
+        movdqu [esp + 0x60], xmm6
+        movdqu [esp + 0x70], xmm7
+        push edi
+        call input_tick
+        movdqu xmm0, [esp]
+        movdqu xmm1, [esp + 0x10]
+        movdqu xmm2, [esp + 0x20]
+        movdqu xmm3, [esp + 0x30]
+        movdqu xmm4, [esp + 0x40]
+        movdqu xmm5, [esp + 0x50]
+        movdqu xmm6, [esp + 0x60]
+        movdqu xmm7, [esp + 0x70]
+        add esp, 0x80
+        popad
+        jmp dword ptr [g_ret]
+    }
+}
+
+bool install() {
+    if (g_hook) return true;
+    auto h = std::make_unique<FunctionHook>(kInputTickAt, (void*)&detour);
+    if (!h->create()) {
+        spdlog::error("Clones: no hook at {:x} (the input tick)", kInputTickAt);
+        return false;
+    }
+    g_ret = h->get_original();
+    g_hook = std::move(h);
+    return true;
+}
+
+} // namespace
+
+uintptr_t spawn(uintptr_t owner, const float* pos3, float yaw) {
+    if (!owner || own_object::form(owner) < 0) return 0;   // own-object players only, set up
+    void* u = player_types::make(player_types::of(owner));
+    if (!u) return 0;
+    own_object::mark_clone((uintptr_t)u, owner, pos3, yaw);
+    CharSwitcher::external_spawn_requested = true;   // its setGameSystem leaves sMediator's player alone (one-shot)
+    devil4_sdk::sUnit_spawn(u, kLinePlayer);
+    spdlog::info("Clones: {:x} made of {:x}", (uintptr_t)u, owner);
+    return (uintptr_t)u;
+}
+
+bool alive(uintptr_t clone) {
+    return clone && devil4_sdk::check_exists_in_moveline((void*)clone, kLinePlayer) && own_object::clone_owner(clone);
+}
+
+void despawn(uintptr_t clone) {
+    if (!alive(clone)) return;
+    uint32_t shells[64];
+    const int n = player_shells::list(-1, clone, shells, 64);
+    for (int i = 0; i < n; ++i) player_shells::end(shells[i]);
+    using Kill = void(__fastcall*)(uintptr_t, void*);
+    reinterpret_cast<Kill>((*reinterpret_cast<const uintptr_t* const*>(clone))[12])(clone, nullptr);   // cUnit::kill
+}
+
+// any actor may be asked (the push test): only a class object (known by its vtable) is read further
+uintptr_t owner_of(uintptr_t unit) {
+    return unit && player_classes::fields(unit) ? own_object::clone_owner(unit) : 0;
+}
+
+bool add_input_tick(InputTick fn, void* user) {
+    if (!fn || !install()) return false;
+    g_ticks.push_back({fn, user});
+    return true;
+}
+
+} // namespace clones

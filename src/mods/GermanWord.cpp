@@ -204,11 +204,12 @@ void GermanWord::DoppelSpawnLogic(bool enabled) {
         if (id == 0) {
             if (doppelAddr && devil4_sdk::check_exists_in_moveline(doppelAddr, 13)) {
                 uPlayer_old* doppel = (uPlayer_old*)doppelAddr;
-                void* addr = doppel->lucifer;
-                call_vfunc12(addr);
-
-                addr = doppel->pandora;
-                call_vfunc12(addr);
+                // Dante's Lucifer / Pandora units (his weapon slots 2 / 5); a class on its own object keeps other
+                // weapons there (sdk/PlayerWeapons), which go with the player
+                if (player_types::has_base_object((uintptr_t)doppelAddr)) {
+                    if (void* addr = doppel->lucifer) call_vfunc12(addr);
+                    if (void* addr = doppel->pandora) call_vfunc12(addr);
+                }
 
                 despawn_owned_projectiles(doppelAddr);
                 call_vfunc12(doppelAddr);

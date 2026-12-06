@@ -250,7 +250,10 @@ uintptr_t create(uintptr_t pl, int cls, int id, bool pose) {
     }
     const uint32_t size = kFields + ((e.c.fields_size + 15u) & ~15u);
     void* mem = alloc_unit(size);
-    if (!mem) return 0;
+    if (!mem) {
+        spdlog::warn("PlayerWeapons: no memory for {} (id {}, {} bytes) on player {:x}", e.name, id, size, pl);
+        return 0;
+    }
     construct_weapon(mem);
     const uintptr_t w = reinterpret_cast<uintptr_t>(mem);
     std::memset(reinterpret_cast<void*>(w + kTail), 0, size - kTail);

@@ -1,3 +1,4 @@
+#include "../../sdk/Clones.hpp"
 #include "CoopPvp.hpp"
 #include "Coop.hpp"
 #include "CoopContext.hpp"
@@ -330,7 +331,16 @@ bool grabbed_player(int i);   // after the grab code: player i is held by a grab
 
 // Two players' bodies push each other unless it's off or one is in a grab (he sits on the grabbing Nero). true = no push.
 bool __stdcall push_blocked(uintptr_t outer, uintptr_t inner) {
-    if (!Coop::mod_enabled || !outer || !inner) {
+    if (!outer || !inner) {
+        return false;
+    }
+    // a clone (sdk/Clones, Vergil's Doppelganger) and the player it copies never push each other, co-op or not
+    const uintptr_t mo = at<uintptr_t>(outer, kGroupMgr), mi = at<uintptr_t>(inner, kGroupMgr);
+    const uintptr_t ao = mo ? at<uintptr_t>(mo, kMgrReport) : 0, ai = mi ? at<uintptr_t>(mi, kMgrReport) : 0;
+    if (ao && ai && (clones::owner_of(ao) == ai || clones::owner_of(ai) == ao)) {
+        return true;
+    }
+    if (!Coop::mod_enabled) {
         return false;
     }
     const int a = body_player(at<uintptr_t>(at<uintptr_t>(outer, kGroupMgr), kMgrReport));
