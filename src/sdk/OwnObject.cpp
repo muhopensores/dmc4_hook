@@ -1,4 +1,5 @@
 #include "OwnObject.hpp"
+#include "Bindings.hpp"
 #include "../utility/FunctionHook.hpp"
 #include "../utility/Patch.hpp"
 #include "Devil4.hpp"
@@ -458,23 +459,26 @@ void __fastcall s_main(uintptr_t pl, void*) {
             call update
             popad
         }
-        const uintptr_t save = *reinterpret_cast<const uintptr_t*>(0xE558C8);   // sSave: mDante.mBtn.mActBtn[]
-        if (save) {
+        // the character's own set (sdk/Bindings; was Dante's always), mapped as uPlayerDante::main's exception input
+        bindings::Set set;
+        const bindings::Set* btn = bindings::effective(pl, set) ? &set : bindings::of_character(player_types::kDante);
+        if (btn) {
             const uint32_t on = at<uint32_t>(pl, 0x1374), trg = at<uint32_t>(pl, 0x1378);
+            const uint32_t* pad = btn->pad;   // sSave mActBtn: 1 melee, 2 gun, 7 style, 8-11 styles, 12 DT, 13 / 14 change
             uint32_t b = 0;
-            if (on & at<uint32_t>(save, 0x138)) b |= 0x2;
-            if (on & at<uint32_t>(save, 0x134)) b |= 0x1;
-            if (on & at<uint32_t>(save, 0x14C)) b |= 0x200;
+            if (on & pad[2]) b |= 0x2;
+            if (on & pad[1]) b |= 0x1;
+            if (on & pad[7]) b |= 0x200;
             at<uint32_t>(pl, 0x140C) = b;
             at<uint8_t>(pl, 0x143C) = 1;
             uint32_t t = 0;
-            if (trg & at<uint32_t>(save, 0x150)) t |= 0x1000;
-            if (trg & at<uint32_t>(save, 0x154)) t |= 0x4000;
-            if (trg & at<uint32_t>(save, 0x158)) t |= 0x8000;
-            if (trg & at<uint32_t>(save, 0x15C)) t |= 0x2000;
-            if (trg & at<uint32_t>(save, 0x164)) t |= 0x100;
-            if (trg & at<uint32_t>(save, 0x168)) t |= 0x80;
-            if (trg & at<uint32_t>(save, 0x160)) t |= 0x40;
+            if (trg & pad[8]) t |= 0x1000;
+            if (trg & pad[9]) t |= 0x4000;
+            if (trg & pad[10]) t |= 0x8000;
+            if (trg & pad[11]) t |= 0x2000;
+            if (trg & pad[13]) t |= 0x100;
+            if (trg & pad[14]) t |= 0x80;
+            if (trg & pad[12]) t |= 0x40;
             at<uint32_t>(pl, 0x1410) = t;
             at<uint8_t>(pl, 0x143D) = 1;
         }
@@ -567,8 +571,9 @@ void fill_vtable(uintptr_t* t, bool dante) {
     t[107] = 0x7B84F0;                                   // getPoseMoveSpd (lock-on walk)
     t[120] = 0x7E2AF0;                                   // getCommonSaveData (the active save block: unlocks)
     // slot 85 isEnableDevilTrg stays uPlayer's "no": Dante's / Nero's 0x7E92D0 (getCommonSaveData into a 56-byte stack
-    // buffer through slot 120) broke the caller's frame on this object (Vergil's Trick Up stopped, 2026-12-06); a
-    // class with a Devil Trigger answers it itself
+    // buffer through slot 120) broke the caller's frame on this object (Vergil's Trick Up stopped, 2026-12-06; likely the
+    // plugin reading checkAtck's char flag with its stack garbage instead, found 2026-12-07); a class with a Devil
+    // Trigger answers it itself
     t[125] = 0x7B2060; t[126] = 0x7E1980; t[127] = 0x7B2060;
     t[128] = 0x8ABBE0; t[129] = 0x7B2070; t[130] = 0x507A20;   // joint numbers 1 13 1 2 16 20
     t[131] = (uintptr_t)&s_ankle_offset;
@@ -1082,6 +1087,10 @@ bool place_weapon(uintptr_t pl, int blade_joint, int sheath_joint) {
     State& s = state(pl);
     const bool sheath = s.sheath && model_attach::owner_of(s.sheath) == pl;
     const bool blade = s.blade && model_attach::owner_of(s.blade) == pl;
+    // a joint the model shown lacks (the SE DT bodies have no left hand 153) keeps the weapon where it is: parented to
+    // a missing joint it went to the model's origin (the Yamato at his feet in the DT air Stinger, 2026-12-07)
+    if (sheath_joint >= 0 && !joint(pl, sheath_joint)) sheath_joint = -1;
+    if (blade_joint >= 0 && !joint(pl, blade_joint)) blade_joint = -1;
     if (sheath && sheath_joint >= 0) model_attach::set_parent(s.sheath, pl, sheath_joint);
     if (blade) {
         if (blade_joint >= 0) model_attach::set_parent(s.blade, pl, blade_joint);

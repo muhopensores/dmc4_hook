@@ -43,7 +43,7 @@ extern "C" {
 #endif
 
 #define DMC4_PLUGIN_ABI 1          /* breaking changes: a plugin built for another ABI isn't loaded */
-#define DMC4_PLUGIN_API_VERSION 17 /* additions: functions appended to dmc4_api (and to the tables it points to) */
+#define DMC4_PLUGIN_API_VERSION 18 /* additions: functions appended to dmc4_api (and to the tables it points to) */
 
 #define DMC4_PLUGIN_EXPORT DMC4_EXTERN_C __declspec(dllexport)
 #define DMC4_PLUGIN_ABI_EXPORT() DMC4_PLUGIN_EXPORT uint32_t dmc4_plugin_abi(void) { return DMC4_PLUGIN_ABI; }
@@ -417,6 +417,14 @@ typedef struct dmc4_players_api {
      * 0-2, +0x1420 stick yaw in the world, +0x1424 / +0x1428 / +0x142C digital stick on / pressed / released) and
      * before they turn into the move angle, the input commands and actions: a callback may record them or replace them. */
     int (*add_input_tick)(dmc4_plugin* self, void (*fn)(void* player, void* user), void* user);
+    /* ---- version 18: character actions (dmc4_hook sdk/Bindings; Vibed/Rebinding/README.md) ----
+     * The character file's <buttons><action id= label= pad= key= with=/>: a character's own buttons beside the game's,
+     * bindable like them (pad = a pad button mask as sSave's mActBtn, key = a Windows key code or one character, with =
+     * game actions held too: "lockon", "lockon+style", ...). Worked out every tick before the add_input_tick callbacks
+     * run, from the player's own pad and the keyboard (for the player who has it); clones have none. */
+    int (*action_index)(void* player, const char* id);   /* in the player's character's list, -1 = none */
+    int (*action_on)(void* player, int index);            /* held this tick */
+    int (*action_trg)(void* player, int index);           /* pressed this tick */
 } dmc4_players_api;
 
 /* ---- rooms (api->rooms, version 4): new room classes, derived from the game's ----

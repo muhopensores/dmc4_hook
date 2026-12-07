@@ -206,6 +206,7 @@
 #include "dev/renderer/RendererSwitch.hpp"
 #include "dev/motion_blur/MotionBlur.hpp"
 #include "dev/plugins/Plugins.hpp"
+#include "dev/rebind/Rebinding.hpp"
 #include "dev/rooms/Rooms.hpp"
 #include "dev/debug_server/DebugServer.hpp"
 

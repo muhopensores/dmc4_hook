@@ -3,6 +3,7 @@
 #include "PluginRender.hpp"
 #include "../../ModFramework.hpp"
 #include "../../sdk/FrameHooks.hpp"
+#include "../../sdk/Bindings.hpp"
 #include <spdlog/spdlog.h>
 #include <shellapi.h>
 #include <cstring>
@@ -26,6 +27,8 @@ std::optional<std::string> Plugins::on_initialize() {
         return "Failed to init Plugins (frame hook)";
     }
     plugins::render_install();   // api->render's on_opaque, from PostFX's opaque callback
+    // a button set per character (Vibed/Rebinding/README.md): plugin characters read their own, not their base's
+    if (!bindings::install()) spdlog::error("Plugins: per-character button sets not installed (sdk/Bindings)");
     return Mod::on_initialize();
 }
 

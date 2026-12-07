@@ -496,6 +496,10 @@ set(DEV_SRC
   dev/plugins/PluginRender.cpp
   dev/plugins/Plugins.hpp
   dev/plugins/Plugins.cpp
+  dev/rebind/Rebinding.hpp
+  dev/rebind/Rebinding.cpp
+  dev/rebind/KeyConfig.hpp
+  dev/rebind/KeyConfig.cpp
   dev/rooms/Rooms.hpp
   dev/rooms/Rooms.cpp
   dev/debug_server/DebugServer.hpp
@@ -583,6 +587,8 @@ set(SDK_SRC
     sdk/OwnObject.cpp
     sdk/Clones.hpp
     sdk/Clones.cpp
+    sdk/Bindings.hpp
+    sdk/Bindings.cpp
     sdk/PlayerShells.hpp
     sdk/PlayerShells.cpp
     sdk/PlayerWeapons.hpp

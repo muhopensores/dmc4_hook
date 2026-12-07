@@ -230,6 +230,7 @@ Mods::Mods() {
     ADD_MOD(RendererSwitch); // vanilla D3D9 / DXVK / RTX Remix for the next start (the d3d9.dll is picked before the game's main)
     ADD_MOD(LightSwitches);  // light switches always on (off lights zeroed): no driver shader compile when effect lights appear
     ADD_MOD(Rooms);          // derived room classes (sdk/RoomClasses): made at startup, test room 900
+    ADD_MOD(Rebinding);      // a button set per character, key-config pages per character (before Plugins: its sets serve plugin characters)
     ADD_MOD(Plugins);        // plugin DLLs from the game folder's plugins\ (the plugin API, plugin_sdk\include\dmc4_plugin.h)
     ADD_MOD(DebugServer);    // the MCP / debug server (off by default): tools talk to the running game (after Plugins: screenshots include on_present)
     // TEMP()

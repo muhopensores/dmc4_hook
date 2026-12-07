@@ -234,6 +234,25 @@ bool print_label(int x, int y, MtColor color, int prio, const char* text, int sl
     return true;
 }
 
+bool print_label_scaled(int x, int y, float scale, MtColor color, int prio, const char* text, int slot) {
+    const Metrics f = metrics(slot);
+    if (!f.m1 || !text || scale <= 0.0f) return false;
+    const unsigned w = (unsigned)(f.w * scale + 0.5f), h = (unsigned)(f.h * scale + 0.5f);
+    const int top = y + (int)(20.0f - 20.0f * scale + 0.5f);
+    float pen = (float)x;
+    char one[2] = {0, 0};
+    for (const char* c = text; *c; ++c) {
+        if (*c < 0x20 || *c >= 0x7F) continue;
+        const uint8_t* e = f.m1 + 4 * (*c - 0x20);
+        if (*c != ' ') {
+            one[0] = *c;
+            print(slot, (int)(pen - e[2] * scale + 0.5f), top, w, h, color, prio, one);
+        }
+        pen += *reinterpret_cast<const uint16_t*>(e) * scale;
+    }
+    return true;
+}
+
 bool menu_font_ready(int slot) {
     const uintptr_t m = message();
     if (!m || !g_font || slot < 0 || slot >= kMessageSlots) return false;

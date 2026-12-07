@@ -93,6 +93,18 @@ struct Files {
     std::vector<WeaponDef> weapons;
     std::vector<DevilForm> devil;
     CloneModels clone;
+    // <buttons unused="8 9 10 11">: the binding slots (pad and keyboard index, sdk/Bindings) the character has no use
+    // for, cleared in the defaults it takes from its base's set (SE Vergil: the style switches)
+    std::vector<int> buttons_unused;
+    // <buttons><action id= label= pad= key= with=/>: the character's own actions, bindable like the game's (sdk/Bindings
+    // R2): pad = a pad button mask (sSave mActBtn's bits), key = a Windows key code or one character ("1"), with = the
+    // game actions that must be held too (melee gun jump taunt lockon target dt change_melee change_gun style grab,
+    // joined by +), so a chord follows those actions' own bindings
+    struct ButtonAction {
+        std::string id, label, with;
+        uint32_t pad = 0, key = 0;
+    };
+    std::vector<ButtonAction> button_actions;
 };
 
 // Reads nativePC\character\<name>.xml for a character on `base` (player_types::kNero / kDante). No file = no redirects

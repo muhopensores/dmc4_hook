@@ -946,6 +946,7 @@ namespace gui {
                 pmods->on_draw_ui<ViewportWindow>(DISPLAY_SYSTEM_A);
 #ifndef PUBLIC_BUILD
                 pmods->on_draw_ui<Plugins>(DISPLAY_SYSTEM_A);
+                pmods->on_draw_ui<Rebinding>(DISPLAY_SYSTEM_A);
                 pmods->on_draw_ui<Rooms>(DISPLAY_SYSTEM_A);
                 pmods->on_draw_ui<DebugServer>(DISPLAY_SYSTEM_A);
                 pmods->on_draw_ui<UnitPacks>(DISPLAY_SYSTEM_A);

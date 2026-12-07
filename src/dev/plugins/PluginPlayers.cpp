@@ -9,6 +9,7 @@
 #include "../../sdk/MoveRegistry.hpp"
 #include "../../sdk/OwnObject.hpp"
 #include "../../sdk/Clones.hpp"
+#include "../../sdk/Bindings.hpp"
 #include "../../sdk/Players.hpp"
 #include "../../sdk/PlayerClasses.hpp"
 #include "../../sdk/PlayerTypes.hpp"
@@ -581,6 +582,12 @@ int __cdecl add_input_tick(dmc4_plugin* self, void (*fn)(void*, void*), void* us
     return clones::add_input_tick(&input_tick_thunk, &g_input_ticks.back()) ? 1 : 0;
 }
 
+int __cdecl action_index(void* player, const char* id) {
+    return player ? bindings::action_index(player_types::of((uintptr_t)player), id) : -1;
+}
+int __cdecl action_on(void* player, int index) { return bindings::action_on((uintptr_t)player, index) ? 1 : 0; }
+int __cdecl action_trg(void* player, int index) { return bindings::action_trg((uintptr_t)player, index) ? 1 : 0; }
+
 const dmc4_players_api g_players = {
     sizeof(dmc4_players_api),
     count,
@@ -633,6 +640,9 @@ const dmc4_players_api g_players = {
     clone_owner,
     clone_alive,
     add_input_tick,
+    action_index,
+    action_on,
+    action_trg,
 };
 
 } // namespace

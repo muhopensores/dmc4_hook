@@ -25,6 +25,8 @@ const char* const kOwnMods[] = {
     // this machine: its window, devices, tools and network
     "BackgroundRendering", "Borderless", "DisableKeyboard", "Macro", "TwitchClient", "DebugServer", "FileTracker",
     "ObjectPicker", "DeterministicSimulation",
+    // each player's own buttons (sdk/Bindings): netplay maps pads into the host's layout itself
+    "Rebinding",
     // the lobby sends these itself: the players and their characters, the co-op rules, the start (Coop's pads and
     // colours are this machine's)
     "Coop", "CoopOnline", "ArcadeMode",

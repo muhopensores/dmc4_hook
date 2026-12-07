@@ -445,6 +445,8 @@ int label_width(const char* text, int slot = kLabelFontSlot);   // px, at the fo
 // text with its first letter's pen at x and the 40-px lettering row's top at y (the row's middle at y + 20, as the
 // pause sheet's 40-px label frames), at the font's own size; HDTV coordinates
 bool print_label(int x, int y, MtColor color, int prio, const char* text, int slot = kLabelFontSlot);
+// the same at `scale` x the font's size, centred on the same 40-px row (the option screens' labels: about 0.75)
+bool print_label_scaled(int x, int y, float scale, MtColor color, int prio, const char* text, int slot = kLabelFontSlot);
 
 // A layout's sprite frame (sprite group `frame` of its .anm, the first part), nullptr past the .anm's groups. A sprite
 // shows frame n with sprMap::sprId = n; frames are shared by every unit using that .anm (edit them with care).
