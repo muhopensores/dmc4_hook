@@ -1,5 +1,5 @@
 #pragma once
-#include "../mod.hpp"
+#include "Mod.hpp"
 
 class CoopOnline : public Mod {
 public:
@@ -18,7 +18,6 @@ public:
     void on_stage_start() override;
     void on_stage_end() override;
 private:
-    std::unique_ptr<Patch> patch1;
     std::unique_ptr<FunctionHook> hook1;
 };
 
