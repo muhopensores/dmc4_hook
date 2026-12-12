@@ -1,4 +1,5 @@
 #include "ViewportWindow.hpp"
+#include "../utility/ExitSafeThread.hpp"
 #include "../sdk/Devil4.hpp"
 #include "../dev/coop/Coop.hpp"
 
@@ -140,7 +141,7 @@ static void attach() {
 // stop() has the thread destroy the window (DestroyWindow only works on the creating thread) and joins it.
 static constexpr UINT WM_VPWIN_DESTROY = WM_APP + 1;
 
-static std::thread       g_thread;
+static ExitSafeThread    g_thread;   // still running if the window is open when the game exits
 static std::atomic<HWND> g_hwnd{ nullptr };
 static std::atomic<bool> g_close_requested{ false };
 static std::atomic<bool> g_window_ready{ false }; // the thread got past creating the window (or failed to)

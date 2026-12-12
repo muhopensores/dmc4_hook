@@ -1,4 +1,5 @@
 #include "Server.hpp"
+#include "../../utility/ExitSafeThread.hpp"
 #include <httplib.h>
 #include <spdlog/spdlog.h>
 #include <spdlog/sinks/base_sink.h>
@@ -169,7 +170,7 @@ json handle(const json& req) {
 
 std::mutex g_server_mutex;
 std::unique_ptr<httplib::Server> g_server;
-std::thread g_thread;
+ExitSafeThread g_thread;   // nobody joins it at process exit (stop() is the mod's off switch)
 int g_port = 0;
 
 // ---- log sink ----
