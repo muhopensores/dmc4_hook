@@ -1,4 +1,5 @@
 #include "PlayerClasses.hpp"
+#include "Cockpits.hpp"
 #include "OwnObject.hpp"
 #include "CharacterFiles.hpp"
 #include "MoveRegistry.hpp"
@@ -530,6 +531,7 @@ int add(const ClassDesc& d, std::string* why)
     if (c.own) {
         own_object::install();      // the game's Dante code skips its object (damage, opcode 0x4E, gauges, cockpit)
     }
+    cockpits::install();            // a <cockpit> in its character file: its own HUD (after OwnObject's guards: they chain)
     return n;
 }
 

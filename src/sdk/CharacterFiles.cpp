@@ -303,6 +303,23 @@ bool load(const char* name, int base, Files& out)
             out.button_actions.push_back(act);
         }
     }
+    if (const pugi::xml_node cockpit_node = root.child("cockpit")) {
+        out.cockpit.present = true;
+        std::istringstream hide_list(cockpit_node.attribute("hide").as_string());
+        std::string piece;
+        while (hide_list >> piece) out.cockpit.hide.push_back(piece);
+        for (const pugi::xml_node unit_node : cockpit_node.children("unit")) {
+            Files::CockpitUnit unit;
+            unit.layout = game_path(unit_node.attribute("layout").as_string());
+            unit.anm = game_path(unit_node.attribute("anm").as_string());
+            unit.texture = game_path(unit_node.attribute("texture").as_string());
+            if (unit.layout.empty() || unit.anm.empty() || unit.texture.empty()) {
+                spdlog::warn("CharacterFiles: {}: <cockpit><unit> needs layout=, anm= and texture=; ignored", path);
+                continue;
+            }
+            out.cockpit.units.push_back(unit);
+        }
+    }
     if (const pugi::xml_node s = root.child("shells")) {
         out.shells.col = game_path(s.attribute("col").as_string());
         out.shells.atk = game_path(s.attribute("atk").as_string());
@@ -324,6 +341,7 @@ bool load(const char* name, int base, Files& out)
                 "clone_coat"}},
         {"clone", {"body", "head", "hair", "coat", "weapon", "sheath"}},
         {"buttons", {"unused"}},
+        {"cockpit", {"hide"}},
     };
     for (const pugi::xml_node el : root.children()) {
         if (el.type() != pugi::node_element) {

@@ -105,6 +105,18 @@ struct Files {
         uint32_t pad = 0, key = 0;
     };
     std::vector<ButtonAction> button_actions;
+    // <cockpit hide="hp dt style pandora guard weapons goldorb"><unit layout= anm= texture=/>...</cockpit>: the character's
+    // own HUD on Dante's cockpit (sdk/Cockpits): the listed pieces of Dante's cockpit don't run, and its units (a sprite
+    // layout .sprmap, its frames .anm and its texture each, game paths) are drawn with the cockpit, driven by its plugin
+    struct CockpitUnit {
+        std::string layout, anm, texture;
+    };
+    struct Cockpit {
+        bool present = false;
+        std::vector<std::string> hide;
+        std::vector<CockpitUnit> units;
+    };
+    Cockpit cockpit;
 };
 
 // Reads nativePC\character\<name>.xml for a character on `base` (player_types::kNero / kDante). No file = no redirects

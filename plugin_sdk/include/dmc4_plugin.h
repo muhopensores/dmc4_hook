@@ -43,7 +43,7 @@ extern "C" {
 #endif
 
 #define DMC4_PLUGIN_ABI 1          /* breaking changes: a plugin built for another ABI isn't loaded */
-#define DMC4_PLUGIN_API_VERSION 19 /* additions: functions appended to dmc4_api (and to the tables it points to) */
+#define DMC4_PLUGIN_API_VERSION 20 /* additions: functions appended to dmc4_api (and to the tables it points to) */
 
 #define DMC4_PLUGIN_EXPORT DMC4_EXTERN_C __declspec(dllexport)
 #define DMC4_PLUGIN_ABI_EXPORT() DMC4_PLUGIN_EXPORT uint32_t dmc4_plugin_abi(void) { return DMC4_PLUGIN_ABI; }
@@ -430,6 +430,11 @@ typedef struct dmc4_players_api {
      * pos3; NULL = none held. Only reads: lockon_target asks the game's getLockOnTarget, which picks a target as it goes
      * (called every tick, the player couldn't switch targets while moving). A clone holds its owner's. */
     void* (*lockon_current)(void* player, float* pos3);
+    /* ---- version 20 ---- */
+    /* hit points now (uPlayer's uDamage mHitPoint; 1000 = one bar segment), the maximum into *max (may be NULL) */
+    float (*hit_points)(void* player, float* max);
+    /* the Devil Trigger gauge now (mDevilTrg; 1000 = one orb), the maximum into *max (may be NULL) */
+    float (*dt_gauge)(void* player, float* max);
 } dmc4_players_api;
 
 /* ---- rooms (api->rooms, version 4): new room classes, derived from the game's ----
@@ -779,6 +784,63 @@ typedef struct dmc4_weapons_api {
     void (*remove_model)(void* model);
 } dmc4_weapons_api;
 
+/* ---- the HUD (api->hud, version 20) ----
+ * A character whose character file has <cockpit hide="..."><unit layout= anm= texture=/></cockpit> gets Dante's cockpit
+ * with the hidden pieces off (hp dt style pandora guard weapons goldorb) and its own sprite layouts (units 1..: a .sprmap,
+ * its .anm frames and texture each, drawn with the cockpit, 1280 x 720 HUD pixels). Unit 0 is the cockpit's own layout.
+ * The plugin animates the units from its tick by writing their sprites (frame, position, scale, colour, ...); the game
+ * draws whatever they hold. The game shows the HUD for 120 frames after something changes (HP, DT, orbs...), then fades
+ * it over 15: the tick gets that state, keep_shown restarts it. Game thread. */
+typedef struct dmc4_hud_sprite {    /* a layout's sprite (the game's sprMap, 0x48 bytes) */
+    void* vtable_;
+    uint8_t shown;                  /* drawn when 1 */
+    uint8_t pad_05;
+    uint16_t frame;                 /* the .anm frame group (>= the count: not drawn) */
+    uint16_t rot;                   /* 4096 = 360 degrees, about the sprite's point */
+    uint16_t spin;                  /* added to spin_angle each frame */
+    uint16_t spin_angle;
+    uint16_t pad_0e;
+    uint32_t attr;                  /* 4 = the frame's canvas centred on the point (the converted layouts use it) */
+    int32_t prio;                   /* draw order (higher on top); negative = not drawn */
+    uint16_t blend_src, blend_dst, blend_op;   /* D3DBLEND - 1 / D3DBLENDOP - 1: 4 5 0 alpha, 4 1 0 additive */
+    uint16_t pad_1e;
+    uint8_t color[4];               /* r g b a, multiplies the texture */
+    uint8_t color_org[4];           /* as loaded */
+    int32_t x, y;                   /* the point, in 1280 x 720 HUD pixels */
+    int32_t x_org, y_org;           /* as loaded */
+    int32_t scale_w, scale_h;       /* 256 = 100 %; 0 = not drawn */
+    int32_t scale_w_org, scale_h_org;
+} dmc4_hud_sprite;
+
+typedef struct dmc4_hud_frame_part {   /* a part of a frame in a loaded .anm (ANM_SPRITE, 0x14 bytes): read at every draw */
+    uint8_t tex_u, tex_v;           /* its rectangle on the texture: low 8 bits (bits 8-9 in tex_high) */
+    uint8_t ofs_x, ofs_y;           /* its place on the frame's canvas: low 8 bits (bits 8-9 in ofs_high) */
+    uint16_t ofs_high;              /* bits 0-1 = ofs_x bits 8-9, bits 2-3 = ofs_y bits 8-9 */
+    uint16_t flag_;
+    int16_t width, height;          /* texels */
+    int16_t rot_;
+    uint16_t tex_high;              /* bits 0-1 = tex_u bits 8-9, bits 2-3 = tex_v bits 8-9 */
+    int16_t scale_x, scale_y;       /* 0x1000 = 1; negative mirrors */
+} dmc4_hud_frame_part;
+
+/* each frame after the cockpit's own update, in its player's context: shown = the HUD is up, alpha = its fade (0-255) */
+typedef void (*dmc4_hud_tick)(void* player, void* hud, int shown, int alpha, void* user);
+
+typedef struct dmc4_hud_api {
+    uint32_t size;   /* sizeof(dmc4_hud_api) in the hook: functions are only appended */
+
+    /* ---- version 20 ---- */
+
+    int (*set_tick)(dmc4_plugin* self, int character, dmc4_hud_tick fn, void* user);   /* one per character; 1 = set */
+    void* (*of_player)(void* player);                    /* the HUD showing that player, NULL = none */
+    dmc4_hud_sprite* (*sprite)(void* hud, int unit, int index);   /* NULL past the layout */
+    int (*sprite_count)(void* hud, int unit);
+    /* a frame's part, to crop it (width / tex_u) or move it: shared by everything that loaded the same .anm */
+    dmc4_hud_frame_part* (*frame_part)(void* hud, int unit, int frame, int part);
+    int (*frame_part_count)(void* hud, int unit, int frame);
+    void (*keep_shown)(void* hud);                      /* up for another 120 frames, as when something changes */
+} dmc4_hud_api;
+
 typedef struct dmc4_api {
     uint32_t abi;             /* DMC4_PLUGIN_ABI of the hook */
     uint32_t version;         /* DMC4_PLUGIN_API_VERSION of the hook: the functions up to that version are present */
@@ -873,6 +935,11 @@ typedef struct dmc4_api {
 
     /* a character's weapons as real game weapons: classes, ids, switching (dmc4_weapons_api above) */
     const dmc4_weapons_api* weapons;
+
+    /* ---- version 20 ---- */
+
+    /* a character's own HUD on Dante's cockpit, from its character file's <cockpit> (dmc4_hud_api above) */
+    const dmc4_hud_api* hud;
 } dmc4_api;
 
 #ifdef __cplusplus

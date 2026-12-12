@@ -599,6 +599,20 @@ void* __cdecl lockon_current(void* player, float* pos3) {
     return *reinterpret_cast<void**>(lock_target + 8);
 }
 
+float __cdecl hit_points(void* player, float* max) {
+    if (!actor(player)) return 0.0f;
+    const uPlayer* typed_player = static_cast<const uPlayer*>(player);
+    if (max) *max = typed_player->mDamage.mgr.mMaxHitPoint;
+    return typed_player->mDamage.mgr.mHitPoint;
+}
+
+float __cdecl dt_gauge(void* player, float* max) {
+    if (!actor(player)) return 0.0f;
+    const uPlayer* typed_player = static_cast<const uPlayer*>(player);
+    if (max) *max = typed_player->mDevilTrg.max;
+    return typed_player->mDevilTrg.now;
+}
+
 const dmc4_players_api g_players = {
     sizeof(dmc4_players_api),
     count,
@@ -655,6 +669,8 @@ const dmc4_players_api g_players = {
     action_on,
     action_trg,
     lockon_current,
+    hit_points,
+    dt_gauge,
 };
 
 } // namespace

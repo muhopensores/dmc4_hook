@@ -515,6 +515,8 @@ set(DEV_SRC
   dev/plugins/PluginShells.cpp
   dev/plugins/PluginWeapons.hpp
   dev/plugins/PluginWeapons.cpp
+  dev/plugins/PluginHud.hpp
+  dev/plugins/PluginHud.cpp
   dev/plugins/PluginThink.hpp
   dev/plugins/PluginThink.cpp
   dev/plugins/PluginRender.hpp
@@ -617,6 +619,8 @@ set(SDK_SRC
     sdk/PlayerShells.cpp
     sdk/PlayerWeapons.hpp
     sdk/PlayerWeapons.cpp
+    sdk/Cockpits.hpp
+    sdk/Cockpits.cpp
     sdk/HitSlow.hpp
     sdk/HitSlow.cpp
     sdk/ResourceHooks.hpp
