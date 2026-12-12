@@ -609,6 +609,8 @@ set(SDK_SRC
     sdk/CharacterFiles.cpp
     sdk/BlownRate.hpp
     sdk/BlownRate.cpp
+    sdk/HitSlots.hpp
+    sdk/HitSlots.cpp
     sdk/OwnObject.hpp
     sdk/OwnObject.cpp
     sdk/Clones.hpp
