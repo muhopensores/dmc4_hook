@@ -233,6 +233,15 @@ uintptr_t lock_target(uintptr_t pl) {
 
 int character_of(uintptr_t pl) { return at<int>(pl, pl::mPlayerID) == 1 ? NERO : DANTE; }
 
+// Free Ride is Nero's and Dante's (and characters built on them that keep their moves). A plugin character with an attack
+// table of its own numbers its moves from 1, so the ride's ids mean other moves there: SE Vergil's air RT Return is 0x42,
+// and taken for a ride it ran Dante's style switch on him (his mStyle -1 -> 0), which crashed Dante's cockpit in its
+// style change (uSprLayout::getData null at 0x503EAD; the user, 2026-12-12)
+bool rides_for(uintptr_t player) {
+    const int type = player_types::of(player);
+    return player_types::runs_on(player_types::kNero, type) || player_types::runs_on(player_types::kDante, type);
+}
+
 void request_motion(uintptr_t pl, int motion, uint32_t attr, float interp, float start, float speed) {
     devil4_sdk::indexed_anim_call(motion, (uPlayer_old*)pl, attr, speed, start, interp);
 }
@@ -463,8 +472,13 @@ RideState* find_state(uintptr_t player) {
 }
 
 bool riding(uintptr_t pl) {
+    if (at<uint32_t>(pl, pl::mBdyActionLowerNo) != 12) return false;
     const uint32_t id = upper_gun::effective_atck_id(pl);   // the ride's id even while a shot's id is swapped in (the upper pass)
-    return at<uint32_t>(pl, pl::mBdyActionLowerNo) == 12 && (id == nero_move_id || id == dante_move_id);
+    // the id of the player's own character only: Nero's 0x42 is a vanilla Dante move, and other characters' ids are theirs
+    const int type = player_types::of(pl);
+    if (id == nero_move_id) return player_types::runs_on(player_types::kNero, type);
+    if (id == dante_move_id) return player_types::runs_on(player_types::kDante, type);
+    return false;
 }
 
 // The board goes on under one of the game's Gunslinger moves (the ride action is suspended, the post tick drives it).
@@ -528,7 +542,7 @@ void build_command() {
 // The command fired for this player this tick: eat the jump press before checkJumpBegin (checkBeforeAction runs it
 // ahead of checkAtck) takes it, so the row gets it. Riders: the press that started the ride is eaten until let go.
 void pre_tick(uintptr_t pl) {
-    if (!mod_enabled || !pl || g_cmd_bit < 0) return;
+    if (!mod_enabled || !pl || g_cmd_bit < 0 || !rides_for(pl)) return;
     {                                                   // how long the lock-on target has lain flat (ride_target's gate)
         RideState& s = state_for(pl);
         const uintptr_t e = ride_target_now(pl);
