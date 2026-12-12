@@ -35,9 +35,12 @@ naked void freeJcDetour1(void) { // player in edi
     }
 }
 
-naked void freeJcDetour2(void) { // player in ecx
+// player in esi: uPlayer::moveActEmJump 0x827890 keeps it there (mov esi, eax). ecx is only the player by chance
+// after the vtable call before 0x827999 (slot 109): a class overriding it (the Vergil plugin) left ecx = 7, and
+// reading [ecx+0x1494] crashed every enemy step (2026-12-13)
+naked void freeJcDetour2(void) {
     _asm {
-        cmp byte ptr [ecx+0x1494], 1 // controller id nero
+        cmp byte ptr [esi+0x1494], 1 // controller id nero
         je CheckNero
 		cmp byte ptr [FreeJc::mod_enabled_dante], 1
         je retcode
