@@ -43,7 +43,7 @@ extern "C" {
 #endif
 
 #define DMC4_PLUGIN_ABI 1          /* breaking changes: a plugin built for another ABI isn't loaded */
-#define DMC4_PLUGIN_API_VERSION 20 /* additions: functions appended to dmc4_api (and to the tables it points to) */
+#define DMC4_PLUGIN_API_VERSION 22 /* additions: functions appended to dmc4_api (and to the tables it points to) */
 
 #define DMC4_PLUGIN_EXPORT DMC4_EXTERN_C __declspec(dllexport)
 #define DMC4_PLUGIN_ABI_EXPORT() DMC4_PLUGIN_EXPORT uint32_t dmc4_plugin_abi(void) { return DMC4_PLUGIN_ABI; }
@@ -435,6 +435,20 @@ typedef struct dmc4_players_api {
     float (*hit_points)(void* player, float* max);
     /* the Devil Trigger gauge now (mDevilTrg; 1000 = one orb), the maximum into *max (may be NULL) */
     float (*dt_gauge)(void* player, float* max);
+    /* ---- version 22 ---- the player's sounds (uPlayer::cSECtrl: the banks of its character file's sound set) */
+    /* a request id from the player's bank (0 core, 1 style / proper, 2 the third), on `owner` (NULL = the player; a shell
+     * or any unit): joint >= 0 = following that joint (a joint NUMBER) of the owner, which must then be a MODEL (a
+     * player, a weapon / effect model: the sound reads its uModel::getWorldMatrix); -1 = following the owner's position;
+     * with pos3 (game cm) it stays at that place instead */
+    void (*sound)(void* player, int bank, int id, void* owner, int joint, const float* pos3);
+    void (*sound_stop)(void* player, int bank, int id);   /* stops that id of the bank, every owner (-1 = every id) */
+    /* the motion sounds' rSndIf selector `work` (0-63): 0 = the DT voice layer, 1 rain, 2 Gilgamesh, 3 Concentration */
+    void (*sound_work)(void* player, int work, int value);
+    /* the character file's sound set (0) or its sound_dt one (1), as the game switches on DT in / out (cSECtrl::setResource) */
+    void (*sound_set)(void* player, int state);
+    /* the floor-material landing sound from the weapon attribute table (attr_wp; Dante's Helm Breaker landing, SE
+     * requestAttrWpSe(2, floor)): a ray at the player's feet picks the row (uPlayerDante::getMtrlFlg 0x7BEB20) */
+    void (*sound_floor_weapon)(void* player);
 } dmc4_players_api;
 
 /* ---- rooms (api->rooms, version 4): new room classes, derived from the game's ----
@@ -839,6 +853,12 @@ typedef struct dmc4_hud_api {
     dmc4_hud_frame_part* (*frame_part)(void* hud, int unit, int frame, int part);
     int (*frame_part_count)(void* hud, int unit, int frame);
     void (*keep_shown)(void* hud);                      /* up for another 120 frames, as when something changes */
+
+    /* ---- version 21 ---- */
+
+    /* the gold orbs the HUD shows (0-3, the game's own count), -1 in a game mode without them (not Heaven or Hell /
+     * Hell and Hell: Dante's cockpit shows none then) */
+    int (*gold_orbs)(void);
 } dmc4_hud_api;
 
 typedef struct dmc4_api {

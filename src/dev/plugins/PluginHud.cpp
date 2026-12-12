@@ -2,6 +2,8 @@
 #include "../../../plugin_sdk/include/dmc4_plugin.h"
 #include "../../sdk/Cockpits.hpp"
 #include "../../sdk/Menus.hpp"
+#include "../../sdk/Devil4.hpp"
+#include "../../sdk/sMediator.hpp"
 #include <vector>
 
 namespace plugins {
@@ -50,6 +52,14 @@ dmc4_hud_frame_part* __cdecl frame_part(void* hud, int unit, int frame, int part
 int __cdecl frame_part_count(void* hud, int unit, int frame) { return cockpits::frame_part_count((uintptr_t)hud, unit, frame); }
 void __cdecl keep_shown(void* hud) { cockpits::keep_shown((uintptr_t)hud); }
 
+// uCockpit::moveGoldOrb 0x502BA0: shown only in a game mode with them (sMediator gameMode +0x144), count +0x13C clamped
+int __cdecl gold_orbs() {
+    const sMediator* mediator = devil4_sdk::get_sMediator();
+    if (!mediator || mediator->gameMode == GameMode::DEFAULT) return -1;
+    const int count = (int)mediator->hellGoldOrbCount;
+    return count < 0 ? 0 : count > 3 ? 3 : count;
+}
+
 const dmc4_hud_api g_hud = {
     sizeof(dmc4_hud_api),
     set_tick,
@@ -59,6 +69,7 @@ const dmc4_hud_api g_hud = {
     frame_part,
     frame_part_count,
     keep_shown,
+    gold_orbs,
 };
 
 } // namespace

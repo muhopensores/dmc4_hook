@@ -673,8 +673,22 @@ public:
         char pad_1d[0x3];
     };
     static_assert(sizeof(cFootprintCtrl) == 0x20);
+    // the player's sounds (ctor 0x7B1280; Vibed/RE/player_se_requests.md, sound_use_vergil.md section 1): uMotionSe (the
+    // motion sounds) from +0x04, the resource sets per state, the banks requests play from
     struct cSECtrl {
-        char pad_0[0x17c];
+        void* vtable;                 // 0x00
+        char pad_4[0x1c];             // 0x04 uMotionSe begins (mpTarModel +0x1C)
+        void* mpMotionSe;             // 0x20 the playing rMotionSe
+        void* mpAttributeSe;          // 0x24 the playing rAttributeSe (footsteps)
+        void* mpSndIf;                // 0x28 the playing rSndIf
+        uint32_t mMotType;            // 0x2c
+        int32_t mSndIfWork[64];       // 0x30 the rSndIf layers' selectors: 0 DT voice, 1 rain, 2 Gilgamesh, 3 Concentration
+        void* mRsrc[2][6];            // 0x130 per state (0 normal, 1 DT): rMotionSe, rAttributeSe, core, style, rSndIf, attr wp
+        void* mpSndReqRsrc[3];        // 0x160 the request banks: 0 core, 1 style (proper), 2 ...
+        void* mpAttrRsrc;             // 0x16c
+        void* mpAttrWpRsrc;           // 0x170
+        uint32_t mStat;               // 0x174 the state set last (setResource 0x7B1880)
+        char pad_178[0x4];
     };
     static_assert(sizeof(cSECtrl) == 0x17c);
     struct kMotContInfo {

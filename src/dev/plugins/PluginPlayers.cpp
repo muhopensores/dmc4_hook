@@ -613,6 +613,74 @@ float __cdecl dt_gauge(void* player, float* max) {
     return typed_player->mDevilTrg.now;
 }
 
+// sounds: sDevil4Sound::requestSe 0xA47AA0 (stdcall: sSoundN, bank resource, id, owner, position[16 bytes], mode, flag,
+// callback) only queues: mode 1 play / 2 stop; flag 1 = follow the owner's position, 2 = follow a model's joint: the
+// position slot = {uModel*, joint NUMBER}, and the play (sub_A47E20, 0xA483F0) calls that model's vtable +0x3C
+// (uModel::getWorldMatrix 0x9EA870: the joint's matrix by mJointTable, -1 = the model's own) each update. The first
+// version put {joint, -1} there and the game read address 0x97 (joint 151) on the first such sound (2026-12-13).
+// Callback sSoundN::soundPositionUpdateCb 0x486640 (cSECtrl::request 0x4A6E20 / 0x488FF0); a stop with owner -1 matches
+// every owner (0x7B1970)
+constexpr uintptr_t kRequestSe = 0x00A47AA0, kSoundPositionCallback = 0x00486640, kSoundInstance = 0x00E559D8;
+constexpr uintptr_t kSeSetResource = 0x007B1880;   // cSECtrl::setResource (esi = cSECtrl; push state; retn 4)
+
+void request_se(void* bank, int id, uintptr_t owner, const void* position16, int mode, int flag, uintptr_t callback) {
+    const uintptr_t sound_instance = *reinterpret_cast<const uintptr_t*>(kSoundInstance);
+    if (!sound_instance || !bank) return;
+    using RequestFn = void(__stdcall*)(uintptr_t, void*, int, uintptr_t, const void*, int, int, uintptr_t);
+    reinterpret_cast<RequestFn>(kRequestSe)(sound_instance, bank, id, owner, position16, mode, flag, callback);
+}
+
+void* player_bank(void* player, int bank) {
+    if (!actor(player) || bank < 0 || bank > 2) return nullptr;
+    return static_cast<uPlayer*>(player)->mSeCtrl.mpSndReqRsrc[bank];
+}
+
+void __cdecl sound(void* player, int bank, int id, void* owner, int joint, const float* pos3) {
+    void* bank_resource = player_bank(player, bank);
+    if (!bank_resource) return;
+    const uintptr_t follow = reinterpret_cast<uintptr_t>(owner ? owner : player);
+    if (pos3) {
+        const float position[4] = {pos3[0], pos3[1], pos3[2], 0.0f};
+        request_se(bank_resource, id, reinterpret_cast<uintptr_t>(player), position, 1, 0, 0);
+    } else if (joint >= 0) {   // the owner must be a model (a player, a weapon or effect model): getWorldMatrix on it
+        const uint32_t position[4] = {static_cast<uint32_t>(follow), static_cast<uint32_t>(joint), 0, 0};
+        request_se(bank_resource, id, follow, position, 1, 2, kSoundPositionCallback);
+    } else {
+        float position[4] = {};
+        std::memcpy(position, reinterpret_cast<const float*>(follow + 0x30), 12);   // uCoord::mPos
+        request_se(bank_resource, id, follow, position, 1, 1, kSoundPositionCallback);
+    }
+}
+
+void __cdecl sound_stop(void* player, int bank, int id) {
+    const float position[4] = {};
+    request_se(player_bank(player, bank), id, static_cast<uintptr_t>(-1), position, 2, 0, 0);
+}
+
+void __cdecl sound_work(void* player, int work, int value) {
+    if (!actor(player) || work < 0 || work >= 64) return;
+    static_cast<uPlayer*>(player)->mSeCtrl.mSndIfWork[work] = value;
+}
+
+void __cdecl sound_set(void* player, int state) {
+    if (!actor(player) || state < 0 || state > 1) return;
+    void* sound_control = &static_cast<uPlayer*>(player)->mSeCtrl;
+    __asm {
+        push esi
+        mov esi, sound_control
+        push state
+        mov eax, kSeSetResource
+        call eax
+        pop esi
+    }
+}
+
+void __cdecl sound_floor_weapon(void* player) {
+    if (!actor(player) || !static_cast<uPlayer*>(player)->mSeCtrl.mpAttrWpRsrc) return;
+    constexpr uintptr_t kGetMaterialFlag = 0x007BEB20;   // uPlayerDante::getMtrlFlg (stdcall player; retn 4)
+    reinterpret_cast<int(__stdcall*)(void*)>(kGetMaterialFlag)(player);
+}
+
 const dmc4_players_api g_players = {
     sizeof(dmc4_players_api),
     count,
@@ -671,6 +739,11 @@ const dmc4_players_api g_players = {
     lockon_current,
     hit_points,
     dt_gauge,
+    sound,
+    sound_stop,
+    sound_work,
+    sound_set,
+    sound_floor_weapon,
 };
 
 } // namespace
