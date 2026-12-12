@@ -1,10 +1,109 @@
 ---
-Checks: '*,-fuchsia-*,-google-*,-zircon-*,-abseil-*,-modernize-use-trailing-return-type,-llvm*,-misc-non-private-member-variables-in-classes,-cppcoreguidelines-non-private-member-variables-in-classes,-cppcoreguidelines-pro-type-cstyle-cast,-misc-use-anonymous-namespace,-readability-avoid-unconditional-preprocessor-if,-hicpp-avoid-c-arrays,-cppcoreguidelines-avoid-c-arrays,-modernize-avoid-c-arrays,-hicpp-use-nullptr,-modernize-use-nullptr,-cppcoreguidelines-avoid-non-const-global-variables,-readability-identifier-length,-cppcoreguidelines-pro-type-vararg,-hicpp-vararg,-cppcoreguidelines-pro-bounds-array-to-pointer-decay,-hicpp-no-array-decay,-altera-unroll-loops'
-WarningsAsErrors: ''  # or list specific checks if you want some as errors
+# Curated allow-list, not '*'.
+# DMC4 x86 hook code: inline __asm, reclass unions/typedefs, goto, uintptr_t offsets.
+# Checks that fight those idioms (no-assembler, pro-type, init-variables, modernize,
+# magic-numbers, naming) are off; real bug classes (bugprone, analyzer, narrowing,
+# slicing, memory) stay on.
+Checks: >
+  -*,
 
-# IMPORTANT: Exclude Dear ImGui headers from linting
-# Adjust path regex to match where your imgui headers are located.
-# Example: if headers are in "extern/imgui/" or "third_party/imgui/"
-HeaderFilterRegex: '^((?!imgui).)*$'
+  bugprone-*,
+  -bugprone-easily-swappable-parameters,
+  -bugprone-exception-escape,
+  -bugprone-throw-keyword-missing,
+  -bugprone-switch-missing-default-case,
+  -bugprone-unhandled-exception-at-new,
+  -bugprone-narrowing-conversions,
+
+  clang-analyzer-*,
+  -clang-analyzer-android*,
+  -clang-analyzer-osx*,
+  -clang-analyzer-webkit*,
+  -clang-analyzer-fuchsia*,
+  -clang-analyzer-mpi*,
+  -clang-analyzer-portability*,
+  -android-*,
+  -boost-*,
+  -darwin-*,
+  -fuchsia-*,
+  -linuxkernel-*,
+  -objc-*,
+  -openmp-*,
+  -zircon-*,
+
+  cppcoreguidelines-avoid-do-while,
+  cppcoreguidelines-c-copy-assignment-signature,
+  cppcoreguidelines-explicit-virtual-functions,
+  cppcoreguidelines-missing-std-forward,
+  cppcoreguidelines-misleading-capture-default-by-value,
+  cppcoreguidelines-no-malloc,
+  cppcoreguidelines-prefer-member-initializer,
+  cppcoreguidelines-slicing,
+  cppcoreguidelines-special-member-functions,
+  cppcoreguidelines-virtual-class-destructor,
+
+  misc-confusable-identifiers,
+  misc-definitions-in-headers,
+  misc-header-include-cycle,
+  misc-misleading-bidirectional,
+  misc-misleading-identifier,
+  misc-misplaced-const,
+  misc-new-delete-overloads,
+  misc-non-copyable-objects,
+  misc-redundant-expression,
+  misc-static-assert,
+  misc-throw-by-value-catch-by-reference,
+  misc-unconventional-assign-operator,
+  misc-uniqueptr-reset-release,
+  misc-unused-alias-decls,
+  misc-unused-using-decls,
+
+  modernize-redundant-void-arg,
+  modernize-return-braced-init-list,
+  modernize-shrink-to-fit,
+  modernize-use-bool-literals,
+  modernize-use-equals-default,
+  modernize-use-equals-delete,
+  modernize-use-override,
+
+  performance-avoid-endl,
+  performance-enum-size,
+  performance-faster-string-find,
+  performance-for-range-copy,
+  performance-implicit-conversion-in-loop,
+  performance-inefficient-algorithm,
+  performance-inefficient-string-concatenation,
+  performance-inefficient-vector-operation,
+  performance-move-const-arg,
+  performance-move-constructor-init,
+  performance-no-automatic-move,
+  performance-no-int-to-ptr,
+  performance-type-promotion-in-math-fn,
+  performance-trivially-destructible,
+  performance-unnecessary-copy-initialization,
+  performance-unnecessary-value-param,
+
+  readability-braces-around-statements,
+  readability-else-after-return,
+  readability-inconsistent-declaration-parameter-name,
+  readability-misleading-indentation,
+  readability-misplaced-array-index,
+  readability-qualified-auto,
+  readability-redundant-access-specifiers,
+  readability-redundant-control-flow,
+  readability-redundant-declaration,
+  readability-redundant-function-ptr-dereference,
+  readability-redundant-inline-specifier,
+  readability-redundant-member-init,
+  readability-redundant-preprocessor,
+  readability-redundant-string-cstr,
+  readability-redundant-string-init,
+  readability-simplify-boolean-expr,
+  readability-static-accessed-through-instance,
+  readability-uniqueptr-delete-release,
+
+WarningsAsErrors: ''
+
+HeaderFilterRegex: '^((?!dependencies|DirectX).)*$'
 
 FormatStyle: none

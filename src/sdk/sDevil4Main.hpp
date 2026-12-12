@@ -1,7 +1,8 @@
 #pragma once
+#include <cstddef>
 #include <cstdint>
 #include "cSystem.hpp"
-#include "windef.h"
+#include <windows.h>
 
 // Created with ReClass.NET 1.2 by KN4CK3R
 

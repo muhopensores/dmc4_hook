@@ -402,6 +402,31 @@ set(DEV_SRC
   dev/netplay/DeterministicSimulation.cpp
   dev/netplay/CoopOnline.hpp
   dev/netplay/CoopOnline.cpp
+  dev/netplay/NetplayRuntime.hpp
+  dev/netplay/NetplayRuntime.cpp
+  dev/netplay/NetplaySettings.hpp
+  dev/netplay/NetplaySettings.cpp
+  dev/netplay/NetplayInput.hpp
+  dev/netplay/NetplayInput.cpp
+  dev/netplay/NetplayDemo.hpp
+  dev/netplay/NetplayDemo.cpp
+  dev/netplay/NetplayResync.hpp
+  dev/netplay/NetplayResync.cpp
+  dev/netplay/RollbackState.hpp
+  dev/netplay/NetplaySimulation.hpp
+  dev/netplay/NetplaySimulation.cpp
+  dev/netplay/OnlineSession.hpp
+  dev/netplay/OnlineSession.cpp
+  dev/netplay/StressSession.hpp
+  dev/netplay/StressSession.cpp
+  dev/netplay/NetplayDiagnostics.hpp
+  dev/netplay/NetplayDiagnostics.cpp
+  dev/netplay/RollbackProbe.hpp
+  dev/netplay/RollbackProbe.cpp
+  dev/netplay/MainHook.hpp
+  dev/netplay/MainHook.cpp
+  dev/netplay/TestActions.hpp
+  dev/netplay/TestActions.cpp
   dev/netplay/NetplayTestHarness.hpp
   dev/netplay/NetplayTestHarness.cpp
   dev/netplay/BattleSnapshot.hpp
@@ -517,7 +542,6 @@ set(DEV_SRC
   dev/debug_server/Screenshot.cpp
   dev/debug_server/Pick.cpp
   dev/debug_server/Drive.cpp
-  ../plugin_sdk/include/dmc4_plugin.h
   dev/ps_bind.hpp
   dev/shader_file.hpp
   dev/shader_file.cpp
@@ -745,6 +769,8 @@ set(UTILITY_SRC
   utility/Locales.cpp
   utility/CommandLineArgs.hpp
   utility/CommandLineArgs.cpp
+  utility/ScreenLog.hpp
+  utility/ScreenLog.cpp
 )
 
 set(TWITCH_SRC
@@ -774,6 +800,7 @@ set(FRAMEWORK_SRC
   Mutators.cpp
   Console.hpp
   Console.cpp
+  ../plugin_sdk/include/dmc4_plugin.h
 )
 
 set(MISC
@@ -799,12 +826,13 @@ set(LANG
 source_group("imgui"   FILES ${IMGUI_SRC})
 source_group("Hooks"   FILES ${HOOKS_SRC})
 source_group("Mods"    FILES ${MODS_SRC})
-source_group("Dev"     FILES ${DEV_SRC})
+source_group(TREE "${CMAKE_CURRENT_SOURCE_DIR}/dev" PREFIX "Development" FILES ${DEV_SRC})
 source_group("Utility" FILES ${UTILITY_SRC})
 source_group("SDK"     FILES ${SDK_SRC})
 source_group("Twitch"  FILES ${TWITCH_SRC})
 source_group("misc"    FILES ${MISC})
 source_group("lang"    FILES ${LANG})
+
 
 #if(GIT_COMMIT_HASH)
 #  message("GIT_COMMIT_HASH: ${GIT_COMMIT_HASH}")
@@ -857,6 +885,16 @@ endif()
 add_executable(netplay_memory_pages_smoke EXCLUDE_FROM_ALL
     ${CMAKE_CURRENT_SOURCE_DIR}/../scripts/netplay_memory_pages_smoke.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/dev/netplay/MemoryPageTracker.cpp)
+
+# Settings schema smoke fixture: drives dev/netplay/NetplaySettings.cpp with a map-backed SwitchReader
+# (no environment mutation) so scripts/test_netplay_ttd.py can prove the config mapping and the save
+# round-trip natively. EXCLUDE_FROM_ALL keeps it out of the normal build.
+add_executable(netplay_settings_smoke EXCLUDE_FROM_ALL
+    ${CMAKE_CURRENT_SOURCE_DIR}/../scripts/netplay_settings_smoke.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/dev/netplay/NetplaySettings.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/utility/Config.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/utility/String.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/utility/CommandLineArgs.cpp)
 
 add_executable(netplay_allocator_import_probe EXCLUDE_FROM_ALL
     ${CMAKE_CURRENT_SOURCE_DIR}/../scripts/netplay_allocator_import_probe.cpp)

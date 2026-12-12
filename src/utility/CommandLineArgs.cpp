@@ -1,7 +1,9 @@
 #include "CommandLineArgs.hpp"
-#include "processenv.h"
+#include <windows.h>
 #include <climits>
 #include <cstring>
+#include <cstdlib>
+#include <string>
 
 static constexpr size_t MAX_CSTR_ARGS = 4096;
 

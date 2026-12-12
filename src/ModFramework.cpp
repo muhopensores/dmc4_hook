@@ -25,6 +25,7 @@
 #include "utility/FunctionHook.hpp"
 #include "utility/Thread.hpp"
 #include "utility/ExceptionHandler.hpp"
+#include "utility/ScreenLog.hpp"
 #include "mods/LocalizationManager.hpp"
 
 #include <timeapi.h> // timeGetTime()
@@ -224,6 +225,7 @@ void ModFramework::on_frame() {
 
     draw_ui();
     imgui_draw_allocator_statistics();
+    utility::screen_imgui_hook();
     ImGui::EndFrame();
     ImGui::Render();
 
@@ -237,6 +239,7 @@ void ModFramework::on_frame() {
             m_imfont_queue_reload_flag = false;
         }
     }
+    utility::screen_imgui_flush();
     //m_prev_time = now_time;
     // w2s::dd_flush(); // d3d9 rendering, commented out because crash on reset
 }
