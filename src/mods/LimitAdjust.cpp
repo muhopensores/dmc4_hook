@@ -1,5 +1,6 @@
 #if 1
 #include "LimitAdjust.hpp"
+#include "../sdk/OwnObject.hpp"
 
 // nero
 bool LimitAdjust::target_switch_enabled_nero = false;
@@ -25,8 +26,21 @@ uintptr_t LimitAdjust::target_switch_ret = NULL;
 uintptr_t LimitAdjust::no_dt_cooldown_jmp_ret = NULL;
 
 static constexpr uintptr_t target_switch_alt = 0x8208D9;
+
+// A plugin character's player (own object: SE Vergil) always switches targets while moving, whatever its base's
+// (Nero's / Dante's) setting says
+static bool __cdecl is_plugin_character(uintptr_t player) { return own_object::form(player) >= 0; }
+
 naked void detour_target_switch() {
     _asm {
+            pushad
+            push edi
+            call is_plugin_character
+            add esp, 4
+            test al, al
+            popad
+            jnz NewCode
+
             cmp byte ptr [edi+0x1494], 1 // controller id nero
             je CheckNero
             cmp byte ptr [LimitAdjust::target_switch_enabled_dante], 1
