@@ -15,7 +15,10 @@ constexpr int kSlots = 87;
 constexpr uintptr_t kWeaponDti = 0xE5ABB0;      // uPlWeapon::DTI
 constexpr uintptr_t kDtiCtor = 0x8B69B0;        // usercall eax = name, edi = parent, esi = node; push size, flags; retn 8
 constexpr uintptr_t kDtiRoot = 0xE13FF4;
-constexpr uintptr_t kUnitAllocator = 0xE14344;  // MtAllocator*: vfunc +0x14 alloc(size, align)
+// UnitAllocator (MtAllocator*: vfunc +0x14 alloc(size, align)), as the game's cWeaponCtrl::setup<T> 0x7EA8A5; the
+// weapons' deleting destructor frees there. 0xE14344 (AreaAllocator, a 1 MB heap) was used until 2026-12-13: every
+// weapon leaked from it, and after two Bloody Palace stages the area heap was full (no weapons, no enemies).
+constexpr uintptr_t kUnitAllocator = 0xE1434C;
 constexpr uintptr_t kSetEnable = 0x831D00;      // uPlWeapon::setEnable (thiscall, bool; retn 4)
 constexpr uint32_t kWeaponSize = 0x13A0;
 constexpr uint32_t kTail = 0x13A0, kFields = 0x13B0;
