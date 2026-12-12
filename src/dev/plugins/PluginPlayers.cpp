@@ -14,6 +14,7 @@
 #include "../../sdk/Players.hpp"
 #include "../../sdk/PlayerClasses.hpp"
 #include "../../sdk/PlayerTypes.hpp"
+#include "../../sdk/HitSlots.hpp"
 #include "../coop/CoopContext.hpp"
 #include <algorithm>
 #include <cstring>
@@ -675,6 +676,18 @@ void __cdecl sound_set(void* player, int state) {
     }
 }
 
+int __cdecl hit_slot_filter(dmc4_plugin* self, int character, int (*filter)(void*, int)) {
+    if (character < 0) {
+        return 0;
+    }
+    if (!hit_slots::install()) {
+        plugin_log(self, DMC4_LOG_ERROR, "hit_slot_filter: the hook isn't in");
+        return 0;
+    }
+    hit_slots::set_filter(character, filter);
+    return 1;
+}
+
 void __cdecl sound_floor_weapon(void* player) {
     if (!actor(player) || !static_cast<uPlayer*>(player)->mSeCtrl.mpAttrWpRsrc) return;
     constexpr uintptr_t kGetMaterialFlag = 0x007BEB20;   // uPlayerDante::getMtrlFlg (stdcall player; retn 4)
@@ -744,6 +757,7 @@ const dmc4_players_api g_players = {
     sound_work,
     sound_set,
     sound_floor_weapon,
+    hit_slot_filter,
 };
 
 } // namespace

@@ -17,13 +17,20 @@ namespace {
 // manager; after it the loop leaves to 0x50CDC9. The loop has shifted both trigger masks by then, so slot 8's bit is
 // bit 0 again when esi = 8.
 constexpr uintptr_t kLoopEnd = 0x50CDC4;
+// ... and its turn-on test `test bl, 1 / jz 0x50CDBB` (5 bytes; ebx = the rising bits shifted to this slot): on to
+// 0x50CD96 (getSequenceWork + setCollisionIdx), else 0x50CDBB (the shifts). The turn-off branch before it isn't asked,
+// as in SE.
+constexpr uintptr_t kTurnOn = 0x50CD91;
 constexpr uintptr_t kGetSequenceWork = 0x4A6CE0;   // uModel::getSequenceWork: eax = motion type, ecx = model; push index, page; retn 8
 constexpr int kSeSlot = 8;
 static_assert(offsetof(uCollisionMgr, mpSrcModel) == 0xE0, "uCollisionMgr::mpSrcModel");
 static_assert(offsetof(uCollisionMgr, mMotType) == 0x298, "uCollisionMgr::mMotType");
 
 uintptr_t g_loop_top = 0x50CD5B, g_loop_exit = 0x50CDC9;
-std::unique_ptr<FunctionHook> g_hook;
+uintptr_t g_turn_on = 0x50CD96, g_turn_on_skip = 0x50CDBB;
+std::unique_ptr<FunctionHook> g_hook, g_gate;
+constexpr int kMaxCharacters = 64;
+SlotFilter g_filters[kMaxCharacters] = {};
 int g_state = 0;   // 0 not tried, 1 in, -1 failed
 
 uint16_t sequence_work(uintptr_t model, uint32_t motion_type, int index) {
@@ -50,6 +57,31 @@ int __stdcall wants_se_slot(const uCollisionMgr* mgr) {
     return sequence_work(reinterpret_cast<uintptr_t>(mgr->mpSrcModel), mgr->mMotType, kSeSlot) != 0 ? 1 : 0;
 }
 
+// 1 = the slot may turn on: no filter for the report actor's class, or the filter says so
+int __stdcall slot_allowed(const uCollisionMgr* mgr, int slot) {
+    const uintptr_t actor = reinterpret_cast<uintptr_t>(mgr->mpReportActor);
+    const int character = actor ? player_classes::class_of(actor) : -1;
+    if (character < 0 || character >= kMaxCharacters || !g_filters[character]) {
+        return 1;
+    }
+    return g_filters[character](reinterpret_cast<void*>(actor), slot) ? 1 : 0;
+}
+
+naked void detour_turn_on() {
+    __asm {
+        test bl, 1
+        jz skip
+        push esi
+        push edi
+        call slot_allowed
+        test eax, eax
+        jz skip
+        jmp dword ptr [g_turn_on]
+    skip:
+        jmp dword ptr [g_turn_on_skip]
+    }
+}
+
 naked void detour_loop_end() {
     __asm {
         cmp esi, 8
@@ -68,19 +100,27 @@ naked void detour_loop_end() {
 
 } // namespace
 
+void set_filter(int character, SlotFilter filter) {
+    if (character >= 0 && character < kMaxCharacters) {
+        g_filters[character] = filter;
+    }
+}
+
 bool install() {
     if (g_state) {
         return g_state > 0;
     }
     auto hook = std::make_unique<FunctionHook>(kLoopEnd, (void*)&detour_loop_end);
-    if (!hook->create()) {
-        spdlog::error("HitSlots: no hook at {:x} (uCollisionMgr::move's slot loop)", kLoopEnd);
+    auto gate = std::make_unique<FunctionHook>(kTurnOn, (void*)&detour_turn_on);
+    if (!hook->create() || !gate->create()) {
+        spdlog::error("HitSlots: no hooks at {:x} / {:x} (uCollisionMgr::move's slot loop)", kLoopEnd, kTurnOn);
         g_state = -1;
         return false;
     }
     g_hook = std::move(hook);
+    g_gate = std::move(gate);
     g_state = 1;
-    spdlog::info("HitSlots: own objects run hit slot 8 (SE's)");
+    spdlog::info("HitSlots: own objects run hit slot 8 (SE's); slot filters (SE's isEnableColBit) asked");
     return true;
 }
 

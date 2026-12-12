@@ -43,7 +43,7 @@ extern "C" {
 #endif
 
 #define DMC4_PLUGIN_ABI 1          /* breaking changes: a plugin built for another ABI isn't loaded */
-#define DMC4_PLUGIN_API_VERSION 22 /* additions: functions appended to dmc4_api (and to the tables it points to) */
+#define DMC4_PLUGIN_API_VERSION 23 /* additions: functions appended to dmc4_api (and to the tables it points to) */
 
 #define DMC4_PLUGIN_EXPORT DMC4_EXTERN_C __declspec(dllexport)
 #define DMC4_PLUGIN_ABI_EXPORT() DMC4_PLUGIN_EXPORT uint32_t dmc4_plugin_abi(void) { return DMC4_PLUGIN_ABI; }
@@ -449,6 +449,11 @@ typedef struct dmc4_players_api {
     /* the floor-material landing sound from the weapon attribute table (attr_wp; Dante's Helm Breaker landing, SE
      * requestAttrWpSe(2, floor)): a ray at the player's feet picks the row (uPlayerDante::getMtrlFlg 0x7BEB20) */
     void (*sound_floor_weapon)(void* player);
+    /* ---- version 23 ---- */
+    /* SE's isEnableColBit for a class with an own object: before a hit slot (LMT event table 1 bit, 0-8) of the
+     * player's motion turns on, `filter(player, slot)` is asked; 0 keeps that slot off for this run of its bit (it isn't
+     * asked again until the bit goes off and on). Turning off isn't asked. NULL removes the filter. 1 = set. */
+    int (*hit_slot_filter)(dmc4_plugin* self, int character, int (*filter)(void* player, int slot));
 } dmc4_players_api;
 
 /* ---- rooms (api->rooms, version 4): new room classes, derived from the game's ----

@@ -1,5 +1,5 @@
 #pragma once
-// SE's hit slot 8 for characters with an own object (sdk/OwnObject).
+// SE's hit slot 8 and SE's per-slot check (isEnableColBit) for characters with an own object (sdk/OwnObject).
 //
 // A motion's LMT event table 1 switches hitboxes: slot bit i turns on the .idx row the block names for slot i.
 // DX9's uCollisionMgr::move 0x50CC40 reads slots 0-7; SE's (0x6A7900) reads 0-8, and SE's motions use slot 8 for real
@@ -10,7 +10,13 @@
 
 namespace hit_slots {
 
-// The hook at the end of uCollisionMgr::move's slot loop; true when it's in.
+// SE's uPlayer::isEnableColBit (vtable; SE's loop asks it before a slot turns on, DX9's never does): a character's
+// filter, 1 = the slot may turn on, 0 = it stays off for that run of the bit. Keyed by the registry's character number
+// (player_classes::class_of); asked only for the managers whose report actor is that class's player. nullptr removes.
+using SlotFilter = int (*)(void* player, int slot);
+void set_filter(int character, SlotFilter filter);
+
+// The hooks in uCollisionMgr::move's slot loop (its end test and its turn-on test); true when they're in.
 bool install();
 
 } // namespace hit_slots
