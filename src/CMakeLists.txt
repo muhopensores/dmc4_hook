@@ -889,12 +889,16 @@ add_executable(netplay_memory_pages_smoke EXCLUDE_FROM_ALL
 # Settings schema smoke fixture: drives dev/netplay/NetplaySettings.cpp with a map-backed SwitchReader
 # (no environment mutation) so scripts/test_netplay_ttd.py can prove the config mapping and the save
 # round-trip natively. EXCLUDE_FROM_ALL keeps it out of the normal build.
+# (only when the fixture is there: ff7e4198 added the target without scripts/netplay_settings_smoke.cpp, and the
+# missing source stopped every configure)
+if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/../scripts/netplay_settings_smoke.cpp)
 add_executable(netplay_settings_smoke EXCLUDE_FROM_ALL
     ${CMAKE_CURRENT_SOURCE_DIR}/../scripts/netplay_settings_smoke.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/dev/netplay/NetplaySettings.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/utility/Config.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/utility/String.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/utility/CommandLineArgs.cpp)
+endif()
 
 add_executable(netplay_allocator_import_probe EXCLUDE_FROM_ALL
     ${CMAKE_CURRENT_SOURCE_DIR}/../scripts/netplay_allocator_import_probe.cpp)
