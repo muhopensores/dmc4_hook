@@ -4,6 +4,7 @@
 #include "PlayerShells.hpp"
 #include "PlayerTypes.hpp"
 #include "PlayerClasses.hpp"
+#include "uPlayer.hpp"
 #include "../mods/CharSwitcher.hpp"
 #include "../utility/FunctionHook.hpp"
 #include <spdlog/spdlog.h>
@@ -38,6 +39,15 @@ void __stdcall input_tick(uintptr_t pl) {
             at<float>(pl, 0x1710) = yaw;
         }
         at<uint8_t>(pl, 0x150B) = 1;   // mIsInvincible: uPlayer::isNoDamage
+        // it locks onto what its owner holds (its own pick, from its place and facing, often took another enemy; the
+        // user, 2026-12-12): a held lock is kept by updateLockOn, which only picks when none is held
+        if (const uintptr_t owner = own_object::clone_owner(pl)) {
+            const uPlayer* owner_player = reinterpret_cast<const uPlayer*>(owner);
+            uPlayer* clone_player = reinterpret_cast<uPlayer*>(pl);
+            clone_player->mLockOn.isLockOn = owner_player->mLockOn.isLockOn;
+            clone_player->mLockOn.pTarget = owner_player->mLockOn.pTarget;
+            clone_player->mLockOn.pParent = owner_player->mLockOn.pParent;
+        }
     }
     for (const Tick& t : g_ticks) t.fn(pl, t.user);
 }
