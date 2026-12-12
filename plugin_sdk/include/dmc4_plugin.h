@@ -43,7 +43,7 @@ extern "C" {
 #endif
 
 #define DMC4_PLUGIN_ABI 1          /* breaking changes: a plugin built for another ABI isn't loaded */
-#define DMC4_PLUGIN_API_VERSION 18 /* additions: functions appended to dmc4_api (and to the tables it points to) */
+#define DMC4_PLUGIN_API_VERSION 19 /* additions: functions appended to dmc4_api (and to the tables it points to) */
 
 #define DMC4_PLUGIN_EXPORT DMC4_EXTERN_C __declspec(dllexport)
 #define DMC4_PLUGIN_ABI_EXPORT() DMC4_PLUGIN_EXPORT uint32_t dmc4_plugin_abi(void) { return DMC4_PLUGIN_ABI; }
@@ -425,6 +425,11 @@ typedef struct dmc4_players_api {
     int (*action_index)(void* player, const char* id);   /* in the player's character's list, -1 = none */
     int (*action_on)(void* player, int index);            /* held this tick */
     int (*action_trg)(void* player, int index);           /* pressed this tick */
+    /* ---- version 19 ----
+     * The enemy the player's lock-on holds now (uPlayer mLockOn.pTarget's unit), and its lock-on point (game cm) into
+     * pos3; NULL = none held. Only reads: lockon_target asks the game's getLockOnTarget, which picks a target as it goes
+     * (called every tick, the player couldn't switch targets while moving). A clone holds its owner's. */
+    void* (*lockon_current)(void* player, float* pos3);
 } dmc4_players_api;
 
 /* ---- rooms (api->rooms, version 4): new room classes, derived from the game's ----

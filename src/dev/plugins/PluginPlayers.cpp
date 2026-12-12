@@ -10,6 +10,7 @@
 #include "../../sdk/OwnObject.hpp"
 #include "../../sdk/Clones.hpp"
 #include "../../sdk/Bindings.hpp"
+#include "../../sdk/uPlayer.hpp"
 #include "../../sdk/Players.hpp"
 #include "../../sdk/PlayerClasses.hpp"
 #include "../../sdk/PlayerTypes.hpp"
@@ -588,6 +589,16 @@ int __cdecl action_index(void* player, const char* id) {
 int __cdecl action_on(void* player, int index) { return bindings::action_on((uintptr_t)player, index) ? 1 : 0; }
 int __cdecl action_trg(void* player, int index) { return bindings::action_trg((uintptr_t)player, index) ? 1 : 0; }
 
+void* __cdecl lockon_current(void* player, float* pos3) {
+    if (!actor(player)) return nullptr;
+    const uPlayer* typed_player = static_cast<const uPlayer*>(player);
+    // cLockonTarget (sdk/uActor.hpp): mpModel +8, mPos +0x10
+    const uintptr_t lock_target = reinterpret_cast<uintptr_t>(typed_player->mLockOn.pTarget);
+    if (!lock_target) return nullptr;
+    if (pos3) std::memcpy(pos3, reinterpret_cast<const void*>(lock_target + 0x10), 12);
+    return *reinterpret_cast<void**>(lock_target + 8);
+}
+
 const dmc4_players_api g_players = {
     sizeof(dmc4_players_api),
     count,
@@ -643,6 +654,7 @@ const dmc4_players_api g_players = {
     action_index,
     action_on,
     action_trg,
+    lockon_current,
 };
 
 } // namespace
