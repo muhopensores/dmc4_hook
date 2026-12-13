@@ -16,6 +16,17 @@ namespace lobby {
 
 constexpr int kMaxPlayers = 4;
 
+// A character as it travels: its registry name (sdk/PlayerTypes: "Nero", "Dante", a plugin's "Vergil"), never its
+// number, which follows the order plugins load in and so differs between machines. "" = none / the game's own choice.
+constexpr size_t kNameBytes = 24;
+struct CharacterName {
+    char text[kNameBytes] = {};
+    bool empty() const { return text[0] == 0; }
+};
+CharacterName character_name(int character);       // the registry's name ("" for -1 or past the table; cut at 23 bytes)
+int character_number(const CharacterName& name);   // player_types::find on this machine, -1 when it isn't registered here
+bool same_name(const CharacterName& a, const CharacterName& b);
+
 enum class Where : uint8_t {
     Elsewhere = 0,   // title, menus other than the Mission Menu, loading
     MissionMenu = 1,
@@ -25,7 +36,7 @@ enum class Where : uint8_t {
 // What the host decides for everyone: the players and the rules that change the simulation.
 struct Rules {
     uint8_t players = 2;
-    uint8_t character[kMaxPlayers] = {};   // players 2-4: 0 Nero, 1 Dante (player 1 is the game's own)
+    CharacterName character[kMaxPlayers];   // players 2-4's (player 1 is the start's)
     uint8_t push = 1;
     uint8_t hits = 0;
     uint8_t players_first = 1;
@@ -36,7 +47,7 @@ struct Rules {
 struct Peer {
     bool connected = false;
     uint32_t build = 0;
-    uint8_t character = 0;
+    CharacterName character;   // the character it picked for itself
     Where where = Where::Elsewhere;
     uint8_t rules_version = 0;   // the newest host rules version it has (host_rules)
     uint32_t settings_applied = 0;   // a guest: the hash of the host's settings in force on it
@@ -71,7 +82,7 @@ void update(bool session_running);
 void on_session_start();   // GekkoNet made its own socket on the port
 void on_session_end();     // and destroyed it: the lobby opens the port again
 
-void set_self(uint8_t character, Where where);
+void set_self(const CharacterName& character, Where where);
 const Peer& peer(int player);
 bool all_connected();
 uint32_t build_id();   // this DLL's link time: every machine has to run the same build
@@ -104,9 +115,10 @@ struct Start {
     uint8_t difficulty = 3;   // the Mission Menu's row (Human 0 .. Hell And Hell 6)
     int16_t mission = 1;
     int16_t floor = 1;
-    uint8_t character = 6;    // player 1's, the menu's (0-3 Dante, 4-7 Nero)
+    uint8_t character = 6;    // player 1's, the menu's (0-3 Dante, 4-7 Nero); a plugin character's: its base's
     uint8_t rules = 0;        // the co-op rules as the host had them (kStart* bits): the whole run plays by them
-    uint8_t characters[4] = {};   // players 2-4's (co-op: 0 Nero, 1 Dante) as the host had them: the whole run spawns them so
+    CharacterName characters[4];   // players 2-4's as the host had them: the whole run spawns them so
+    CharacterName player1;    // a registered character other than the bases (character_select), "" = the menu's
 };
 constexpr uint8_t kStartRules = 0x80, kStartPush = 0x01, kStartHits = 0x02, kStartPlayersFirst = 0x04,
                   kStartDtFromPlayers = 0x08;

@@ -63,7 +63,7 @@ constexpr uint32_t kMaxEnemies = 64;   // Macro.cpp scanned 128; 64 caps the wor
 constexpr uint32_t kWireMagic   = 0x444D4334u;   // "DMC4"
 // The layout's version: raised whenever a record's fields change, so builds with other layouts refuse each other's
 // states (and the netdump tool's tables, NetdumpTool.cpp, follow it).
-constexpr uint32_t kWireVersion = 17u;
+constexpr uint32_t kWireVersion = 18u;   // 18: PlayerState::class_fields_hash
 
 // uModel::MotionArray slots carried per unit. Root motion is computed from them, so a restore
 // that leaves them at the live frame replays the wrong translation delta (TTD: the position a
@@ -312,6 +312,10 @@ struct PlayerState {
     uint8_t melee_cancel_permissions2 = 0, jump_cancel_permissions2 = 0, gun_cancel_permissions2 = 0;
     uint8_t buffer_permissions = 0, directional_melee_permissions = 0;
     bool trigger_big_jump = false, trigger_stinger_jump = false;
+    // A plugin player class's own fields (sdk/PlayerClasses: player_classes::fields_checksum, the class's hash of its
+    // values without pointers or per-process numbers; 0 for the base characters): compared only, never written back
+    // (the heap snapshot restores the fields, inside the player object).
+    uint32_t class_fields_hash = 0;
 
     ModelState model;                 // root motion: what the move tick writes into mPos
 };

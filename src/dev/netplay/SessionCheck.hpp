@@ -2,7 +2,8 @@
 // session_check - what every machine of an online session should have the same (Vibed\Coop\online.md "Mods and
 // settings"). The code: the game exe (its sections: the 4 GB patch doesn't count), dmc4_hook.dll and each running plugin
 // DLL, by content hash, never by version (players build their own DLLs, so everyone needs the same files). The lobby sends each machine's list to the host and the host's to every guest
-// (lobby::Blob::Code); a difference is shown in the lobby and logged, and the stage still starts.
+// (lobby::Blob::Code); a difference is shown in the lobby and logged, and the stage still starts, except for the DLL
+// of a plugin whose character is in the session (OnlineComponent::character_problems holds the host's Start).
 #include <string>
 #include <vector>
 

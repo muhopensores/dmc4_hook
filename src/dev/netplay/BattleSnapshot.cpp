@@ -26,6 +26,7 @@
 #include "sdk/cUnit.hpp"
 #include "sdk/sUnit.hpp"
 #include "sdk/PlayerClasses.hpp"
+#include "sdk/PlayerTypes.hpp"
 #include "sdk/sDevil4Main.hpp"
 #include "sdk/sMediator.hpp"
 #include "sdk/sWorkRate.hpp"
@@ -184,7 +185,7 @@ constexpr auto wire(PlayerState& p, Archive& archive)
         p.jump_cancel_permissions1[0], p.jump_cancel_permissions1[1], p.jump_cancel_permissions1[2],
         p.jump_cancel_permissions1[3], p.melee_cancel_permissions2, p.jump_cancel_permissions2,
         p.gun_cancel_permissions2, p.buffer_permissions, p.directional_melee_permissions,
-        p.trigger_big_jump, p.trigger_stinger_jump);
+        p.trigger_big_jump, p.trigger_stinger_jump, p.class_fields_hash);
     if (zpp::bits::failure(result)) {
         return result;
     }
@@ -868,10 +869,12 @@ static void capture_gate(uEnemy_Old* enemy, BattleGateState& out)
     uintptr_t target_vtable = 0;
     if (!target || !read_unit_vtable((const cUnit*)target, target_vtable)) {
         out.target_kind = 0;       // null or stale: restore clears it instead of preserving it
-    } else if (player_classes::base_vtable(target_vtable) == kNeroVtbl || player_classes::base_vtable(target_vtable) == kDanteVtbl) {
+    } else if ((player_classes::base_vtable(target_vtable) == kNeroVtbl || player_classes::base_vtable(target_vtable) == kDanteVtbl) &&
+               ((const uPlayer_old*)target)->padID < 4) {
         out.target_kind = 1;
         out.target_player = ((const uPlayer_old*)target)->padID;
-    } else {
+    } else {   // also a player-class unit that is no player (a clone: control number 0xFE, sdk/Clones), which the padID
+               // can't name when there are several
         out.target_kind = 0xFF;   // valid non-player: no identity to restore by
     }
     const char* lockon = base + kLockOnOffset;
@@ -1216,10 +1219,19 @@ static void apply_enemy(uEnemy_Old* enemy, const EnemyState& snap)
 }
 
 // uPlayer_old's fields from +0x14CD0 on are uPlayerDante's: a uPlayerNero ends at +0xD690, so for him they are another
-// heap block's bytes (left 0 in the snapshot, never written back).
+// heap block's bytes (left 0 in the snapshot, never written back). An own-object class (sdk/OwnObject: SE Vergil) plays
+// Dante's role on a plain uPlayer of kObjectSize + its fields, so it has none of them either.
 static bool has_dante_fields(const uPlayer_old* player)
 {
-    return *(const uint32_t*)((const char*)player + 0x1494) != 1;   // uPlayer::mPlayerID, 1 = Nero
+    return *(const uint32_t*)((const char*)player + 0x1494) != 1 &&   // uPlayer::mPlayerID, 1 = Nero
+        player_types::has_base_object((uintptr_t)player);
+}
+
+// The Exceed level and timer (+0xCCE8 / +0xCDBC) are Nero's and Dante's objects' bytes; on an own-object class they lie
+// in its coat block (sdk/OwnObject.hpp: +0x52C0 .. +0xCFC0), which the snapshot leaves alone.
+static bool has_exceed_fields(const uPlayer_old* player)
+{
+    return player_types::has_base_object((uintptr_t)player);
 }
 
 static bool capture_player(uPlayer_old* player, PlayerState& snap)
@@ -1286,8 +1298,10 @@ static bool capture_player(uPlayer_old* player, PlayerState& snap)
     snap.max_dt = player->maxDT;
     snap.dt_active = dante ? player->dtActive : false;
     snap.dt_outfit = dante ? player->dtOutfit : false;
-    snap.exceed_level = player->exceedLevel;
-    snap.exceed_timer = player->exceedTimer;
+    if (has_exceed_fields(player)) {
+        snap.exceed_level = player->exceedLevel;
+        snap.exceed_timer = player->exceedTimer;
+    }
     snap.can_exceed = player->canExceed;
     snap.is_exceeding = player->isExceeding;
     if (dante) {
@@ -1328,6 +1342,7 @@ static bool capture_player(uPlayer_old* player, PlayerState& snap)
     snap.tilt_back_forward = player->tiltBackForward;
     snap.trigger_big_jump = player->triggerBigJump;
     snap.trigger_stinger_jump = player->triggerStingerJump;
+    snap.class_fields_hash = player_classes::fields_checksum((uintptr_t)player);
     return capture_model((uModel*)player, snap.model);
 }
 
@@ -1396,8 +1411,10 @@ static void apply_player(uPlayer_old* player, const PlayerState& snap)
         player->dtActive = snap.dt_active;
         player->dtOutfit = snap.dt_outfit;
     }
-    player->exceedLevel = snap.exceed_level;
-    player->exceedTimer = snap.exceed_timer;
+    if (has_exceed_fields(player)) {
+        player->exceedLevel = snap.exceed_level;
+        player->exceedTimer = snap.exceed_timer;
+    }
     player->canExceed = snap.can_exceed;
     player->isExceeding = snap.is_exceeding;
     if (dante) {

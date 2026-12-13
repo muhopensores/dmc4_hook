@@ -210,65 +210,8 @@ void save(utility::Config& cfg, int mode)
     cfg.set<int>("netplay_probe_depth", s.probe.depth);
     cfg.set<int>("netplay_probe_interval", s.probe.interval);
     cfg.set<bool>("netplay_probe_random_first", s.probe.random_first);
-    cfg.set<bool>("test_no_resync", s.test.no_resync);
-    cfg.set<bool>("test_no_reseed", s.test.no_reseed);
-    cfg.set<bool>("test_no_route", s.test.no_route);
-    cfg.set<bool>("test_net_split", s.test.net_split);
-    cfg.set("test_random_live", std::string(s.test.random_live == RandomLive::Moves ? "moves" : (s.test.random_live == RandomLive::Buttons ? "buttons" : "off")));
-    cfg.set<int>("test_pause_frame", s.test.pause.frame);
-    cfg.set<int>("test_pause_control", s.test.pause.control);
-    cfg.set<int>("test_pause_length", s.test.pause.length);
-    cfg.set<int>("test_desync_frame", s.test.desync.frame);
-    cfg.set<int>("test_desync_control", s.test.desync.control);
-    cfg.set<int>("test_desync_every", s.test.desync.every);
-    cfg.set<int>("test_stray_control", s.test.stray.control);
-    cfg.set<int>("test_stray_line", s.test.stray.line);
-    cfg.set<int>("test_stray_every", s.test.stray.every);
-    cfg.set<int>("test_rng_skew_amount", s.test.rng_skew.amount);
-    cfg.set<int>("test_rng_skew_control", s.test.rng_skew.control);
-    cfg.set<int>("test_room_every", s.test.room_every);
-    cfg.set<int>("test_spawn_every", s.test.spawn_every);
-    cfg.set<int>("test_spawn_most", s.test.spawn_most);
-    cfg.set<int>("test_leave_at", s.test.leave_at);
-    cfg.set<int>("test_quit_at", s.test.quit_at);
-    cfg.set<int>("test_restart_at", s.test.restart_at);
-    cfg.set("coop_unit_raw", s.diag.unit_raw);
-    std::string lines;
-    for (size_t i = 0; i < s.diag.resync_lines.size(); ++i) {
-        char part[16];
-        snprintf(part, sizeof part, "%s%d", i ? "," : "", s.diag.resync_lines[i]);
-        lines += part;
-    }
-    cfg.set("coop_resync_lines", lines);
-    cfg.set<bool>("test_unit_hash", s.diag.unit_hash);
-    cfg.set<int>("unit_upto", s.diag.unit_upto);
-    cfg.set<int>("unit_keep", s.diag.unit_keep);
-    char hex[16];
-    snprintf(hex, sizeof hex, "%x", s.diag.resync_log_vt);
-    cfg.set("coop_resync_log_vt", std::string(hex));
-    cfg.set<bool>("diag_shake_log", s.diag.shake_log);
-    cfg.set<bool>("diag_shl_log", s.diag.shl_log);
-    cfg.set<bool>("diag_emj_raw", s.diag.emj_raw);
-    cfg.set<bool>("diag_cam_raw", s.diag.cam_raw);
-    cfg.set<bool>("diag_rng_trace", s.diag.rng_trace);
-    cfg.set<bool>("diag_rng_hist", s.diag.rng_hist);
-    snprintf(hex, sizeof hex, "%x", s.diag.rng_stack);
-    cfg.set("coop_rng_stack", std::string(hex));
-    cfg.set<int>("diag_watch_from", s.diag.watch_from);
-    cfg.set<bool>("diag_watch_perm", s.diag.watch_perm);
-    cfg.set<int>("diag_perm_player", s.diag.perm_player);
-    cfg.set<bool>("diag_watch_joint", s.diag.watch_joint);
-    cfg.set<int>("diag_joint_line", s.diag.joint_line);
-    cfg.set<bool>("diag_watch_frustum", s.diag.watch_frustum);
-    cfg.set<bool>("diag_watch_speed", s.diag.watch_speed);
-    cfg.set<bool>("diag_rng_watch", s.diag.rng_watch);
-    cfg.set<bool>("diag_probe_vary", s.diag.probe_vary);
-    cfg.set<bool>("diag_probe_coop", s.diag.probe_coop);
-    cfg.set<int>("diag_probe_settle", s.diag.probe_settle);
-    snprintf(hex, sizeof hex, "%x", s.diag.watch_offset);
-    cfg.set("coop_watch_offset", std::string(hex));
-    cfg.set<bool>("diag_trace_models", s.diag.trace_models);
-    cfg.set<bool>("diag_trace_units", s.diag.trace_units);
+    // The test and diagnostic switches (s.test, s.diag) come from DMC4_* environment variables only (load_from), so
+    // they aren't written: nothing reads them back from the cfg.
 }
 
 } // namespace netplay_settings

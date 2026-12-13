@@ -1,10 +1,12 @@
 #include "AfterImage.hpp"
 #include "../sdk/Custom.hpp"
 #include "../sdk/Devil4.hpp"
+#include "../sdk/FrameHooks.hpp"
 #include "../sdk/InputCommand.hpp"
 #include "../sdk/LocalWorld.hpp"
 #include "../sdk/MtDTI.hpp"
 #include "../sdk/Players.hpp"
+#include "../sdk/PlayerTypes.hpp"
 #include "../sdk/RimGlow.hpp"
 #include "../sdk/sArea.hpp"
 #include "../sdk/sUnit.hpp"
@@ -317,7 +319,8 @@ struct Clone : CustomUnit<Clone> {
         for (int k = 0; k < kFixed; ++k) {
             auto* src = k == 0 ? body : (uDevil4Model*)(pl + kPartModels[k - 1]);
             sources.push_back((uintptr_t)src);
-            const uintptr_t rep = replacement(character, k);
+            // the replacement models are Dante's / Nero's: a class on an own object (Vergil, in Dante's role) keeps its own
+            const uintptr_t rep = player_types::has_base_object(pl) ? replacement(character, k) : 0;
             take(k, src, rep ? rep : src->mpRModel, want);
         }
         int k = kFixed;
@@ -567,6 +570,11 @@ namespace {
 bool spawn_copy(uintptr_t pl, bool warm) {
     static const bool off = test_switch("DMC4_TEST_NO_AFTERIMAGE") != nullptr;   // test: no copies, whatever the settings
     if (!pl || off) return false;
+    // rollback netplay drives the ticks: no copies. Even in the local world, a copy reads and poses its source player's
+    // models every frame at FRAME_END, and after a rewind those are the restored ones: with slow time's trail on, both
+    // sessions of 2026-12-13 crashed within minutes on freed collision / material blocks of Vergil's objects, and never
+    // with the copies off. Offline unchanged.
+    if (frame_hooks::ticks_driven()) return false;
     // the copies are only drawn: with the local world on they live in it, out of the rollback's heaps (a rewind would
     // free them under the pool), made and set up (their models' joints and materials) in its heap, moved on its line
     local_world::Scope local;

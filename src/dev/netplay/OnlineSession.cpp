@@ -32,6 +32,8 @@
 #include "sdk/Devil4.hpp"
 #include "sdk/NetInput.hpp"
 #include "sdk/PlayerTypes.hpp"
+#include "sdk/CharacterSelect.hpp"
+#include "dev/plugins/PluginHost.hpp"
 #include "dev/coop/CoopPvp.hpp"
 #include "dev/coop/Coop.hpp"
 #include "mods/ArcadeMode.hpp"
@@ -65,6 +67,52 @@ uint8_t rules_bits(const lobby::Rules& r)
 {
     return (uint8_t)((r.push ? lobby::kStartPush : 0) | (r.hits ? lobby::kStartHits : 0) |
         (r.players_first ? lobby::kStartPlayersFirst : 0) | (r.dt_from_players ? lobby::kStartDtFromPlayers : 0));
+}
+
+// A character name as text (a peer's bytes need not end in 0).
+static std::string name_text(const lobby::CharacterName& name)
+{
+    return std::string(name.text, strnlen(name.text, lobby::kNameBytes));
+}
+
+// A character name from the wire as this machine's number. A name not registered here (a plugin this machine lacks)
+// gives `fallback`, said on screen once per name: the host's Start refuses such a session (character_problems), so
+// it shows only before the host's check has this machine's code list, or with the command line's fixed players.
+static int character_here(const lobby::CharacterName& name, int fallback)
+{
+    if (name.empty()) {
+        return fallback;
+    }
+    const int character = lobby::character_number(name);
+    if (character >= 0) {
+        return character;
+    }
+    static std::string said;
+    const std::string text = name_text(name);
+    if (said != text) {
+        said = text;
+        const std::string line = fmt::format("netplay: the character {} isn't on this machine (its plugin is missing)", text);
+        probe_log(line.c_str());
+        utility::screen(std::string(line), 0xFF4C4CFF);
+    }
+    return fallback;
+}
+
+// The "plugin <file> <hash>" line of a code list (session_check::code_text), "" when it has none for that file.
+static std::string plugin_line(const std::string& code, const std::string& file)
+{
+    const std::string head = "plugin " + file + " ";
+    for (size_t at = 0; at < code.size();) {
+        size_t end = code.find('\n', at);
+        if (end == std::string::npos) {
+            end = code.size();
+        }
+        if (code.compare(at, head.size(), head) == 0) {
+            return code.substr(at, end - at);
+        }
+        at = end + 1;
+    }
+    return {};
 }
 
 // diagnostics: what one presented frame of online play costs (the stats line every 600 frames)
@@ -800,24 +848,39 @@ bool OnlineComponent::session_wanted() const
     return lobby::local() >= 0 && num_players >= 2 && ArcadeMode::launches_taken() != launch_mark;
 }
 
-// Player 1 is the start's character in Bloody Palace (player_types::set_player1 at the start); a stage where it
-// isn't can't play together: said on screen (uPlayer mPlayerID +0x1494: 0 Dante, 1 Nero).
+// Player 1 is the start's character: a plugin character the host picked (character_select at the start), or in
+// Bloody Palace the menu's base (the same); a stage where it isn't can't play together: said on screen (uPlayer
+// mPlayerID +0x1494: 0 Dante, 1 Nero).
 void OnlineComponent::check_start_character() const
 {
     const uintptr_t p1 = player_info::player(0);
-    if (lobby_kind == lobby::Kind::Fixed || !last_start.bloody_palace || !p1) {
+    if (lobby_kind == lobby::Kind::Fixed || !p1) {
         return;
     }
-    const bool want_nero = last_start.character >= 4;
-    const bool nero = *(const uint32_t*)(p1 + 0x1494) == 1;
-    if (nero == want_nero) {
-        return;
+    std::string text;
+    if (!last_start.player1.empty()) {
+        const int want = lobby::character_number(last_start.player1);
+        const int here = player_types::of(p1);
+        if (want >= 0 && here == want) {
+            return;
+        }
+        const char* here_name = player_types::name(here);
+        text = fmt::format("netplay: player 1 is {} here, but the start says {}: this stage won't play the same as the "
+            "others'", here_name ? here_name : "?", name_text(last_start.player1));
+    } else {
+        if (!last_start.bloody_palace) {
+            return;
+        }
+        const bool want_nero = last_start.character >= 4;
+        const bool nero = *(const uint32_t*)(p1 + 0x1494) == 1;
+        if (nero == want_nero) {
+            return;
+        }
+        text = fmt::format("netplay: player 1 is {} here, but the start says {}: this stage won't play the same as the "
+            "others'", nero ? "Nero" : "Dante", want_nero ? "Nero" : "Dante");
     }
-    char text[160];
-    snprintf(text, sizeof text, "netplay: player 1 is %s here, but the start says %s: this stage won't play the same as the "
-        "others'", nero ? "Nero" : "Dante", want_nero ? "Nero" : "Dante");
-    utility::screen(text, 0xFF4C4CFF);
-    probe_log(text);
+    probe_log(text.c_str());
+    utility::screen(std::move(text), 0xFF4C4CFF);
 }
 
 void OnlineComponent::on_stage_start()
@@ -872,6 +935,10 @@ void OnlineComponent::arm_from_command_line()
                 start_difficulty = std::clamp(utility::get_argument("-difficulty"), 0, 6);
             }
             auto_start_character = utility::get_argument("-character");
+            char player1_arg[64] = {};
+            if (utility::get_argument("-p1char", player1_arg, sizeof player1_arg)) {
+                start_pick = player1_arg;   // player 1 as a registered character by name (-p1char Vergil)
+            }
         } else {
             lobby_kind = lobby::Kind::Join;
             strncpy_s(join_address, value, _TRUNCATE);
@@ -903,9 +970,16 @@ void OnlineComponent::arm_from_command_line()
             peers[control].port = (uint16_t)atoi(value);
         }
         sprintf_s(name, "-pl%dchar", control);
-        const int c = utility::get_argument(name);
-        if (c > -1) {
-            coop::players[control].character = c;
+        char character_arg[64] = {};
+        if (utility::get_argument(name, character_arg, sizeof character_arg)) {
+            // a registry number, or a name ("Vergil", "pl030"): a name is the same character on every machine, a
+            // number follows the order plugins load in
+            char* end = nullptr;
+            const long number = std::strtol(character_arg, &end, 10);
+            const int character = end != character_arg && *end == 0 ? (int)number : player_types::find(character_arg);
+            if (character >= 0 && character < player_types::count()) {
+                coop::players[control].character = character;
+            }
         }
     }
     if (highest < 0) {
@@ -1169,7 +1243,8 @@ bool OnlineComponent::files_known() const
     return true;
 }
 
-// The host: every guest's code list arrived and was checked (differences don't hold the start: the lobby shows them).
+// The host: every guest's code list arrived and was checked (differences don't hold the start, the lobby shows them,
+// except a plugin whose character is in use: character_problems).
 bool OnlineComponent::code_known() const
 {
     for (int i = 1; i < num_players && i < lobby::kMaxPlayers; ++i) {
@@ -1299,8 +1374,9 @@ void OnlineComponent::draw_code_check()
         ImGui::SameLine();
         gui::help_marker(_("Every machine should run the same game exe, the same dmc4_hook.dll file and the same running "
                            "plugins, compared by their contents: two builds of one version still differ, so share one "
-                           "build's files. The 4 GB patch of the exe doesn't count. The stage still starts, but the "
-                           "games can go out of sync wherever the code differs. Nothing is sent: the one who differs gets the files themselves"));
+                           "build's files. The 4 GB patch of the exe doesn't count. The stage still starts (unless it's "
+                           "the plugin of a character in the session), but the games can go out of sync wherever the "
+                           "code differs. Nothing is sent: the one who differs gets the files themselves"));
     }
     for (int i = 0; i < num_players && i < lobby::kMaxPlayers; ++i) {
         const FileCheck& f = file_check[i];
@@ -1423,10 +1499,31 @@ void OnlineComponent::draw_start_picker()
         ImGui::SameLine();
         gui::help_marker(_("The Bloody Palace floor every machine starts from (1-101)"));
     }
+    // the menu's four, then every registered character beyond the bases (a plugin's), by name
+    std::vector<const char*> items(std::begin(characters), std::end(characters));
+    for (int character = 0; character < player_types::count(); ++character) {
+        if (character != player_types::kNero && character != player_types::kDante && player_types::name(character)) {
+            items.push_back(player_types::name(character));
+        }
+    }
+    int current = std::clamp(start_character, 0, (int)IM_ARRAYSIZE(characters) - 1);
+    for (size_t item = IM_ARRAYSIZE(characters); item < items.size() && !start_pick.empty(); ++item) {
+        if (_stricmp(items[item], start_pick.c_str()) == 0) {
+            current = (int)item;
+        }
+    }
     ImGui::SetNextItemWidth(Mod::sameLineItemWidth);
-    ImGui::Combo(_("Player 1 as"), &start_character, characters, IM_ARRAYSIZE(characters));
+    if (ImGui::Combo(_("Player 1 as"), &current, items.data(), (int)items.size())) {
+        if (current < (int)IM_ARRAYSIZE(characters)) {
+            start_character = current;
+            start_pick.clear();
+        } else {
+            start_pick = items[current];
+        }
+    }
     ImGui::SameLine();
-    gui::help_marker(_("Your character (players 2-4 pick theirs above)"));
+    gui::help_marker(_("Your character (players 2-4 pick theirs above). Characters added by plugins are listed after "
+                       "the game's: every machine needs the same plugin DLL to start"));
     bool everyone_ready = lobby::all_connected();
     for (int i = 0; i < num_players; ++i) {
         if (i != local_control && lobby::peer(i).where != lobby::Where::MissionMenu) {
@@ -1434,7 +1531,9 @@ void OnlineComponent::draw_start_picker()
         }
     }
     const bool here_in_menu = mission_menu::in_mission_menu();
-    const bool can_start = lobby::all_connected() && code_known() && settings_ok() && everyone_ready && here_in_menu;
+    const std::vector<std::string> problems = character_problems();
+    const bool can_start = lobby::all_connected() && code_known() && settings_ok() && everyone_ready && here_in_menu &&
+        problems.empty();
     if (!can_start) {
         ImGui::BeginDisabled();
     }
@@ -1464,6 +1563,67 @@ void OnlineComponent::draw_start_picker()
         ImGui::SameLine();
         ImGui::TextDisabled(_("(not everyone is in the Mission Menu)"));
     }
+    for (const std::string& problem : problems) {
+        ImGui::PushTextWrapPos(0.0f);
+        ImGui::TextColored(ImVec4(1.0f, 0.3f, 0.3f, 1.0f), _("Can't start: %s"), problem.c_str());
+        ImGui::PopTextWrapPos();
+    }
+    if (!problems.empty()) {
+        ImGui::SameLine();
+        gui::help_marker(_("A character added by a plugin plays only where that plugin runs, and the same DLL file on "
+                           "every machine: another build of it plays the character differently and the games go out of "
+                           "sync. Share the plugin's DLL, or pick another character"));
+    }
+}
+
+// The host: what keeps the session's characters from playing the same on every machine, one line each (none: Start
+// can go). A guest's pick that isn't registered here, and for every plugin character in use (player 1's pick, players
+// 2-4) a guest whose code list hasn't the same DLL of its plugin (session_check's "plugin <file> <hash>" lines). Other
+// code differences only warn (draw_code_check).
+std::vector<std::string> OnlineComponent::character_problems() const
+{
+    std::vector<std::string> problems;
+    if (!lobby::is_open() || !lobby::host()) {
+        return problems;
+    }
+    std::vector<int> in_use;
+    const int pick = start_pick.empty() || auto_start_character >= 0 ? -1 : player_types::find(start_pick.c_str());
+    if (pick >= 0) {
+        in_use.push_back(pick);
+    } else if (!start_pick.empty() && auto_start_character < 0) {
+        problems.push_back(fmt::format("player 1's {} isn't on this machine", start_pick));
+    }
+    for (int i = 1; i < num_players && i < coop::kMaxPlayers && i < lobby::kMaxPlayers; ++i) {
+        const lobby::Peer& peer = lobby::peer(i);
+        if (i != local_control && peer.connected && !peer.character.empty() && lobby::character_number(peer.character) < 0) {
+            problems.push_back(fmt::format("player {} plays {}, which isn't on this machine", i + 1, name_text(peer.character)));
+        }
+        in_use.push_back(coop::players[i].character);
+    }
+    const std::string& mine = session_check::code_text();
+    std::vector<std::string> checked;
+    for (const int character : in_use) {
+        const std::string file = plugins::character_file(character);
+        if (file.empty() || std::find(checked.begin(), checked.end(), file) != checked.end()) {
+            continue;
+        }
+        checked.push_back(file);
+        const std::string line = plugin_line(mine, file);
+        const char* character_name = player_types::name(character);
+        for (int i = 1; i < num_players && i < lobby::kMaxPlayers; ++i) {
+            if (i == local_control || !code_check[i].known) {
+                continue;   // a list not in yet holds the start anyway (code_known)
+            }
+            const std::string theirs = plugin_line(code_check[i].seen, file);
+            if (theirs == line) {
+                continue;
+            }
+            const char* what = theirs.empty() ? "doesn't run" : "has another build of";
+            problems.push_back(fmt::format("player {} {} {} ({})", i + 1, what, file,
+                character_name ? character_name : "?"));
+        }
+    }
+    return problems;
 }
 
 // The lobby (Lobby.hpp): opened by Open the lobby / Join (or the command line), closed by Leave; between stages it
@@ -1537,6 +1697,10 @@ bool OnlineComponent::start_for_everyone()
             0xFF9ACDFF);
         return false;
     }
+    if (const std::vector<std::string> problems = character_problems(); !problems.empty()) {
+        utility::screen(fmt::format("netplay: can't start: {}", problems.front()), 0xFF4C4CFF);
+        return false;
+    }
     static const int character_values[] = { 4, 0, 6, 2 };   // the Mission Menu's, for the picker's characters
     lobby::Start s;
     s.id = ++start_id;
@@ -1546,8 +1710,13 @@ bool OnlineComponent::start_for_everyone()
     s.floor = (int16_t)start_floor;
     s.character = (uint8_t)(auto_start_character >= 0 ? auto_start_character
         : character_values[std::clamp(start_character, 0, (int)IM_ARRAYSIZE(character_values) - 1)]);
+    const int pick = start_pick.empty() || auto_start_character >= 0 ? -1 : player_types::find(start_pick.c_str());
+    if (pick >= 0 && pick != player_types::kNero && pick != player_types::kDante) {
+        s.player1 = lobby::character_name(pick);
+        s.character = player_types::is_nero_base(pick) ? 4 : 0;   // its base's plain row of the menu
+    }
     for (int i = 0; i < coop::kMaxPlayers; ++i) {
-        s.characters[i] = (uint8_t)coop::players[i].character;
+        s.characters[i] = lobby::character_name(coop::players[i].character);
     }
     s.rules = lobby::kStartRules | rules_bits();
     lobby::start(s);
@@ -1571,7 +1740,7 @@ void OnlineComponent::do_start(const lobby::Start& s)
         }
     }
     for (int i = 1; i < coop::kMaxPlayers; ++i) {
-        coop::players[i].character = s.characters[i] <= 1 ? s.characters[i] : 0;
+        coop::players[i].character = character_here(s.characters[i], player_types::kNero);
     }
     coop::forget_carry();
     if (!lobby::host() && (s.rules & lobby::kStartRules)) {
@@ -1593,11 +1762,19 @@ void OnlineComponent::do_start(const lobby::Start& s)
     last_start = s;
     launch_mark = ArcadeMode::launches_taken();
     run_started = false;
-    player_types::set_player1(s.bloody_palace ? (s.character >= 4 ? player_types::kNero : player_types::kDante) : -1);
-    char text[120];
-    snprintf(text, sizeof text, "lobby start %u: %s %d, difficulty %d, player 1 as %d", (unsigned)s.id,
+    // Player 1 for this run, over this machine's own pick (character_select; applied at the frame's end): the host's
+    // plugin character, else in Bloody Palace the menu's base (an area made earlier keeps its own player byte:
+    // PlayerTypes.hpp), else the game's own choice.
+    const std::string player1 = name_text(s.player1);
+    if (!player1.empty()) {
+        character_here(s.player1, -1);   // said on screen when it isn't registered here
+    }
+    character_select::set_player1(!player1.empty() ? player1.c_str()
+        : s.bloody_palace ? (s.character >= 4 ? "Nero" : "Dante") : "", false);
+    char text[160];
+    snprintf(text, sizeof text, "lobby start %u: %s %d, difficulty %d, player 1 as %d%s%s", (unsigned)s.id,
         s.bloody_palace ? "Bloody Palace floor" : "mission", s.bloody_palace ? s.floor : s.mission, s.difficulty,
-        s.character);
+        s.character, player1.empty() ? "" : " ", player1.c_str());
     probe_log(text);
 }
 
@@ -1634,7 +1811,7 @@ void OnlineComponent::leave(LeaveKind kind)
         }
     }
     connect_requested = false;
-    player_types::set_player1(-1);
+    character_select::end_session();   // this machine's own pick for player 1 again
     hold_synced_lines(false);
     end_session();
     lobby::close();
@@ -1669,14 +1846,14 @@ void OnlineComponent::lobby_frame()
             coop::players[local_control].character = locked_pick;   // the pick made during the run, now
         }
         locked_pick = -1;
-        player_types::set_player1(-1);
+        character_select::end_session();
         probe_log("lobby: back in the Mission Menu: the run played together is over");
     }
     const lobby::Where where = mission_menu::in_mission_menu() ? lobby::Where::MissionMenu
         : player_info::player(0) ? lobby::Where::Stage : lobby::Where::Elsewhere;
     if (run_locked) {
         for (int i = 1; i < coop::kMaxPlayers; ++i) {
-            const int want = last_start.characters[i] <= 1 ? last_start.characters[i] : 0;
+            const int want = character_here(last_start.characters[i], player_types::kNero);
             if (coop::players[i].character != want) {
                 if (i == local_control) {
                     locked_pick = coop::players[i].character;   // the panel's change: sent for the next start
@@ -1685,7 +1862,8 @@ void OnlineComponent::lobby_frame()
             }
         }
     }
-    lobby::set_self((uint8_t)(run_locked && locked_pick >= 0 ? locked_pick : coop::players[local_control].character), where);
+    lobby::set_self(lobby::character_name(run_locked && locked_pick >= 0 ? locked_pick
+                                                                          : coop::players[local_control].character), where);
     lobby::update(session != nullptr);
     if (lobby::kind() != lobby::Kind::Fixed && lobby::roster_serial() != roster_seen) {
         roster_seen = lobby::roster_serial();
@@ -1712,6 +1890,22 @@ void OnlineComponent::lobby_frame()
         }
     }
     if (lobby::host()) {
+        // what holds Start for the characters, said once whenever it changes (the panel shows it too)
+        static std::string problems_said;
+        const std::vector<std::string> problems = character_problems();
+        std::string problems_text;
+        for (const std::string& problem : problems) {
+            problems_text += (problems_text.empty() ? "" : "; ") + problem;
+        }
+        if (problems_text != problems_said) {
+            problems_said = problems_text;
+            const std::string line = problems_text.empty() ? std::string("lobby: the characters can start")
+                                                           : "lobby: can't start: " + problems_text;
+            probe_log(line.c_str());
+            if (!problems_text.empty()) {
+                utility::screen("netplay: can't start: " + problems_text, 0xFF4C4CFF);
+            }
+        }
         // the host's edits of the registered settings: a version every guest has is the one its input names
         host_rules::host_frame();
         const uint8_t v = host_rules::latest();
@@ -1725,7 +1919,8 @@ void OnlineComponent::lobby_frame()
             host_rules::set_in_force(v);
         }
         if (auto_start_players > 1 && !auto_started && num_players >= auto_start_players && lobby::all_connected() &&
-            code_known() && settings_ok() && files_known() && mission_menu::in_mission_menu()) {
+            code_known() && settings_ok() && files_known() && character_problems().empty() &&
+            mission_menu::in_mission_menu()) {
             bool all_waiting = true;
             for (int i = 1; i < num_players; ++i) {
                 all_waiting &= lobby::peer(i).where == lobby::Where::MissionMenu;
@@ -1747,10 +1942,10 @@ void OnlineComponent::lobby_frame()
                 utility::screen(fmt::format("netplay: {} {}", i == 0 ? std::string("the host") : fmt::format("player {}", i + 1),
                     p.connected ? (p.build == lobby::build_id() ? "is here" : "is here, with another build of dmc4_hook")
                                 : "left"), p.connected && p.build == lobby::build_id() ? 0xFF9ACDFF : 0xFF4C4CFF);
-                char text[120];
-                snprintf(text, sizeof text, "lobby: player %d %s (build %s, where %d, character %d)", i + 1,
+                char text[160];
+                snprintf(text, sizeof text, "lobby: player %d %s (build %s, where %d, character %s)", i + 1,
                     p.connected ? "connected" : "left", p.build == lobby::build_id() ? "same" : "other", (int)p.where,
-                    (int)p.character);
+                    name_text(p.character).c_str());
                 probe_log(text);
             }
         }
@@ -1761,9 +1956,12 @@ void OnlineComponent::lobby_frame()
         for (int i = 1; i < num_players && i < lobby::kMaxPlayers; ++i) {
             // each player picks their own character; the host spawns them so (from the next start, during a run)
             if (i != local_control && lobby::peer(i).connected && !run_locked) {
-                coop::players[i].character = lobby::peer(i).character;
+                // a name not registered here keeps the old pick: character_problems holds the start meanwhile
+                if (const int pick = lobby::character_number(lobby::peer(i).character); pick >= 0) {
+                    coop::players[i].character = pick;
+                }
             }
-            r.character[i] = (uint8_t)coop::players[i].character;
+            r.character[i] = lobby::character_name(coop::players[i].character);
         }
         r.push = coop_pvp::push;
         r.hits = coop_pvp::hits;
@@ -1782,7 +1980,7 @@ void OnlineComponent::lobby_frame()
     }
     for (int i = 1; i < lobby::kMaxPlayers; ++i) {
         if (i != local_control && !run_locked) {
-            coop::players[i].character = r.character[i];
+            coop::players[i].character = character_here(r.character[i], coop::players[i].character);
         }
     }
     if (!run_locked && !session) {

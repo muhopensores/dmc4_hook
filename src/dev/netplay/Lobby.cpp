@@ -1,6 +1,7 @@
 #include "Lobby.hpp"
 #include "NetLink.hpp"
 #include "../../sdk/HostRules.hpp"
+#include "../../sdk/PlayerTypes.hpp"
 
 #include "gekkonet.h"
 
@@ -25,7 +26,7 @@ constexpr size_t kChunkBytes = 1100;       // under net_link's 1200-byte message
 constexpr size_t kMaxBlobBytes = 1u << 20;
 constexpr double kBlobEvery = 1000.0;
 constexpr double kStartEvery = 250.0;
-constexpr uint32_t kMagic = 0x3259424Cu;   // "LBY2"
+constexpr uint32_t kMagic = 0x3359424Cu;   // "LBY3": characters by name
 constexpr double kHelloEvery = 500.0;
 constexpr double kRulesEvery = 1000.0;
 constexpr double kTimeout = 2000.0;
@@ -38,10 +39,11 @@ struct Hello {
     uint32_t magic;
     uint32_t build;
     uint8_t player;
-    uint8_t character;
     uint8_t where;
     uint8_t rules_version;
+    uint8_t spare;
     uint32_t settings_applied;   // a guest: the hash of the host's settings in force on it
+    CharacterName character;
 };
 struct RulesMessage {
     uint32_t magic;
@@ -102,7 +104,7 @@ bool g_gone[kMaxPlayers] = {};   // host: left during a session, taken out of th
 
 Peer g_peers[kMaxPlayers];
 double g_seen[kMaxPlayers] = {};
-uint8_t g_self_character = 0;
+CharacterName g_self_character;
 Where g_self_where = Where::Elsewhere;
 double g_last_hello = -1e9;
 double g_last_rules = -1e9;
@@ -670,8 +672,8 @@ void update(bool session_running)
     }
     if (t - g_last_hello >= kHelloEvery) {
         g_last_hello = t;
-        const Hello h{kMagic, build_id(), (uint8_t)(g_local < 0 ? kNobody : g_local), g_self_character,
-            (uint8_t)g_self_where, host_rules::newest_received(), g_settings_applied_self};
+        const Hello h{kMagic, build_id(), (uint8_t)(g_local < 0 ? kNobody : g_local), (uint8_t)g_self_where,
+            host_rules::newest_received(), 0, g_settings_applied_self, g_self_character};
         send_all(kHello, &h, sizeof h);
         if (g_cfg.kind == Kind::Host) {
             send_roster();
@@ -790,7 +792,28 @@ uint32_t settings_applied(int player)
     return player >= 0 && player < kMaxPlayers ? g_peers[player].settings_applied : 0;
 }
 
-void set_self(uint8_t character, Where where)
+CharacterName character_name(int character)
+{
+    CharacterName out;
+    if (const char* text = character >= 0 ? player_types::name(character) : nullptr) {
+        strncpy_s(out.text, text, _TRUNCATE);
+    }
+    return out;
+}
+
+int character_number(const CharacterName& name)
+{
+    char text[kNameBytes + 1] = {};
+    std::memcpy(text, name.text, kNameBytes);   // a peer's bytes: not trusted to end in 0
+    return text[0] ? player_types::find(text) : -1;
+}
+
+bool same_name(const CharacterName& a, const CharacterName& b)
+{
+    return std::strncmp(a.text, b.text, kNameBytes) == 0;
+}
+
+void set_self(const CharacterName& character, Where where)
 {
     g_self_character = character;
     g_self_where = where;

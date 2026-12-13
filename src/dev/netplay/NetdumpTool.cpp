@@ -165,7 +165,7 @@ static constexpr FieldDef kPlayer[] = {
     F("melee_cancel_permissions2", U8), F("jump_cancel_permissions2", U8),
     F("gun_cancel_permissions2", U8), F("buffer_permissions", U8),
     F("directional_melee_permissions", U8),
-    F("trigger_big_jump", Bool), F("trigger_stinger_jump", Bool), END };
+    F("trigger_big_jump", Bool), F("trigger_stinger_jump", Bool), F("class_fields_hash", U32), END };
 
 // --- EnemyState (BattleSnapshot.cpp:186 wire list, struct hpp:323) -----------------------
 static constexpr FieldDef kEnemy[] = {
@@ -363,6 +363,7 @@ struct PlayerX {
     uint8_t melee_cancel_permissions2, jump_cancel_permissions2, gun_cancel_permissions2,
         buffer_permissions, directional_melee_permissions;
     bool trigger_big_jump, trigger_stinger_jump;
+    uint32_t class_fields_hash;
     ModelX model;
 };
 

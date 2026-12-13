@@ -527,6 +527,9 @@ static LONG CALLBACK probe_fault_logger(EXCEPTION_POINTERS* info)
     // over a block header. The tail's model pass (sub_8AFE20 0x8AFE42) meeting a unit without a vtable gets the unit
     // traces too (DMC4_TRACE_UNIT_ALLOCS: who made and freed that block).
     const bool in_allocator = (c.Eip >= 0x008BB000 && c.Eip < 0x008BC000) || c.Eip == 0x008AFE42;
+    // with the Unit heap traced (DMC4_TRACE_UNIT_ALLOCS), every fault gets the registers' alloc / free history: a fault
+    // through a freed block (a stale pointer after a rewind) names who made and who freed it
+    const bool with_history = in_allocator || netplay_settings::get().diag.trace_units;
     if (c.Eip == 0x008AFE42) {
         // which move line holds the dead unit (esi), the unit before it, and what its first word was in the frames kept
         if (const sUnit* su = (const sUnit*)*(const uintptr_t*)0x00E552CC) {
@@ -652,7 +655,7 @@ static LONG CALLBACK probe_fault_logger(EXCEPTION_POINTERS* info)
         probe_log(line);
         local_world::AllocTrace history[8];
         for (uintptr_t probe : {(uintptr_t)values[i], (uintptr_t)values[i] - 0x20}) {
-            const int n = in_allocator ? local_world::unit_alloc_history(probe, history, 8) : 0;
+            const int n = with_history ? local_world::unit_alloc_history(probe, history, 8) : 0;
             for (int k = 0; k < n; ++k) {
                 const local_world::AllocTrace& trace = history[k];
                 snprintf(line, sizeof line, "    %08X: in block %08X (%u bytes) made at f%d seq %u, %s %08X seq %u, by", (unsigned)probe,

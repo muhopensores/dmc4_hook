@@ -14,6 +14,8 @@
 #include "sdk/sDevil4Main.hpp"
 #include "sdk/sUnit.hpp"
 #include "sdk/LocalWorld.hpp"
+#include "sdk/PlayerClasses.hpp"
+#include "sdk/PlayerTypes.hpp"
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -419,6 +421,27 @@ static void resync_empty_image(std::vector<uint8_t>& out)
     out.assign((const uint8_t*)head, (const uint8_t*)head + sizeof head);
 }
 
+// A unit class's identity, the same on every machine: the game's classes by vtable (the exe's addresses), a plugin's
+// player class (its vtable a heap copy, at another address in each process: sdk/PlayerClasses) by its character's name,
+// hashed with the top bit set (no exe vtable has it). The image's units pair up by it.
+static uint32_t unit_class_key(uint32_t vtable)
+{
+    if (player_classes::base_vtable(vtable) == vtable) {
+        return vtable;
+    }
+    for (int character = 0; character < player_types::count(); ++character) {
+        const char* name = player_types::name(character);
+        if (name && player_classes::vtable(character) == vtable) {
+            uint32_t hash = 2166136261u;   // FNV-1a
+            for (const char* letter = name; *letter; ++letter) {
+                hash = (hash ^ (uint8_t)*letter) * 16777619u;
+            }
+            return hash | 0x80000000u;
+        }
+    }
+    return vtable;
+}
+
 // Words of the image lines' units that are each machine's own, never written by a resync. uCameraCtrl +0x20 is the
 // camera's aspect ratio: its viewport's shape (split screen, a view in its own window). The simulation's view tests use
 // a fixed one (sdk/SimView).
@@ -503,7 +526,8 @@ static bool resync_build_image(int frame, std::vector<uint8_t>& out)
                 }
                 children.push_back({ImageChild{(uint32_t)w, (uint32_t)(v - block), (uint32_t)child.size()}, std::move(child)});
             }
-            const ImageUnit head{(uint8_t)line, 0, index, vtable, (uint32_t)bytes.size(), (uint32_t)children.size()};
+            const ImageUnit head{(uint8_t)line, 0, index, unit_class_key(vtable), (uint32_t)bytes.size(),
+                (uint32_t)children.size()};
             put(&head, sizeof head);
             mask_of(bytes);
             mask_own_words(vtable, mask);
@@ -597,7 +621,7 @@ static bool resync_image(const uint8_t* p, size_t n, int frame, ImageResult& res
     int line = -1;
     // units pair up by class: the host's nth unit of a class on a line with this machine's nth of it, so a shell only one
     // machine has shifts no unit of another class
-    std::vector<std::pair<uint32_t, uint32_t>> here;   // this machine's units of the line: address, vtable
+    std::vector<std::pair<uint32_t, uint32_t>> here;   // this machine's units of the line: address, unit_class_key
     std::unordered_map<uint32_t, uint32_t> seen;       // the host's units of each class so far on the line
     std::vector<uint8_t> mine;
     ResyncFixed fixed;
@@ -650,7 +674,7 @@ static bool resync_image(const uint8_t* p, size_t n, int frame, ImageResult& res
                 if (!resync_word_at(frame, v, vtable) || !resync_word_at(frame, v + 8, next)) {
                     return false;
                 }
-                here.push_back({v, vtable});
+                here.push_back({v, unit_class_key(vtable)});
                 v = next;
             }
         }

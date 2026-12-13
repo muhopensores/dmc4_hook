@@ -16,6 +16,12 @@
 #include "dev/netplay/TestActions.hpp"
 #include "sdk/MtRandom.hpp"
 #include "sdk/PlayerTypes.hpp"
+#include "sdk/Rollback.hpp"
+#include "sdk/LocalWorld.hpp"
+#include "sdk/sUnit.hpp"
+#include "sdk/Devil4.hpp"
+#include "sdk/cUnit.hpp"
+#include <cstring>
 #include "utility/ScreenLog.hpp"
 
 // The Mod facade: the required correctness hooks, the settings load/save order, and the
@@ -83,9 +89,9 @@ void CoopOnline::on_config_load(const utility::Config& cfg) {
     if (!select_mode_from_args() && !g_netplay) {
         select_mode((NetplayMode)netplay_settings::get().mode);
     }
-    if (g_mode == NetplayMode::Online) {
-        g_online_component.load_settings();
-    }
+    // The lobby's address, port and side, whatever the mode: Online can be switched on later (the Co-op panel's
+    // set_online), and the save below writes them back.
+    g_online_component.load_settings();
     heap_snapshot::set_optional_heaps(netplay_settings::get().heap.resource, netplay_settings::get().heap.sound);
     if (!netplay_settings::get().probe.enabled) {
         probe_stop();
@@ -101,14 +107,119 @@ void CoopOnline::on_config_load(const utility::Config& cfg) {
 }
 
 void CoopOnline::on_config_save(utility::Config& cfg) {
-    if (g_mode == NetplayMode::Online) {
-        g_online_component.save_settings();
-    }
+    g_online_component.save_settings();
     netplay_settings::save(cfg, (int)g_mode);
+}
+
+// sShader's shader-constant pool (sShader::allocConstantHandle 0x8FEC80 / freeConstantHandle 0x8FEC10: a bitmap of 512
+// words at sShader +0x605C; a handle = word | bit position << 12 | size << 24) goes back with the frames. uModel::setModel
+// frees a model's skinning handles (SkinRemap) and allocates new ones from it; a rewind across a model swap (Vergil's Devil
+// Trigger forms, his clones) restored the model's old handles while the pool kept the forward run's, so two models could
+// share one skinning buffer and one drew with the other's bone palette (stretched geometry with a sane simulation,
+// 2026-12-13). Restored with the frames, the replay allocates exactly as the forward run did. A load then marks again the
+// handles of the models on the local world's line (made outside the simulation, so the saved frame may predate them): their
+// handles stay theirs. A local model freed during the undone ticks keeps its bits until the room ends (a harmless leak).
+namespace {
+constexpr uintptr_t kShaderInstance = 0x00E55700;   // sShader::mpInstance
+constexpr uintptr_t kEnvelopeBitmap = 0x605C;       // sShader::mEnvelope[512]
+constexpr size_t kEnvelopeWords = 512;
+constexpr uintptr_t kModelDti = 0x00EADDC0;         // uModel::DTI
+constexpr uintptr_t kDtiParent = 0x10;              // MtDTI::mp_parent
+constexpr uintptr_t kGetDtiSlot = 0x10;             // cUnit vtable: getDTI
+constexpr uintptr_t kSkinRemap = 0x17C, kSkinRemapNum = 0x27C;   // uModel::SkinRemap[64], SkinRemapNum
+
+uint32_t* envelope_bitmap()
+{
+    const uintptr_t shader = *reinterpret_cast<const uintptr_t*>(kShaderInstance);
+    return shader ? reinterpret_cast<uint32_t*>(shader + kEnvelopeBitmap) : nullptr;
+}
+
+bool is_model(uintptr_t unit)
+{
+    const uintptr_t vtable = *reinterpret_cast<const uintptr_t*>(unit);
+    if (!vtable) {
+        return false;
+    }
+    using GetDti = uintptr_t(__thiscall*)(uintptr_t);
+    uintptr_t dti = reinterpret_cast<GetDti>(*reinterpret_cast<const uintptr_t*>(vtable + kGetDtiSlot))(unit);
+    for (int depth = 0; dti && depth < 32; ++depth, dti = *reinterpret_cast<const uintptr_t*>(dti + kDtiParent)) {
+        if (dti == kModelDti) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// the bits a handle holds, set again (the inverse of freeConstantHandle)
+void claim_handle(uint32_t* bitmap, uint32_t handle)
+{
+    if (handle == 0xFFFFFFFFu) {
+        return;
+    }
+    const uint32_t word = handle & 0xFFF;
+    const uint32_t bit_position = (handle >> 12) & 0x1F;
+    const uint32_t registers = handle >> 24;
+    if (word >= kEnvelopeWords || registers == 0 || registers + bit_position > 21) {
+        return;
+    }
+    bitmap[word] |= ((1u << registers) - 1u) << bit_position;
+}
+
+void save_shader_handles(std::vector<uint8_t>& out)
+{
+    const uint32_t* bitmap = envelope_bitmap();
+    if (!bitmap) {
+        return;
+    }
+    const auto* bytes = reinterpret_cast<const uint8_t*>(bitmap);
+    out.insert(out.end(), bytes, bytes + kEnvelopeWords * sizeof(uint32_t));
+}
+
+void load_shader_handles(const uint8_t* in, size_t bytes)
+{
+    uint32_t* bitmap = envelope_bitmap();
+    if (!bitmap || bytes != kEnvelopeWords * sizeof(uint32_t)) {
+        return;
+    }
+    std::memcpy(bitmap, in, bytes);
+    sUnit* units = devil4_sdk::get_sUnit();
+    if (!units || !local_world::enabled()) {
+        return;
+    }
+    int walked = 0;
+    for (cUnit* unit = (cUnit*)units->mMoveLine[local_world::kLine].mTop; unit && walked < 4096;
+         unit = unit->mp_next_unit, ++walked) {
+        const uintptr_t address = reinterpret_cast<uintptr_t>(unit);
+        if (!local_world::contains(address) || !is_model(address)) {
+            continue;
+        }
+        const uint32_t count = *reinterpret_cast<const uint32_t*>(address + kSkinRemapNum);
+        const uint32_t* handles = reinterpret_cast<const uint32_t*>(address + kSkinRemap);
+        for (uint32_t index = 0; index < count && index < 64; ++index) {
+            claim_handle(bitmap, handles[index]);
+        }
+    }
+}
+} // namespace
+
+static void register_shader_handles()
+{
+    static bool registered = false;
+    if (registered || !envelope_bitmap()) {
+        return;
+    }
+    registered = true;
+    rollback::add("sShader constant handles", &save_shader_handles, &load_shader_handles);
+    uintptr_t block = 0;
+    uint32_t bytes = 0;
+    const char* heap = heap_snapshot::locate(reinterpret_cast<uintptr_t>(envelope_bitmap()), block, bytes);
+    spdlog::info("CoopOnline: sShader constant handles at {:x} go back with the frames (heap: {})",
+        reinterpret_cast<uintptr_t>(envelope_bitmap()), heap ? heap : "none, not otherwise rewound");
 }
 
 void CoopOnline::on_stage_start() {
     trace_player_models("stage start");
+    register_shader_handles();
     set_water_watch();
     // Safety net: a stage can load before on_config_load ran, so re-check the arguments.
     if (!g_netplay) {

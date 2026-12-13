@@ -113,6 +113,7 @@ struct OnlineComponent : NetplayComponent {
     int start_floor = 1;
     int start_difficulty = 3;
     int start_character = 0;   // into draw_start_picker's characters / character_values
+    std::string start_pick;    // player 1 as a registered character beyond the bases (a plugin's), by name; "" = above
     uint16_t start_id = 0;
     bool peer_was_connected[lobby::kMaxPlayers] = {};   // the lobby log's connect / left lines
     // The start in force (Host / Join): a session starts only on the stage that start launched (the Mission Menu took
@@ -159,6 +160,7 @@ struct OnlineComponent : NetplayComponent {
     void take_roster();
     void sync_player_count();
     void draw_start_picker();
+    std::vector<std::string> character_problems() const;
     bool open_lobby();
     bool start_for_everyone();
     void do_start(const lobby::Start& s);
