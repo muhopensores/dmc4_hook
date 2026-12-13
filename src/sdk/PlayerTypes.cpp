@@ -178,6 +178,11 @@ int parent(int character)
     return character >= 0 && character < count() ? kTypes[character].parent : -1;
 }
 
+bool own_object(int character)
+{
+    return character >= 0 && character < count() && kTypes[character].own_object;
+}
+
 int of(uintptr_t player)
 {
     if (!player) {

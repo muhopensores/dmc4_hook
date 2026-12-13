@@ -43,7 +43,7 @@ extern "C" {
 #endif
 
 #define DMC4_PLUGIN_ABI 1          /* breaking changes: a plugin built for another ABI isn't loaded */
-#define DMC4_PLUGIN_API_VERSION 25 /* additions: functions appended to dmc4_api (and to the tables it points to) */
+#define DMC4_PLUGIN_API_VERSION 27 /* additions: functions appended to dmc4_api (and to the tables it points to) */
 
 #define DMC4_PLUGIN_EXPORT DMC4_EXTERN_C __declspec(dllexport)
 #define DMC4_PLUGIN_ABI_EXPORT() DMC4_PLUGIN_EXPORT uint32_t dmc4_plugin_abi(void) { return DMC4_PLUGIN_ABI; }
@@ -271,6 +271,10 @@ typedef struct dmc4_player_class {
      * state (a held weapon's walk); a change shows at the next request of that motion. Game thread, on every motion
      * set: keep it cheap. NULL = the <remap>s only. */
     uint32_t (*motion)(void* player, uint32_t motion, void* user);
+    /* (version 27) a hash of the class's fields that two machines in a netplay session can compare (dmc4_hook's
+     * battle snapshot: a desync shows as a mismatch): plain values only, never pointers or handles, which differ per
+     * machine. Game thread, once a checked tick per player: keep it cheap. NULL = not compared */
+    uint32_t (*checksum)(void* player, const void* fields, void* user);
 } dmc4_player_class;
 
 #define DMC4_MOTION_FILE 0xFFFFFFFFu   /* dmc4_player_class::motion: the character file's <remap>s decide */
@@ -500,6 +504,30 @@ typedef struct dmc4_players_api {
      * charge release, Dante's Round Trip): its players' charge steps take `frames` to fill, other characters keep the
      * game's; 0 = the game's again. 1 = set (0: not a character, or the command has no charge step) */
     int (*set_command_hold)(dmc4_plugin* self, int character, int command, int frames);
+    /* ---- version 26: perfect dodges, slow time ---- */
+    /* a perfect dodge (dmc4_hook sdk/PerfectDodge): an enemy attack reached the dodge sensor a player's evasive move
+     * left (uPlCmnShl000: 50 cm, 120 cm above where a jump / roll / side step / dash began), within its first 10 frames
+     * (the sensor lives 20: the game's own dodge bonus keeps those). fn(player,
+     * attacker, user) once per sensor, from the collision pass: attacker = the attack's actor (an enemy, or its shell).
+     * The game pays its own DT and style for it. Returns an id > 0, 0 on failure */
+    int (*on_perfect_dodge)(dmc4_plugin* self, void (*fn)(void* player, void* attacker, void* user), void* user);
+    /* that sensor for the player now, as a jump or roll makes at its start (a coded evasive move: SE Vergil's tricks
+     * make one from an LMT event). It goes when the player's action or attack changes. 1 = made */
+    int (*dodge_sensor)(void* player);
+    /* slow time (dmc4_hook sdk/SlowTime, a witch time; a perfect dodge is the usual reason, but any will do): a short
+     * slow of everything, the player included, then the enemies and the stage stay slow while the player runs at full
+     * speed, his own shells slowed, with after-images. Each phase has a hook setting (the Plugins panel). 1 = started,
+     * 0 = both phases off or netplay */
+    int (*slow_time)(void* player);
+    /* ---- version 27: player 1's pick, rollback ----
+     * (character numbers follow plugin load order: between machines or runs, name characters by character_name) */
+    /* player 1's pick (dmc4_hook sdk/CharacterSelect: the game's character prompt, the Plugins panel, netplay's
+     * session), a character's name; "" = the game's own choice (Nero / Dante). Plugins don't set it */
+    const char* (*player1_pick)(void);
+    /* plugin state that must go back with the game's frames under rollback netplay (dmc4_hook sdk/Rollback): `bytes`
+     * at `data`, copied at every save, put back at every load. Plain data; state kept in a player's class fields
+     * already rolls back (it's in the player object). > 0 = registered */
+    int (*rollback_range)(dmc4_plugin* self, const char* name, void* data, uint32_t bytes);
 } dmc4_players_api;
 
 /* ---- rooms (api->rooms, version 4): new room classes, derived from the game's ----

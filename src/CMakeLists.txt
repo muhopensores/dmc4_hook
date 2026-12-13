@@ -611,6 +611,14 @@ set(SDK_SRC
     sdk/BlownRate.cpp
     sdk/KnockDirection.hpp
     sdk/KnockDirection.cpp
+    sdk/PerfectDodge.hpp
+    sdk/PerfectDodge.cpp
+    sdk/SlowTime.hpp
+    sdk/SlowTime.cpp
+    sdk/CharacterSelect.hpp
+    sdk/CharacterSelect.cpp
+    sdk/CharacterPrompt.hpp
+    sdk/CharacterPrompt.cpp
     sdk/HitSlots.hpp
     sdk/HitSlots.cpp
     sdk/PlayerCalls.hpp

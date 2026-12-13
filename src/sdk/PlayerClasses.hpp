@@ -54,6 +54,8 @@ struct ClassDesc {
     // which block plays for an asked motion (the body's or a coat's), before the character file's <remap>s;
     // 0xFFFFFFFF = the <remap>s decide. nullptr = the <remap>s only.
     uint32_t (*motion)(uintptr_t player, uint32_t motion, void* user);
+    // a hash of the fields' comparable values (no pointers) for netplay's checksum; nullptr = not compared
+    uint32_t (*checksum)(uintptr_t player, const void* fields, void* user);
 };
 
 // ClassDesc::flags
@@ -90,6 +92,10 @@ int class_of(uintptr_t player);            // the character number of a register
 // counts as that base (a pure lookup: safe on a vtable read from any unit).
 uintptr_t base_vtable(uintptr_t vtable);
 void* fields(uintptr_t player);            // its extra memory, nullptr for any other player
+uint32_t fields_size(uintptr_t player);    // ... its size (ClassDesc::extra_size), 0 for any other player
+// netplay's per-player compare (dev/netplay BattleSnapshot): the class's ClassDesc::checksum of its fields; 0 for a
+// player without class fields or a class that declares none
+uint32_t fields_checksum(uintptr_t player);
 const character_files::Files* files_of(uintptr_t player);   // its character file's contents, nullptr for any other player
 uintptr_t base_slot(int character, int slot);   // the base class's function in that slot (to call from an override)
 // uPlayer's own function in that slot (its vtable 0xBE30E0, written by uPlayer::uPlayer 0x7A5B40; 181 slots), the

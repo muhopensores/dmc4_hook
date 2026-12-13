@@ -8,6 +8,7 @@
 #include "CharacterFiles.hpp"
 #include "ModelAttach.hpp"
 #include "PlayerWeapons.hpp"
+#include "FrameHooks.hpp"
 #include <spdlog/spdlog.h>
 #include <cstring>
 #include <memory>
@@ -1014,6 +1015,8 @@ bool set_form(uintptr_t pl, int form) {
     Forms& F = forms(pl);
     if (!F.present[form]) return false;
     if (F.form == form) return true;
+    // f = the netplay session tick (-1 offline): lines up with netplay's save / load lines
+    spdlog::info("OwnObject: set_form {:x} {} -> {} f{}", pl, F.form, form, frame_hooks::tick_frame());
     const State& s = state(pl);
     const uintptr_t* r = F.res[form];
     const uintptr_t body = form ? r[kResBody] : s.model[0];

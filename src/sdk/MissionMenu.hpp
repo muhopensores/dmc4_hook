@@ -1,6 +1,7 @@
 #pragma once
 
 #include <functional>
+#include <cstdint>
 #include <string>
 
 // From the Mission Menu into a room (DX9, read in IDA 2026-11-18; Vibed\RE\menus.md "uMissionMenu").
@@ -39,5 +40,11 @@ struct Row {
 };
 bool set_row(const Row& row);   // false if the menu's code isn't the expected one
 void clear_row();
+
+// The menu's frames so far (counted before its main): code inside the menu's own frame (a hook in result) tells a
+// screen that just opened from one it ran on the frame before.
+uint32_t frames();
+// Called after every frame of the menu's main (game thread), with the menu (uMissionMenu*): drawing over it.
+void add_after_main(void (*fn)(uintptr_t menu));
 
 } // namespace mission_menu

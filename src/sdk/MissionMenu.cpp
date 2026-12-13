@@ -10,6 +10,7 @@
 #include <cstring>
 #include <memory>
 #include <mutex>
+#include <vector>
 
 namespace mission_menu {
 namespace {
@@ -92,7 +93,11 @@ void start_into_room(uintptr_t menu, int room) {
 }
 
 // before uMissionMenu::main, every frame the menu runs (game thread)
+uint32_t g_frames = 0;
+std::vector<void (*)(uintptr_t)> g_after_main;
+
 void __stdcall before_main(uintptr_t menu) {
+    ++g_frames;
     g_last_seen = GetTickCount64();
     if (at<uint8_t>(menu, 0x14) != 1) return;   // selecting
     if (g_room_request.load() >= 0) start_into_room(menu, g_room_request.exchange(-1));
@@ -101,6 +106,7 @@ void __stdcall before_main(uintptr_t menu) {
 
 // after it: the plugin's row in My History's place (its label images and preview picture hidden, ours drawn)
 void __stdcall after_main(uintptr_t menu) {
+    for (auto listener : g_after_main) listener(menu);
     std::shared_ptr<Row> r = row_now();
     if (!r) return;
     sprMap* normal = sprite(menu, kNormalSprite);
@@ -216,6 +222,11 @@ bool install() {
     if (!g_hook_title) spdlog::warn("MissionMenu: couldn't hook aMissionTitle (0x{:X}); rooms keep the mission-start screen", kTitleSite);
     g_installed = true;
     return true;
+}
+
+uint32_t frames() { return g_frames; }
+void add_after_main(void (*fn)(uintptr_t menu)) {
+    if (fn) g_after_main.push_back(fn);
 }
 
 bool in_mission_menu() { return GetTickCount64() - g_last_seen.load() < 200; }

@@ -9,6 +9,8 @@
 //   Dante (and the boss) [dante  + 14DF8h] -> DanteExt    (uPlayerDante padding before mBdyCollMgr)
 //   Nero                 [nero   + 0CD84h] -> NeroExt     (uPlayerNero padding before mTmpPos)
 //
+// A class on its own object (sdk/OwnObject) gets only the UPlayerExt block: it has no uPlayerDante / uPlayerNero
+// members, so the character slots aren't its memory (player_ext::dante / nero return nullptr for it).
 // The three slots are alignment padding no game code or mod reads or writes (checked over the player code
 // 0x7A0000-0x830000 and src/). uPlayer::setup 0x7A7A00 (every player class's setup reaches it) allocates the blocks,
 // or resets them when the same player is set up again, picking the character block by mPlayerID (+0x1494, set by

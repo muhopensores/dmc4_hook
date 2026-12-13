@@ -1,4 +1,5 @@
 #include "../sdk/Clones.hpp"
+#include "../sdk/OwnObject.hpp"
 #include "CharSwitcher.hpp"
 #include "sdk/Devil4.hpp"
 #include "sdk/StringData.hpp"
@@ -145,9 +146,24 @@ naked void detour3(void) {
     }
 }
 
-// Spawn Secondary Actor and HUD
+// An own-object clone (sdk/Clones: Vergil's Doppelganger) never becomes sMediator's player, whoever's spawn the one-shot
+// flag below was for: two clones made in one frame (two Vergils in co-op), or one re-made by a netplay rollback, left
+// the second without it, and it took player 1's place (the camera and HUD followed the clone, 2026-12-13)
+extern "C" bool __stdcall charswitcher_is_own_clone(uintptr_t unit) { return own_object::clone_owner(unit) != 0; }
+
+// Spawn Secondary Actor and HUD (ecx = the unit setGameSystem makes sMediator's player, eax = sMediator)
 naked void detour4(void) {
     _asm {
+            push eax
+            push ecx
+            push edx
+            push ecx
+            call charswitcher_is_own_clone
+            test al, al
+            pop edx
+            pop ecx
+            pop eax
+            jnz retcode
             cmp byte ptr [CharSwitcher::external_spawn_requested], 1
             je allow_doppel
             cmp byte ptr [CharSwitcher::mod_enabled], 0

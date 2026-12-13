@@ -64,7 +64,11 @@ void __stdcall on_hit(uintptr_t group, uintptr_t victim) {
     at<float>(victim, kWorkRate) = s->saved * rate;
 }
 
-void frame_end(void*) {
+// one game tick of the slows' timers. Offline at FRAME_END; under netplay at TICK_START, which runs for every tick it
+// simulates, re-simulated ones included (FRAME_END runs on forward ticks only: after a rollback the timers, which the
+// slots' rollback range had put back, missed the re-simulated ticks and ran out later on one machine than the other,
+// so an enemy kept its slowed rate there: a desync, 2026-12-13)
+void count_down() {
     const uintptr_t main = *reinterpret_cast<const uintptr_t*>(0xE5574C);   // sDevil4Main: mDeltaTime +0x68
     const float dt = main ? at<float>(main, 0x68) : 1.0f;
     for (Slot& s : g_slots) {
@@ -74,6 +78,12 @@ void frame_end(void*) {
         if (s.timer <= 0.0f) restore(s);
         else at<float>(s.actor, kWorkRate) = s.saved * s.rate;   // kept, should the game write it
     }
+}
+void frame_end(void*) {
+    if (!frame_hooks::ticks_driven()) count_down();
+}
+void tick_start(void*) {
+    if (frame_hooks::ticks_driven()) count_down();
 }
 
 // uActor::damagePreMessage 0x4A80C8 `cmp dword ptr [ebp+0B4h], 0Dh`: ebp = the attack's cCollisionGroup, edi = the struck
@@ -108,6 +118,7 @@ bool install() {
     ret_hit = g_hook->get_original();
     frame_hooks::install();
     frame_hooks::add(frame_hooks::FRAME_END, &frame_end, nullptr, "HitSlow");
+    frame_hooks::add(frame_hooks::TICK_START, &tick_start, nullptr, "HitSlow");
     rollback::add_range("HitSlow", g_slots, sizeof g_slots);
     g_state = 1;
     spdlog::info("HitSlow: in (SE slows from .atk ATKX blocks)");

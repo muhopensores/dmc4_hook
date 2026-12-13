@@ -117,6 +117,8 @@ const float* joint_wmat(uintptr_t model, int i) {
     return j ? &at<float>(j + i * kJointSize, kJWmat) : nullptr;
 }
 
+constexpr uintptr_t kWorkRateUpdate = 0x463C50;   // cWorkRate::update (vtable +0x14), thiscall
+
 struct Shell : CustomUnit<Shell> {
     uCollisionMgr coll;
     uint32_t handle = 0;
@@ -139,6 +141,8 @@ struct Shell : CustomUnit<Shell> {
         custom_utils::uCollisionMgrCons(&coll);
         this->mActorType = 5;                  // a shell
         this->mWorkRate.mType = 9;
+        if (!(this->mWorkRate.mWorkRate > 0.0f)) this->mWorkRate.mWorkRate = 1.0f;   // (tick() now runs its update)
+        this->mWorkRate.mpModel = reinterpret_cast<uDevil4Model*>(this);
         this->mPos.x = pos[0]; this->mPos.y = pos[1]; this->mPos.z = pos[2];
         mt_yaw_quat(yaw, this->mQuat);
     }
@@ -184,6 +188,11 @@ struct Shell : CustomUnit<Shell> {
     }
     void startup() {}
     void tick() {
+        // the frame time as uShell::move (0x82E9F0) makes it before uActor::move: cWorkRate's update (0x463C50) sets
+        // m_delta_time = the line's delta x the game / player rates (type 9) x its own multiplier (set_speed). Without
+        // it a plugin shell ran at the line's delta whatever the rates (slow time, the player rate) said
+        if (!this->mWorkRate.mpModel) this->mWorkRate.mpModel = reinterpret_cast<uDevil4Model*>(this);
+        reinterpret_cast<void(__thiscall*)(cWorkRate*)>(kWorkRateUpdate)(&this->mWorkRate);
         if (linger >= 0.0f) {                  // ended: its effects fade, then it goes
             linger -= this->m_delta_time;
             custom_utils::updateLmat(this);
@@ -343,6 +352,9 @@ uint32_t spawn(int cls, uintptr_t owner, const float* pos3, float yaw) {
 }
 
 uintptr_t unit(uint32_t h) { return (uintptr_t)get(h); }
+void set_speed(uint32_t h, float rate) {
+    if (Shell* shell = get(h)) shell->mWorkRate.mWorkRate = rate;
+}
 void* fields(uint32_t h) { Shell* s = get(h); return s ? s->fields() : nullptr; }
 uintptr_t owner(uint32_t h) { Shell* s = get(h); return s ? s->owner : 0; }
 int class_of(uint32_t h) { Shell* s = get(h); return s ? s->cls : -1; }

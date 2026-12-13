@@ -73,6 +73,7 @@ int find(const char* name_or_file);      // the character with that name or file
 const char* file(int character);         // "pl000", nullptr past the table
 int base(int character);                 // kNero / kDante, -1 past the table
 int parent(int character);               // -1 none
+bool own_object(int character);          // Character::own_object (false past the table)
 // The character of a uPlayer object: the last added character whose `is` says yes, else the base by mPlayerID
 // (uPlayer +0x1494: 1 Nero, else Dante). Cheap: called from per-row and per-tick checks.
 int of(uintptr_t player);

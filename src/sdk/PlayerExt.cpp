@@ -1,6 +1,7 @@
 #include "PlayerExt.hpp"
 #include "uPlayer.hpp"
 #include "Rollback.hpp"
+#include "PlayerTypes.hpp"
 #include <cstddef>
 #include <cstring>
 #include <mutex>
@@ -58,6 +59,11 @@ void __stdcall on_setup(uintptr_t player) {
     Blocks& b = registry()[player];
     b.player = fresh(b.player);
     slot<UPlayerExt*>(player, kPlayerSlot) = b.player;
+    // the character blocks live in uPlayerDante's / uPlayerNero's padding: a class on its own object (sdk/OwnObject: a
+    // plain uPlayer plus its own blocks, Vergil in Dante's role) has no such member, and +0x14DF8 / +0xCD84 fall past its
+    // end or inside its coat. Writing the pointer there corrupted whatever followed it: a co-op Dante's coat pin got a
+    // heap pointer as its offset's z, and his coat tail was thrown tens of metres (the stretched bar, 2026-12-13)
+    if (!player_types::has_base_object(player)) return;
     switch (slot<int32_t>(player, kPlayerId)) {
     case 0:
         b.dante = fresh(b.dante);

@@ -124,6 +124,9 @@ struct Files {
         float rate = 1.0f;
     };
     std::vector<AttackRate> attack_rates;
+    // <menu portrait=>: the game's character prompt (sdk/CharacterPrompt) shows this full-screen texture (a game path,
+    // as the Mission Menu's id\mm\mm_d01_NOMIP_BM) for the character; "" = its base's
+    std::string menu_portrait;
 };
 
 // Reads nativePC\character\<name>.xml for a character on `base` (player_types::kNero / kDante). No file = no redirects

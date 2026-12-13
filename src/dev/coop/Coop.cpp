@@ -92,18 +92,21 @@ constexpr int kLineHud = 25;
 
 void* construct(uintptr_t ctor) { return ((void* (*)())ctor)(); }
 
+// the base's (a plugin character plays its base's role: Vergil gets Dante's HUD and reticle)
+bool nero_based(int character) { return player_types::is_nero_base(character); }
+
 void* make_reticle(int character) {
     void* allocator = *reinterpret_cast<void**>(kUnitAllocator);
     if (!allocator) {
         return nullptr;
     }
-    const uint32_t size = character == 0 ? kLockOnNeroSize : kLockOnDanteSize;
+    const uint32_t size = nero_based(character) ? kLockOnNeroSize : kLockOnDanteSize;
     using AllocFn = void*(__fastcall*)(void* self, void* edx, uint32_t size, uint32_t align);
     void* mem = reinterpret_cast<AllocFn>((*reinterpret_cast<uintptr_t**>(allocator))[5])(allocator, nullptr, size, 16);
     if (!mem) {
         return nullptr;
     }
-    const uintptr_t ctor = character == 0 ? kLockOnNeroCtor : kLockOnDanteCtor;
+    const uintptr_t ctor = nero_based(character) ? kLockOnNeroCtor : kLockOnDanteCtor;
     void* reticle = nullptr;
     __asm {
         mov eax, mem
@@ -122,7 +125,7 @@ void spawn_player(int character, int slot) {
     players[slot].unit = (uintptr_t)player;
     devil4_sdk::sUnit_spawn(player, kLinePlayer);
 
-    void* hud = construct(character == 0 ? kNeroHudCtor : kDanteHudCtor);
+    void* hud = construct(nero_based(character) ? kNeroHudCtor : kDanteHudCtor);
     players[slot].hud = hud;
     ((cUnit*)hud)->flags.bits.mTransView = (1 << slot);
     devil4_sdk::sUnit_spawn(hud, kLineHud);
@@ -1323,7 +1326,19 @@ uintptr_t coop_step_target(uintptr_t jumper) {
     return 0;
 }
 
-const char* kCharNames[] = {"Nero", "Dante"};
+// players 2-4's characters by name from the config (coop_pN_character), resolved when the character registers (a plugin
+// character's plugin loads after this config is read)
+std::string g_config_character[kMaxPlayers];
+void resolve_config_characters(int) {
+    for (int i = 1; i < kMaxPlayers; i++) {
+        if (g_config_character[i].empty()) continue;
+        const int character = player_types::find(g_config_character[i].c_str());
+        if (character >= 0) {
+            players[i].character = character;
+            g_config_character[i].clear();
+        }
+    }
+}
 const char* kPadNames[] = {"XInput 1", "XInput 2", "XInput 3", "XInput 4"};
 const char* kP1PadNames[] = {"Game's pad", "XInput 1", "XInput 2", "XInput 3", "XInput 4"};
 
@@ -1553,7 +1568,16 @@ void Coop::on_gui_frame(int display) {
             if (!own) {
                 ImGui::BeginDisabled();
             }
-            ImGui::Combo(_("Character"), &players[i].character, kCharNames, IM_ARRAYSIZE(kCharNames));
+            const char* current = player_types::name(players[i].character);
+            if (ImGui::BeginCombo(_("Character"), current ? current : "?")) {
+                for (int character = 0; character < player_types::count(); ++character) {
+                    if (ImGui::Selectable(player_types::name(character), character == players[i].character)) {
+                        players[i].character = character;
+                        g_config_character[i].clear();
+                    }
+                }
+                ImGui::EndCombo();
+            }
             if (!own) {
                 ImGui::EndDisabled();
             }
@@ -1776,13 +1800,29 @@ void Coop::on_config_load(const utility::Config& cfg) {
     }
     for (int i = 1; i < kMaxPlayers; i++) {
         const std::string n = std::to_string(i + 1);
-        players[i].character = std::clamp(cfg.get<int>("coop_p" + n + "_character").value_or(0), 0, 1);
+        const std::string picked = cfg.get("coop_p" + n + "_character").value_or("0");
+        players[i].character = player_types::kNero;
+        if (picked == "0" || picked == "1") {
+            players[i].character = picked == "1" ? player_types::kDante : player_types::kNero;
+            g_config_character[i].clear();
+        } else {
+            g_config_character[i] = picked;
+        }
         players[i].xinput = std::clamp(cfg.get<int>("coop_p" + n + "_pad").value_or(i), 0, 3);
         for (int b = 0; b < coop_pads::kButtons; b++) {
             const int v = cfg.get<int>("coop_p" + n + "_button" + std::to_string(b)).value_or(b);
             coop_pads::remap[i][b] = std::clamp(v, -1, coop_pads::kButtons - 1);
         }
     }
+    // test switch DMC4_TEST_COOP_P2=<character>: player 2's character for the run (a name, as coop_p2_character), with
+    // DMC4_TEST_PVP turning local co-op on; the cfg keeps its own
+    if (const char* test_character = test_switch("DMC4_TEST_COOP_P2")) g_config_character[1] = test_character;
+    static bool listening = false;
+    if (!listening) {
+        listening = true;
+        player_types::on_added(&resolve_config_characters);
+    }
+    resolve_config_characters(-1);
     coop_pads::set_keyboard_owner(std::clamp(cfg.get<int>("coop_keyboard").value_or(0), -1, kMaxPlayers - 1));
     coop_pads::rumble = cfg.get<bool>("coop_rumble").value_or(true);
     coop_pvp::hits = cfg.get<bool>("coop_pvp_hits").value_or(cfg.get<bool>("FriendlyFire").value_or(false));
@@ -1811,7 +1851,9 @@ void Coop::on_config_save(utility::Config& cfg) {
     }
     for (int i = 1; i < kMaxPlayers; i++) {
         const std::string n = std::to_string(i + 1);
-        cfg.set<int>("coop_p" + n + "_character", players[i].character);
+        const char* name = player_types::name(players[i].character);
+        // a name not registered this run (its plugin is off) is kept as it was read
+        cfg.set("coop_p" + n + "_character", !g_config_character[i].empty() ? g_config_character[i] : std::string(name ? name : "Nero"));
         cfg.set<int>("coop_p" + n + "_pad", players[i].xinput);
         for (int b = 0; b < coop_pads::kButtons; b++) {
             cfg.set<int>("coop_p" + n + "_button" + std::to_string(b), coop_pads::remap[i][b]);

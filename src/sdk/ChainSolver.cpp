@@ -1,6 +1,7 @@
 #include "ChainSolver.hpp"
 #include "Collision.hpp"
 #include "Wind.hpp"
+#include "Rollback.hpp"
 #include <glm/glm.hpp>
 #include <glm/gtc/quaternion.hpp>
 #include <glm/gtc/matrix_transform.hpp>
@@ -227,6 +228,63 @@ std::mutex g_dump_lock;
 std::string g_dump_path, g_dump_text, g_dump_status = "none";
 std::vector<uint64_t> g_dump_keys;              // the sets of the frame being collected
 int g_dump_frames = 1, g_dump_done = 0;
+
+// Rollback netplay: the solver's state lives in this DLL, outside the game's heaps, so a rewind put the chains' memory
+// back but left this as the mispredicted frames had it: anim_prev (the inertia carry's previous animated places) from
+// the future, solved / written points, the carried shapes. After a trick or a Devil Trigger form swap the carry then
+// flung joints far off (netplay-only cyan blades from Vergil's coat and his clone's, 2026-12-13). The states now go
+// back with the frames; a chain without a saved state starts over (a reset), as a new one does.
+template <class T> void put(std::vector<uint8_t>& out, const T& value) {
+    const auto* bytes = reinterpret_cast<const uint8_t*>(&value);
+    out.insert(out.end(), bytes, bytes + sizeof(T));
+}
+template <class T> bool take(const uint8_t*& at, const uint8_t* end, T& value) {
+    if ((size_t)(end - at) < sizeof(T)) return false;
+    std::memcpy(&value, at, sizeof(T));
+    at += sizeof(T);
+    return true;
+}
+void save_states(std::vector<uint8_t>& out) {
+    std::lock_guard<std::mutex> lock(g_lock);
+    put(out, (uint32_t)g_states.size());
+    for (const auto& [chain, s] : g_states) {
+        put(out, chain);
+        put(out, s->pending); put(out, s->moves); put(out, s->ref_valid); put(out, s->ref_prev);
+        put(out, s->seen); put(out, s->anim_prev); put(out, s->out); put(out, s->out_valid);
+        put(out, s->shapes_valid); put(out, s->solved); put(out, s->written); put(out, s->solved_valid);
+        for (const auto& shapes : s->shapes_prev) {
+            put(out, (uint32_t)shapes.size());
+            for (const Capsule& capsule : shapes) put(out, capsule);
+        }
+    }
+}
+void load_states(const uint8_t* in, size_t bytes) {
+    std::lock_guard<std::mutex> lock(g_lock);
+    g_states.clear();
+    const uint8_t* at = in;
+    const uint8_t* end = in + bytes;
+    uint32_t count = 0;
+    if (!take(at, end, count)) return;
+    for (uint32_t index = 0; index < count; ++index) {
+        uintptr_t chain = 0;
+        auto s = std::make_unique<State>();
+        bool ok = take(at, end, chain) && take(at, end, s->pending) && take(at, end, s->moves) &&
+                  take(at, end, s->ref_valid) && take(at, end, s->ref_prev) && take(at, end, s->seen) &&
+                  take(at, end, s->anim_prev) && take(at, end, s->out) && take(at, end, s->out_valid) &&
+                  take(at, end, s->shapes_valid) && take(at, end, s->solved) && take(at, end, s->written) &&
+                  take(at, end, s->solved_valid);
+        for (auto& shapes : s->shapes_prev) {
+            uint32_t shape_count = 0;
+            ok = ok && take(at, end, shape_count) && (size_t)(end - at) >= shape_count * sizeof(Capsule);
+            if (!ok) break;
+            shapes.resize(shape_count);
+            for (Capsule& capsule : shapes) take(at, end, capsule);
+        }
+        if (!ok) { g_states.clear(); return; }   // unreadable: every chain starts over
+        g_states[chain] = std::move(s);
+    }
+}
+bool g_rollback_added = false;
 
 State* state_of(uintptr_t chain) {
     std::lock_guard<std::mutex> lock(g_lock);
@@ -1443,6 +1501,10 @@ Stats stats() {
 }
 
 void frame_tick() {
+    if (!g_rollback_added) {   // on the game thread (the solves run on job threads)
+        g_rollback_added = true;
+        rollback::add("ChainSolver states", &save_states, &load_states);
+    }
     g_frame_no.fetch_add(1, std::memory_order_relaxed);
     Window& w = g_window;
     const double total = g_acc.total.exchange(0) * 1e-6;

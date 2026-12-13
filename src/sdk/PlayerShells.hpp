@@ -38,6 +38,7 @@ int add_class(const Class& c);                 // the class id (>= 0); -1 = too 
 uint32_t spawn(int cls, uintptr_t owner, const float* pos3, float yaw);
 
 uintptr_t unit(uint32_t shell);                // the game unit, 0 when gone
+void set_speed(uint32_t shell, float rate);    // its cWorkRate multiplier (1 = normal)
 void* fields(uint32_t shell);                  // the class's state, nullptr when gone
 uintptr_t owner(uint32_t shell);
 int class_of(uint32_t shell);                  // -1 when gone

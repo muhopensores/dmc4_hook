@@ -5,6 +5,7 @@
 #include "PlayerTypes.hpp"
 #include "PlayerClasses.hpp"
 #include "uPlayer.hpp"
+#include "FrameHooks.hpp"
 #include "../mods/CharSwitcher.hpp"
 #include "../utility/FunctionHook.hpp"
 #include <spdlog/spdlog.h>
@@ -19,6 +20,13 @@ namespace {
 
 constexpr int kLinePlayer = 13;
 constexpr uintptr_t kInputTickAt = 0x7A7EA2;   // uPlayer::main, after `call uPlayer::cInterface::update` (edi = player)
+// uPlayer +0x1405, co-op's control number (cPeripheral padding no game code reads; Coop / CoopPads / netplay find
+// "player N" by it, 0 = player 1): a clone is no player, so none. With the constructor's 0 every clone counted as player 1
+// wherever a unit is matched by it (a clone taken for player 1 online, "p0 is doppel again", 2026-12-13); values of
+// kMaxPlayers and up map to no player there (CoopPads control_of). Not 0xFF: CoopPads' keyboard owner byte uses it for
+// "nobody", and a clone at 0xFF took the keyboard's input then
+constexpr uintptr_t kControlNumber = 0x1405;
+constexpr uint8_t kNoControl = 0xFE;
 
 template <typename T> T& at(uintptr_t p, uintptr_t off) { return *reinterpret_cast<T*>(p + off); }
 
@@ -46,6 +54,7 @@ void __stdcall input_tick(uintptr_t pl) {
             at<float>(pl, 0x1710) = yaw;
         }
         at<uint8_t>(pl, 0x150B) = 1;   // mIsInvincible: uPlayer::isNoDamage
+        at<uint8_t>(pl, kControlNumber) = kNoControl;   // kept so, should anything write it
         // it locks onto what its owner holds (its own pick, from its place and facing, often took another enemy; the
         // user, 2026-12-12): a held lock is kept by updateLockOn, which only picks when none is held
         const uPlayer* owner_player = reinterpret_cast<const uPlayer*>(owner);
@@ -101,6 +110,8 @@ bool install() {
 
 // its shells end, then cUnit::kill (vtable 12: the unit goes at the move line's next pass)
 void despawn_now(uintptr_t clone) {
+    // f = the netplay session tick (frame_hooks::tick_frame, -1 offline): lines up with netplay's save / load lines
+    spdlog::info("Clones: despawn {:x} (owner {:x}) f{}", clone, own_object::clone_owner(clone), frame_hooks::tick_frame());
     uint32_t shells[64];
     const int count = player_shells::list(-1, clone, shells, 64);
     for (int index = 0; index < count; ++index) player_shells::end(shells[index]);
@@ -115,9 +126,10 @@ uintptr_t spawn(uintptr_t owner, const float* pos3, float yaw) {
     void* u = player_types::make(player_types::of(owner));
     if (!u) return 0;
     own_object::mark_clone((uintptr_t)u, owner, pos3, yaw);
+    at<uint8_t>((uintptr_t)u, kControlNumber) = kNoControl;   // no player's control number
     CharSwitcher::external_spawn_requested = true;   // its setGameSystem leaves sMediator's player alone (one-shot)
     devil4_sdk::sUnit_spawn(u, kLinePlayer);
-    spdlog::info("Clones: {:x} made of {:x}", (uintptr_t)u, owner);
+    spdlog::info("Clones: spawn {:x} of {:x} f{}", (uintptr_t)u, owner, frame_hooks::tick_frame());
     return (uintptr_t)u;
 }
 

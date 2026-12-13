@@ -5,6 +5,9 @@
 #include "CharacterFiles.hpp"
 #include "MoveRegistry.hpp"
 #include "PlayerTypes.hpp"
+#include "FrameHooks.hpp"
+#include <algorithm>
+#include <set>
 #include "../utility/FunctionHook.hpp"
 #include <Windows.h>
 #include <spdlog/spdlog.h>
@@ -54,6 +57,7 @@ struct Cls {
     void (*create)(uintptr_t, void*, void*) = nullptr;
     void (*destroy)(uintptr_t, void*, void*) = nullptr;
     uint32_t (*motion)(uintptr_t, uint32_t, void*) = nullptr;   // ClassDesc::motion
+    uint32_t (*checksum)(uintptr_t, const void*, void*) = nullptr;   // ClassDesc::checksum
     void* user = nullptr;
     uint32_t flags = 0;
     std::vector<uint32_t> moves;         // its own attack table (kOwnMoves): rows of 14 dwords, then the end row
@@ -124,6 +128,49 @@ void note_live(uintptr_t player, const Cls* c)
         free_slot = 0;
     }
     g_live[free_slot] = {player, c};
+}
+
+// ---- the own objects' guard ----
+// An own object (sdk/OwnObject) is a plain uPlayer with the hook's blocks and the class's fields (~0xDC60 bytes for
+// Vergil), but it plays its base's role (mPlayerID), and code that picks the base class's members by mPlayerID writes
+// them on it: past its end that hit the next object on the unit heap (sdk/PlayerExt's DanteExt pointer at +0x14DF8 threw
+// a co-op Dante's coat 40 m, 2026-12-13). So an own object's memory runs to its base class's size (uPlayerDante
+// 0x152F0) plus a little: such writes stay in its own (zeroed, unused) bytes, and a check every 30 frames logs each
+// offset written there once, naming what still treats it as its base's class.
+constexpr uint32_t kGuardTail = 0x100;
+struct Guard {
+    uintptr_t player;
+    const Cls* cls;
+    uint32_t from, to;   // offsets: the class's fields' end, the allocation's end
+    std::set<uint32_t> reported;
+};
+std::vector<Guard> g_guards;
+int g_guard_hook = 0;
+uint32_t g_guard_frames = 0;
+void check_guards(void*)
+{
+    if (++g_guard_frames % 30) return;
+    for (Guard& guard : g_guards) {
+        if (!guard.player || *(const uintptr_t*)guard.player != (uintptr_t)guard.cls->table) continue;   // gone
+        const uint32_t* words = (const uint32_t*)(guard.player + guard.from);
+        for (uint32_t index = 0; index < (guard.to - guard.from) / 4; ++index) {
+            if (!words[index]) continue;
+            const uint32_t offset = guard.from + index * 4;
+            if (guard.reported.size() >= 32 || !guard.reported.insert(offset).second) continue;
+            spdlog::warn("PlayerClasses: {} at {:#x}: written past its own memory at +{:#x} ({:#010x}): code treating it as "
+                         "its base's class", guard.cls->name, guard.player, offset, words[index]);
+        }
+    }
+}
+void add_guard(uintptr_t player, const Cls* c, uint32_t from, uint32_t to)
+{
+    if (!g_guard_hook && frame_hooks::install()) g_guard_hook = frame_hooks::add(frame_hooks::FRAME_END, &check_guards, nullptr, "PlayerClasses guard");
+    for (Guard& guard : g_guards)
+        if (guard.player == player || !guard.player || *(const uintptr_t*)guard.player != (uintptr_t)guard.cls->table) {
+            guard = {player, c, from, to, {}};
+            return;
+        }
+    g_guards.push_back({player, c, from, to, {}});
 }
 
 // a player of this class is alive now (its character file was read for this room)
@@ -423,7 +470,8 @@ void* make_class(int character)
         install_lookup_hook();
     }
     const BaseInfo& b = base_of(*c);
-    const uint32_t size = (b.size + c->extra_size + 15) & ~15u;
+    const uint32_t used = (b.size + c->extra_size + 15) & ~15u;
+    const uint32_t size = c->own ? std::max(used, (kBases[c->base].size + 15) & ~15u) + kGuardTail : used;
     const uintptr_t allocator = *(const uintptr_t*)kUnitAllocator;
     if (!allocator) {
         return nullptr;
@@ -470,6 +518,7 @@ void* make_class(int character)
     note_live((uintptr_t)mem, c);
     void* fields = (char*)mem + b.size;
     std::memset(fields, 0, size - b.size);
+    if (c->own) add_guard((uintptr_t)mem, c, used, size);
     if (c->create) {
         c->create((uintptr_t)mem, fields, c->user);
     }
@@ -526,6 +575,7 @@ int add(const ClassDesc& d, std::string* why)
     c.create = d.create;
     c.destroy = d.destroy;
     c.motion = d.motion;
+    c.checksum = d.checksum;
     c.user = d.user;
     c.flags = d.flags;
     if (d.actions && d.action_count > 0) {   // the base's table, the class's entries over it
@@ -586,6 +636,19 @@ void* fields(uintptr_t player)
 {
     const Cls* c = player ? by_vtable(*(const uintptr_t*)player) : nullptr;
     return c ? (void*)(player + base_of(*c).size) : nullptr;
+}
+
+uint32_t fields_size(uintptr_t player)
+{
+    const Cls* c = player ? by_vtable(*(const uintptr_t*)player) : nullptr;
+    return c ? c->extra_size : 0;
+}
+
+uint32_t fields_checksum(uintptr_t player)
+{
+    const Cls* c = player ? by_vtable(*(const uintptr_t*)player) : nullptr;
+    if (!c || !c->checksum) return 0;
+    return c->checksum(player, (const void*)(player + base_of(*c).size), c->user);
 }
 
 const character_files::Files* files_of(uintptr_t player)

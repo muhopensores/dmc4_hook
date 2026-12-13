@@ -40,6 +40,9 @@ template <typename Body> bool call_plugin(dmc4_plugin* self, const char* what, B
 // For the api tables in other files: a line in the plugin's log (as api->log), and its DLL's file name.
 void plugin_log(dmc4_plugin* self, int level, const std::string& text);
 std::string plugin_file(const dmc4_plugin* self);
+// The DLL file ("vergil.dll", as plugin_file and session_check's "plugin <file> <hash>" lines) whose player class is
+// that registry character; "" for the bases and characters no plugin registered (PluginPlayers.cpp)
+std::string character_file(int character);
 
 // What the hook knows of each plugin DLL found (the debug server's `plugins` tool, the menu's list).
 struct Info {

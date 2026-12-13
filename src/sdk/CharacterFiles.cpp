@@ -213,6 +213,7 @@ bool load(const char* name, int base, Files& out)
         out.attack_rates.push_back({file, entry, rate.as_float()});
     }
     // an own object's sword and its shells' hit data (read by sdk/OwnObject and sdk/PlayerShells, not redirects)
+    if (const pugi::xml_node menu = root.child("menu")) out.menu_portrait = game_path(menu.attribute("portrait").as_string());
     if (const pugi::xml_node w = root.child("weapon")) {
         out.weapon.model = game_path(w.attribute("model").as_string());
         out.weapon.sheath = game_path(w.attribute("sheath").as_string());

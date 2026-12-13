@@ -17,6 +17,10 @@
 #include "../../sdk/HitSlots.hpp"
 #include "../../sdk/PlayerCalls.hpp"
 #include "../../sdk/CommandOverrides.hpp"
+#include "../../sdk/PerfectDodge.hpp"
+#include "../../sdk/SlowTime.hpp"
+#include "../../sdk/CharacterSelect.hpp"
+#include "../../sdk/Rollback.hpp"
 #include "../coop/CoopContext.hpp"
 #include <algorithm>
 #include <cstring>
@@ -67,9 +71,11 @@ int __cdecl run_as(dmc4_plugin* self, void* player, dmc4_callback fn, void* user
 
 struct PluginClass {
     dmc4_plugin* self = nullptr;
+    int character = -1;   // its registry number once added
     void (*create)(void*, void*, void*) = nullptr;
     void (*destroy)(void*, void*, void*) = nullptr;
     uint32_t (*motion)(void*, uint32_t, void*) = nullptr;
+    uint32_t (*checksum)(void*, const void*, void*) = nullptr;
     void* user = nullptr;
 };
 std::deque<PluginClass> g_classes;   // the SDK keeps pointers to them (ClassDesc::user)
@@ -111,6 +117,24 @@ uint32_t t_motion(uintptr_t player, uint32_t motion, void* user) {
     return k.out;
 }
 
+struct ChecksumCall {
+    PluginClass* c;
+    uintptr_t player;
+    const void* fields;
+    uint32_t out;
+};
+void __cdecl call_checksum(void* u) {
+    auto* k = static_cast<ChecksumCall*>(u);
+    k->out = k->c->checksum(reinterpret_cast<void*>(k->player), k->fields, k->c->user);
+}
+// a crash (or a stopped plugin) gives 0: not compared
+uint32_t t_checksum(uintptr_t player, const void* fields, void* user) {
+    auto* c = static_cast<PluginClass*>(user);
+    ChecksumCall k{c, player, fields, 0};
+    run_guarded(c->self, call_checksum, &k, "a player class's checksum callback");
+    return k.out;
+}
+
 int __cdecl character_count() { return player_types::count(); }
 const char* __cdecl character_name(int character) { return player_types::name(character); }
 int __cdecl find_character(const char* name) { return player_types::find(name); }
@@ -140,6 +164,7 @@ int __cdecl register_class(dmc4_plugin* self, const dmc4_player_class* in) {
     pc.create = d.create;
     pc.destroy = d.destroy;
     pc.motion = d.motion;
+    pc.checksum = d.checksum;
     pc.user = d.user;
     player_classes::ClassDesc cd = {};
     cd.name = d.name;
@@ -154,6 +179,7 @@ int __cdecl register_class(dmc4_plugin* self, const dmc4_player_class* in) {
     cd.create = t_create;
     cd.destroy = t_destroy;
     cd.motion = d.motion ? t_motion : nullptr;
+    cd.checksum = d.checksum ? t_checksum : nullptr;
     cd.user = &pc;
     cd.flags = d.flags & (DMC4_CLASS_OWN_MOVES | DMC4_CLASS_OWN_OBJECT);
     cd.actions = d.actions;
@@ -165,6 +191,7 @@ int __cdecl register_class(dmc4_plugin* self, const dmc4_player_class* in) {
         plugin_log(self, DMC4_LOG_ERROR, "player class " + label + " not registered: " + why);
         return -1;
     }
+    pc.character = n;
     plugin_log(self, DMC4_LOG_INFO, "player class " + label + " registered: character " + std::to_string(n) + " on " +
                                         (d.base == DMC4_CHAR_NERO ? "Nero" : "Dante") + ", " +
                                         std::to_string(slots.size()) + " slot(s) replaced, " +
@@ -563,18 +590,22 @@ void* __cdecl own_weapon_model(void* player, int which) {
 }
 
 // ---- version 17 ----
+// The form calls take any own object (own_object checks the class and its tag), not only a player with an index: a
+// character CharSwitcher has switched out has none (offline only sMediator's player does), and set_form refused him, so
+// a Devil Trigger started as he was switched out came back on the human body with the DT body's part mask: his arms
+// missing (2026-12-13)
 int __cdecl set_form(void* player, int form) {
-    return actor(player) && own_object::set_form((uintptr_t)player, form) ? 1 : 0;
+    return player && own_object::set_form((uintptr_t)player, form) ? 1 : 0;
 }
-int __cdecl form(void* player) { return actor(player) ? own_object::form((uintptr_t)player) : -1; }
+int __cdecl form(void* player) { return player ? own_object::form((uintptr_t)player) : -1; }
 int __cdecl has_form(void* player, int form) {
-    return actor(player) && own_object::has_form((uintptr_t)player, form) ? 1 : 0;
+    return player && own_object::has_form((uintptr_t)player, form) ? 1 : 0;
 }
 void __cdecl set_coat_hidden(void* player, int hidden) {
-    if (actor(player)) own_object::set_coat_hidden((uintptr_t)player, hidden != 0);
+    if (player) own_object::set_coat_hidden((uintptr_t)player, hidden != 0);
 }
 void __cdecl set_tint(void* player, const float* rgb) {
-    if (actor(player) && rgb) own_object::set_tint((uintptr_t)player, rgb);
+    if (player && rgb) own_object::set_tint((uintptr_t)player, rgb);
 }
 void* __cdecl clone_spawn(void* player, const float* pos3, float yaw) {
     if (index_of(player) < 0) return nullptr;   // a clone of a clone: no
@@ -779,6 +810,41 @@ void __cdecl sound_floor_weapon(void* player) {
     reinterpret_cast<int(__stdcall*)(void*)>(kGetMaterialFlag)(player);
 }
 
+// version 26: perfect dodges, the dodge sensor, slow time
+struct DodgeCb {
+    dmc4_plugin* self;
+    void (*fn)(void*, void*, void*);
+    void* user;
+};
+std::deque<DodgeCb> g_dodge_callbacks;
+void dodge_thunk(uintptr_t player, uintptr_t attacker, void* user) {
+    const auto* callback = static_cast<const DodgeCb*>(user);
+    call_plugin(callback->self, "a perfect dodge", [&] { callback->fn((void*)player, (void*)attacker, callback->user); });
+}
+int __cdecl on_perfect_dodge(dmc4_plugin* self, void (*fn)(void*, void*, void*), void* user) {
+    if (!self || !fn) return 0;
+    g_dodge_callbacks.push_back({self, fn, user});
+    if (!perfect_dodge::add_listener(&dodge_thunk, &g_dodge_callbacks.back())) {
+        g_dodge_callbacks.pop_back();
+        plugin_log(self, DMC4_LOG_ERROR, "on_perfect_dodge: the hook isn't in");
+        return 0;
+    }
+    return (int)g_dodge_callbacks.size();
+}
+int __cdecl dodge_sensor(void* player) {
+    return actor(player) && perfect_dodge::spawn_sensor((uintptr_t)player) ? 1 : 0;
+}
+int __cdecl start_slow_time(void* player) { return actor(player) && slow_time::start((uintptr_t)player) ? 1 : 0; }
+
+// version 27: player 1's pick, rollback ranges
+const char* __cdecl player1_pick() { return character_select::player1(); }
+int __cdecl rollback_range(dmc4_plugin* self, const char* name, void* data, uint32_t bytes) {
+    if (!self || !data || !bytes) return 0;
+    const int id = rollback::add_range(name ? name : "plugin", data, bytes);
+    if (id <= 0) plugin_log(self, DMC4_LOG_ERROR, "rollback_range: not registered");
+    return id;
+}
+
 const dmc4_players_api g_players = {
     sizeof(dmc4_players_api),
     count,
@@ -852,11 +918,22 @@ const dmc4_players_api g_players = {
     set_damage_scale,
     lockon_pick,
     set_command_hold,
+    on_perfect_dodge,
+    dodge_sensor,
+    start_slow_time,
+    player1_pick,
+    rollback_range,
 };
 
 } // namespace
 
 const dmc4_players_api* players_api() { return &g_players; }
+
+std::string character_file(int character) {
+    for (const PluginClass& pc : g_classes)
+        if (pc.character == character && character >= 0) return plugin_file(pc.self);
+    return "";
+}
 bool is_actor(void* unit) { return actor(unit); }
 
 } // namespace plugins
