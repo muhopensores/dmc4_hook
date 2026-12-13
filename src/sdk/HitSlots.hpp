@@ -12,9 +12,10 @@ namespace hit_slots {
 
 // SE's uPlayer::isEnableColBit (vtable; SE's loop asks it before a slot turns on, DX9's never does): a character's
 // filter, 1 = the slot may turn on, 0 = it stays off for that run of the bit. Keyed by the registry's character number
-// (player_classes::class_of); asked only for the managers whose report actor is that class's player. nullptr removes.
-using SlotFilter = int (*)(void* player, int slot);
-void set_filter(int character, SlotFilter filter);
+// (player_classes::class_of); asked only for the managers whose report actor is that class's player, with `user`.
+// nullptr removes.
+using SlotFilter = int (*)(void* player, int slot, void* user);
+void set_filter(int character, SlotFilter filter, void* user);
 
 // The hooks in uCollisionMgr::move's slot loop (its end test and its turn-on test); true when they're in.
 bool install();

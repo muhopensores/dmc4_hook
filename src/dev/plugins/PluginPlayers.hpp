@@ -6,4 +6,6 @@ struct dmc4_players_api;
 // code in a player's context (dev/coop/CoopContext)
 namespace plugins {
 const dmc4_players_api* players_api();
+// a player or a clone of one (sdk/Clones): what the players / weapons / shells functions accept as a player
+bool is_actor(void* unit);
 }

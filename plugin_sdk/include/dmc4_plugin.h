@@ -43,7 +43,7 @@ extern "C" {
 #endif
 
 #define DMC4_PLUGIN_ABI 1          /* breaking changes: a plugin built for another ABI isn't loaded */
-#define DMC4_PLUGIN_API_VERSION 23 /* additions: functions appended to dmc4_api (and to the tables it points to) */
+#define DMC4_PLUGIN_API_VERSION 25 /* additions: functions appended to dmc4_api (and to the tables it points to) */
 
 #define DMC4_PLUGIN_EXPORT DMC4_EXTERN_C __declspec(dllexport)
 #define DMC4_PLUGIN_ABI_EXPORT() DMC4_PLUGIN_EXPORT uint32_t dmc4_plugin_abi(void) { return DMC4_PLUGIN_ABI; }
@@ -195,6 +195,24 @@ typedef struct dmc4_game_api {
      * as effect(). The uDevil4Effect, NULL if it couldn't be made */
     void* (*effect_joint)(const char* efl_path, void* parent, int joint, const float* ofs3, const float* quat4,
                           uint32_t group, uint32_t material);
+
+    /* ---- version 24 ---- */
+
+    /* the u offset of a model's material `index` (the .mod's material order; uMaterial +0xB0): scrolls its textures
+     * (SE's material UV animation). 1 = set */
+    int (*set_material_scroll)(void* model, int index, float u);
+    /* the actor a collision group belongs to (its manager's report actor): for a hit, the unit struck. NULL = none */
+    void* (*group_actor)(void* group);
+    /* a collision group's next hit takes entry `entry` of its own manager's .atk (cCollisionGroup's attack status for
+     * the hit; sdk/HitSlow reads it after the hit). 1 = set */
+    int (*group_use_entry)(void* group, int entry);
+
+    /* ---- version 25 ---- */
+
+    /* an actor's velocity (uActor::mVel, game cm per frame): get3 (may be NULL) gets it, then set3 (may be NULL)
+     * replaces it. The actor: a unit on the enemy line (15) or a player. 1 = done, 0 = not such an actor. A pull, a
+     * push (CustomProjectile's black hole sets it on its hits; DMC5 Void Slash's rift does the same) */
+    int (*actor_velocity)(void* actor, const float* set3, float* get3);
 } dmc4_game_api;
 
 /* ---- player classes (api->players, version 10): new characters made from the game's ----
@@ -259,8 +277,8 @@ typedef struct dmc4_player_class {
 
 /* dmc4_player_class::flags (version 11)
  * DMC4_CLASS_OWN_MOVES: the class has an attack table of its own instead of its base's (uPlayer's kAtckDefTbl rows,
- * which decide what each button press starts): none of the base's attacks, only rows its own moves add. Empty for now,
- * so the class has no attacks until its moves are added (Vibed/Vergil/v3_moves.md). */
+ * which decide what each button press starts): none of the base's attacks, only rows its own moves add (add_move_row,
+ * add_move, MoveDef files). Without any, the class has no attacks. */
 #define DMC4_CLASS_OWN_MOVES 0x1u
 /* DMC4_CLASS_OWN_OBJECT (version 14): the object is a plain uPlayer with the hook's own head / hair / coat / collision,
  * set up from the character file (nativePC\character\<name>.xml), not the base's object: the base is only the role
@@ -454,6 +472,34 @@ typedef struct dmc4_players_api {
      * player's motion turns on, `filter(player, slot)` is asked; 0 keeps that slot off for this run of its bit (it isn't
      * asked again until the bit goes off and on). Turning off isn't asked. NULL removes the filter. 1 = set. */
     int (*hit_slot_filter)(dmc4_plugin* self, int character, int (*filter)(void* player, int slot));
+    /* ---- version 24: the game's uPlayer helpers a coded move needs (dmc4_hook sdk/PlayerCalls) ---- */
+    /* SE uPlayer::setAtckRenda: the mash's timers (level 1 = the melee mash, CMD_RENDA_SHORT_LV0): it runs `min_time`
+     * frames at least, then while the button is mashed, up to the style rank's maximum (below B / B-A / S and up) */
+    void (*renda_set)(void* player, int level, float min_time, float max_low, float max_mid, float max_high);
+    /* uPlayer::checkAtckRenda: the timers run down a frame; 1 while the minimum lasts, then while the mash goes on */
+    int (*renda_check)(void* player);
+    /* uPlayer::requestClearMotionAttribute: clears attribute bits of the playing motion (the lower body's controller;
+     * request_motion_attr sets them) */
+    void (*clear_motion_attr)(void* player, uint32_t bits);
+    /* uPlayer::checkStingerWall: 1 = a wall 45 cm up within 100 cm ahead */
+    int (*stinger_wall)(void* player);
+    /* the Stinger's ledge jump: off a ledge ahead (checkStingerJump toward the player's facing), action 9 with these
+     * speeds (cm a frame; add_y = gravity) from this tick. 1 = he jumped */
+    int (*stinger_jump)(void* player, float speed_xz, float speed_y, float add_y);
+    /* Dante's Devil Trigger stats on a player of his role (uPlayerDante::reqMajin's writes: the body's DT damage modes,
+     * air hikes and wall jumps, the defend status, the work rates x1.1) on (1) or off (0) */
+    void (*devil_stats)(void* player, int devil);
+    /* the damage the player's attacks deal, x scale (the body collision manager's mDamageValueCorrect; 1 = normal) */
+    void (*set_damage_scale)(void* player, float scale);
+    /* uPlayer::getLockOnTarget(lock, soft, 0) (slot 170): lock = 1 the lock-on's target (0 = only one already held),
+     * soft = 1 also the long-range soft target. This asks the game, which picks a target as it goes (lockon_current
+     * only reads): for a move's start, not every tick. The unit, NULL = none; pos3 = its lock-on point (game cm),
+     * distance = how far it is from the player (cm); either may be NULL */
+    void* (*lockon_pick)(void* player, int lock, int soft, float* pos3, float* distance);
+    /* a character's own charge time for one of the game's input commands (0-84, uPlayer::commandTbl; 30 = the melee
+     * charge release, Dante's Round Trip): its players' charge steps take `frames` to fill, other characters keep the
+     * game's; 0 = the game's again. 1 = set (0: not a character, or the command has no charge step) */
+    int (*set_command_hold)(dmc4_plugin* self, int character, int command, int frames);
 } dmc4_players_api;
 
 /* ---- rooms (api->rooms, version 4): new room classes, derived from the game's ----

@@ -1,4 +1,6 @@
 #include "PluginWeapons.hpp"
+#include "PluginHost.hpp"
+#include "PluginPlayers.hpp"
 #include "../../../plugin_sdk/include/dmc4_plugin.h"
 #include "../../sdk/PlayerWeapons.hpp"
 #include "../../sdk/PlayerTypes.hpp"
@@ -9,47 +11,58 @@
 namespace plugins {
 namespace {
 
-// a plugin's class: its callbacks, reached from sdk/PlayerWeapons' through `user`
+// a plugin's class: its callbacks (through call_plugin: skipped once the plugin stopped, a crash stops it), reached from
+// sdk/PlayerWeapons' through `user`
 struct Bridge {
+    dmc4_plugin* self = nullptr;
     dmc4_weapon_class cls{};
 };
 std::deque<Bridge> g_bridges;
 
-void cb_setup(uintptr_t w, void* f, uintptr_t pl, void* user) {
-    const Bridge* b = static_cast<const Bridge*>(user);
-    if (b->cls.setup) b->cls.setup((void*)w, f, (void*)pl);
+void cb_setup(uintptr_t weapon, void* fields, uintptr_t player, void* user) {
+    const Bridge* bridge = static_cast<const Bridge*>(user);
+    if (bridge->cls.setup)
+        call_plugin(bridge->self, "a weapon's setup", [&] { bridge->cls.setup((void*)weapon, fields, (void*)player); });
 }
-void cb_update(uintptr_t w, void* f, uintptr_t pl, void* user) {
-    const Bridge* b = static_cast<const Bridge*>(user);
-    if (b->cls.update) b->cls.update((void*)w, f, (void*)pl);
+void cb_update(uintptr_t weapon, void* fields, uintptr_t player, void* user) {
+    const Bridge* bridge = static_cast<const Bridge*>(user);
+    if (bridge->cls.update)
+        call_plugin(bridge->self, "a weapon's update", [&] { bridge->cls.update((void*)weapon, fields, (void*)player); });
 }
-void cb_enable(uintptr_t w, void* f, uintptr_t pl, int on, void* user) {
-    const Bridge* b = static_cast<const Bridge*>(user);
-    if (b->cls.enable) b->cls.enable((void*)w, f, (void*)pl, on);
+void cb_enable(uintptr_t weapon, void* fields, uintptr_t player, int on, void* user) {
+    const Bridge* bridge = static_cast<const Bridge*>(user);
+    if (bridge->cls.enable)
+        call_plugin(bridge->self, "a weapon's enable", [&] { bridge->cls.enable((void*)weapon, fields, (void*)player, on); });
 }
-void cb_destroy(uintptr_t w, void* f, uintptr_t pl, void* user) {
-    const Bridge* b = static_cast<const Bridge*>(user);
-    if (b->cls.destroy) b->cls.destroy((void*)w, f, (void*)pl);
+void cb_destroy(uintptr_t weapon, void* fields, uintptr_t player, void* user) {
+    const Bridge* bridge = static_cast<const Bridge*>(user);
+    if (bridge->cls.destroy)
+        call_plugin(bridge->self, "a weapon's destroy", [&] { bridge->cls.destroy((void*)weapon, fields, (void*)player); });
 }
 
-int __cdecl register_class(dmc4_plugin* self, const dmc4_weapon_class* c) {
-    if (!self || !c || c->size < sizeof(uint32_t) * 3) return -1;
+int __cdecl register_class(dmc4_plugin* self, const dmc4_weapon_class* in) {
+    if (!self || !in || in->size < sizeof(uint32_t) * 3) return -1;
     g_bridges.emplace_back();
-    Bridge& b = g_bridges.back();
-    std::memcpy(&b.cls, c, c->size < sizeof(b.cls) ? c->size : sizeof(b.cls));
-    player_weapons::Class pc;
-    pc.name = b.cls.name ? b.cls.name : "";
-    pc.fields_size = b.cls.fields_size;
-    pc.setup = cb_setup;
-    pc.update = cb_update;
-    pc.enable = cb_enable;
-    pc.destroy = cb_destroy;
-    pc.user = &b;
-    const int k = player_weapons::register_class(pc);
-    if (k < 0) g_bridges.pop_back();
-    return k;
+    Bridge& bridge = g_bridges.back();
+    bridge.self = self;
+    std::memcpy(&bridge.cls, in, in->size < sizeof(bridge.cls) ? in->size : sizeof(bridge.cls));
+    player_weapons::Class weapon_class;
+    weapon_class.name = bridge.cls.name ? bridge.cls.name : "";
+    weapon_class.fields_size = bridge.cls.fields_size;
+    weapon_class.setup = cb_setup;
+    weapon_class.update = cb_update;
+    weapon_class.enable = cb_enable;
+    weapon_class.destroy = cb_destroy;
+    weapon_class.user = &bridge;
+    const int class_index = player_weapons::register_class(weapon_class);
+    if (class_index < 0) {
+        g_bridges.pop_back();
+        plugin_log(self, DMC4_LOG_ERROR, std::string("weapon class ") + (in->name ? in->name : "(no name)") + " not registered");
+    }
+    return class_index;
 }
-bool is_player(void* p) { return p && player_types::of((uintptr_t)p) >= 0; }
+// a player or a clone (not any unit: the functions below read the player's weapon controller)
+bool is_player(void* unit) { return is_actor(unit); }
 void* __cdecl of(void* player, int id) { return is_player(player) ? (void*)player_weapons::of((uintptr_t)player, id) : nullptr; }
 void* __cdecl fields(void* weapon) { return player_weapons::fields((uintptr_t)weapon); }
 int __cdecl id_of(void* weapon) { return weapon ? player_weapons::id_of((uintptr_t)weapon) : -1; }

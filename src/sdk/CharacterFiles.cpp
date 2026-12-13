@@ -210,7 +210,7 @@ bool load(const char* name, int base, Files& out)
             spdlog::warn("CharacterFiles: {}: <attack> needs file=, entry= (0 or more) and blown_y_rate= (0 or more); ignored", path);
             continue;
         }
-        blown_rate::set(file.c_str(), entry, rate.as_float());
+        out.attack_rates.push_back({file, entry, rate.as_float()});
     }
     // an own object's sword and its shells' hit data (read by sdk/OwnObject and sdk/PlayerShells, not redirects)
     if (const pugi::xml_node w = root.child("weapon")) {
@@ -383,19 +383,32 @@ bool load(const char* name, int base, Files& out)
         }
     }
     out.path = path;
-    // online, the machines compare the files that decide the simulation (sdk/LoadedFiles; it keeps only those kinds:
-    // chains, collision, tables, not models or sounds): the list itself, and each file it puts in as the loose copy
-    // the game would take, so they're compared also when LoadOrder (which notes the game's own lookups) is off
-    loaded_files::note(path);
-    for (const Redirect& r : out.redirects) {
-        const auto ext = extensionMap.find(r.cls);
-        if (ext != extensionMap.end()) {
-            loaded_files::note("nativePC\\" + r.to + "." + ext->second);
-        }
-    }
     spdlog::info("CharacterFiles: {}: {} file(s) of its own, {} motion remap(s)", path, out.redirects.size(),
                  out.remaps.size());
     return true;
+}
+
+void apply(const Files& files, const Files& previous)
+{
+    for (const Files::AttackRate& rate : previous.attack_rates) {
+        blown_rate::set(rate.file.c_str(), rate.entry, 1.0f);   // a line removed from the file goes with the room
+    }
+    for (const Files::AttackRate& rate : files.attack_rates) {
+        blown_rate::set(rate.file.c_str(), rate.entry, rate.rate);
+    }
+    if (files.path.empty()) {
+        return;
+    }
+    // online, the machines compare the files that decide the simulation (sdk/LoadedFiles; it keeps only those kinds:
+    // chains, collision, tables, not models or sounds): the list itself, and each file it puts in as the loose copy
+    // the game would take, so they're compared also when LoadOrder (which notes the game's own lookups) is off
+    loaded_files::note(files.path);
+    for (const Redirect& redirect : files.redirects) {
+        const auto extension = extensionMap.find(redirect.cls);
+        if (extension != extensionMap.end()) {
+            loaded_files::note("nativePC\\" + redirect.to + "." + extension->second);
+        }
+    }
 }
 
 std::string path_of(const Files& f, const std::string& field, bool dante)

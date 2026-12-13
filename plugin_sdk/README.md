@@ -43,23 +43,38 @@ C++20. Never construct these classes or define their virtual functions; read and
   the game records its area classes; later is too late). Use room numbers 900-999. A room callback that replaces a
   step (`init`, `final`, `load`) calls `api->rooms->base` to run the room's own step. Event script text is checked
   with `api->rooms->check_script`. The example registers room 901.
-- **Player classes** (`api->players`, version 10): `register_class` in `dmc4_plugin_init` makes a new character from
-  Nero's or Dante's class (a copy of its vtable with the plugin's slots, and memory of its own after the base object);
-  `set_player1` makes it player 1 of the rooms built from then on (game thread, not init). Slot functions are thiscall:
-  write them `__fastcall (void* player, void* edx_unused, ...)`, and call `base_slot` for the base's step. A crash in a
-  slot function takes the game down (the game calls it, nothing can guard it). First user: the Vergil plugin (its own
-  repo, `D:\dmc4_vergil`). Version 11 adds what slot functions need to act: `set_motion`, `set_action_footwork`,
-  `player_slot` (the game's shared uPlayer function in a slot, for a class that drops its base's additions), and the
-  class flag `DMC4_CLASS_OWN_MOVES` (an attack table of its own instead of the base's). Version 12 adds the pieces coded moves are made of: a class action table (actions 35+),
-  `add_move_row` (rows in the class's own table), `set_action`, `lockon_target`, `target_angle`, `calc_speed_xz`,
-  `set_action_fall`, `is_land`, `request_motion_attr`, `row_command` and `line_cast`. Version 13 adds coded attacks:
-  `add_move` (an attack id without a row, run by the class's attack dispatch through a tick function),
-  `set_action_atck` (the game's setActionAtck) and `attack_sphere` (a hit of the player's fixed at a point, with an
-  `.atk` entry, a new hit group per call).
+- **Player classes** (`api->players`): `register_class` in `dmc4_plugin_init` makes a new character from Nero's or
+  Dante's class (a copy of its vtable with the plugin's slots, and memory of its own after the base object), or with
+  `DMC4_CLASS_OWN_OBJECT` on a plain uPlayer with the hook's own head / hair / coat / collision, set up from its character
+  file (`nativePC\character\<name>.xml`, Vibed\CustomCharacter\manifest.md); `set_player1` makes it player 1 of the
+  rooms built from then on. Slot functions are thiscall: write them `__fastcall (void* player, void* edx_unused, ...)`,
+  and call `base_slot` for the base's step. First user: the Vergil plugin (its own repo, `D:\dmc4_vergil`).
 - **Rollback netplay** rewinds the game's heap. A player class's own memory (`extra_size`, `class_fields`) is inside the
   player object, so it rewinds with him; state a plugin keeps in its globals or its own allocations doesn't, and
   silently survives a rewind. Keep per-player state in the class's memory.
-- **Crashes:** a plugin that crashes in a callback is stopped and the menu shows where (module + offset). Its DLL
-  stays loaded, so restart the game after fixing it.
+- **Crashes:** a plugin that crashes in a callback is stopped and the menu shows where (module + offset); a stopped
+  plugin's callbacks aren't called again. Every callback a plugin registers runs guarded (frame, panel, rooms, menus,
+  think, render, class create / destroy / motion, move ticks, input ticks, hit slot filters, HUD ticks, shell and weapon
+  callbacks); its class's vtable slot functions can't be (the game calls them), so a crash there takes the game down.
+  Its DLL stays loaded, so restart the game after fixing it.
 - **Versions:** `api->version` tells which functions exist (each one says the version that added it in the header).
   A change that breaks plugins raises `DMC4_PLUGIN_ABI`; the hook refuses plugins built for another ABI.
+
+## The tables
+
+`dmc4_api` points to one table per area; each table and each function in it says the version that added it, and
+tables only grow at the end. As of version 25:
+
+| Table | From | What |
+|---|---|---|
+| `api` itself | 1 | log, settings, frame / panel callbacks, ImGui, hooks and patches |
+| `game` | 2 | the game's objects and state, effects, motions and motion banks, `.ctn` scripts, enemies, materials and collision groups (24), actor velocity (25) |
+| `players` | 3 | co-op players, `run_as`; player classes (10-14), coded moves and attacks (11-13, 24: the game's move helpers), own weapons and forms (16-17), clones and the input tick (17), bindable actions (18-19), sounds (22), hit slot filters (23), command holds (24) |
+| `rooms` | 4 | room classes, event scripts |
+| `mods` | 5 | the hook's mods and their settings |
+| `menus` | 5 | game-styled menus |
+| `units` | 6 | units of a plugin's own on the game's move lines |
+| `render` | 9 | draw callbacks |
+| `shells` | 15 | a player's projectiles / hit shapes |
+| `weapons` | 16 | weapon classes |
+| `hud` | 20 | a character's HUD on Dante's cockpit |

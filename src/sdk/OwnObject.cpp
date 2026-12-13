@@ -4,6 +4,7 @@
 #include "../utility/Patch.hpp"
 #include "Devil4.hpp"
 #include "PlayerTypes.hpp"
+#include "PlayerClasses.hpp"
 #include "CharacterFiles.hpp"
 #include "ModelAttach.hpp"
 #include "PlayerWeapons.hpp"
@@ -208,6 +209,8 @@ bool install() {
             g_patches.push_back(slot_patch(slot, fns[i]));
         }
         spdlog::info("OwnObject: guards in (damage, opcode 0x4E, savePlayerParam, cockpit slots 46-48, lock-on without a gun)");
+    } else {
+        g_hooks.clear();   // all or none: half the guards (damage without the lock-on ones) would be worse than none
     }
     g_state = ok ? 1 : -1;
     return ok;
@@ -262,7 +265,12 @@ static_assert(kForms + sizeof(Forms) <= kObjectSize, "the forms' block must fit 
 template <typename T> T& at(uintptr_t p, uintptr_t off) { return *reinterpret_cast<T*>(p + off); }
 State& state(uintptr_t pl) { return at<State>(pl, kState); }
 Forms& forms(uintptr_t pl) { return at<Forms>(pl, kForms); }
-bool forms_ok(uintptr_t pl) { return pl && state(pl).tag == 'OWNP' && forms(pl).tag == 'FRMS'; }
+// an own object of a registered class (by its vtable): only then are the blocks at kState / kForms ours (callers ask
+// for any player, and on Nero's or Dante's object those offsets are their members)
+bool own_class_object(uintptr_t pl) {
+    return pl && player_classes::class_of(pl) >= 0 && !player_types::has_base_object(pl) && state(pl).tag == 'OWNP';
+}
+bool forms_ok(uintptr_t pl) { return own_class_object(pl) && forms(pl).tag == 'FRMS'; }
 
 // DTIs (sResource::create's class)
 constexpr uintptr_t kDtiModel = 0xEADF48, kDtiMotionList = 0xEAE348, kDtiParam = 0xE578F8, kDtiShape = 0xE575F8,
@@ -555,6 +563,9 @@ void __fastcall s_set_draw_mode(uintptr_t pl, void*, int mode) {
 }
 // 182 / 183 / 184 checkBlock / checkJustBlock / normal block (uDamage::calcEmPlCorrect): no Royal Guard
 bool __fastcall s_no_block(uintptr_t, void*) { return false; }
+// 184's own shape: one stack argument (Dante's 0x7BC1B0 is retn 4); its known callers ask it only after 182 said yes, but
+// another caller of +0x2E0 reaching an own object would be left with an unbalanced stack by a no-argument stub
+bool __fastcall s_no_block_arg(uintptr_t, void*, uintptr_t) { return false; }
 // 131 getAnkleGroundOfst: -12 cm (Nero's 0x7E1990; uPlayer's 0.0 puts foot effects 12 cm high)
 float __fastcall s_ankle_offset(uintptr_t, void*) { return -12.0f; }
 // 81 / 82 setSaveDataShortWeapon / LongWeapon (0x7ACE60 / 0x7ACEA0): the main player's weapon ids go into the save
@@ -578,11 +589,12 @@ void fill_vtable(uintptr_t* t, bool dante) {
     t[128] = 0x8ABBE0; t[129] = 0x7B2070; t[130] = 0x507A20;   // joint numbers 1 13 1 2 16 20
     t[131] = (uintptr_t)&s_ankle_offset;
     t[150] = 0x7B8570;                                   // checkJumpBegin (uPlayer's returns false; Dante's, uPlayer
-                                                         // members only; a Nero-role class: Nero's, not checked yet)
-    (void)dante;
+                                                         // members only)
+    (void)dante;   // Dante's role only (player_classes::add refuses a Nero-role own object: these are Dante's)
     t[81] = t[82] = (uintptr_t)&s_no_weapon_save;       // the weapon ids stay out of the role's save
     t[181] = 0x7B3700;                                   // getProperSaveData (copies the active save block's bytes)
-    t[182] = t[183] = t[184] = (uintptr_t)&s_no_block;
+    t[182] = t[183] = (uintptr_t)&s_no_block;
+    t[184] = (uintptr_t)&s_no_block_arg;
     // the sub-model slots
     t[37] = (uintptr_t)&s_hit_message;
     t[7] = (uintptr_t)&s_move_ex;
@@ -1054,7 +1066,7 @@ bool mark_clone(uintptr_t pl, uintptr_t owner, const float* pos3, float yaw) {
 }
 
 uintptr_t clone_owner(uintptr_t pl) {
-    return pl && state(pl).tag == 'OWNP' ? forms(pl).clone_owner : 0;
+    return own_class_object(pl) ? forms(pl).clone_owner : 0;
 }
 
 bool take_clone_place(uintptr_t pl, float* pos3, float* yaw) {
@@ -1072,6 +1084,11 @@ bool has_form(uintptr_t pl, int form) {
 
 void set_coat_hidden(uintptr_t pl, bool hidden) {
     if (forms_ok(pl)) forms(pl).hide_coat = hidden ? 1 : 0;
+}
+
+void tint_of(uintptr_t pl, float rgb[3]) {
+    const bool own = forms_ok(pl) && forms(pl).has_tint;
+    for (int channel = 0; channel < 3; ++channel) rgb[channel] = own ? forms(pl).tint[channel] : 1.0f;
 }
 
 void set_tint(uintptr_t pl, const float rgb[3]) {

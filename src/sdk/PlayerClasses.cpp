@@ -97,22 +97,44 @@ struct Live {
     uintptr_t player;
     const Cls* cls;
 };
-constexpr int kLive = 8;
+constexpr int kLive = 16;   // four players and their clones, with room to spare
 Live g_live[kLive] = {};
+
+// the entry still describes a live object of its class (its vtable is the class's): a player dropped without our
+// destructor (a rollback's heap restore, a full list) leaves an address that later holds something else
+bool live_valid(const Live& live)
+{
+    return live.player && live.cls && *(const uintptr_t*)live.player == (uintptr_t)live.cls->table;
+}
 
 void note_live(uintptr_t player, const Cls* c)
 {
     int free_slot = -1;
-    for (int i = 0; i < kLive; ++i) {
-        if (g_live[i].player == player) {
-            g_live[i].cls = c;
+    for (int index = 0; index < kLive; ++index) {
+        if (g_live[index].player == player) {
+            g_live[index].cls = c;
             return;
         }
-        if (!g_live[i].player && free_slot < 0) {
-            free_slot = i;
+        if (free_slot < 0 && !live_valid(g_live[index])) {
+            free_slot = index;
         }
     }
-    g_live[free_slot >= 0 ? free_slot : 0] = {player, c};
+    if (free_slot < 0) {
+        spdlog::warn("PlayerClasses: more than {} live players of plugin classes; the oldest loses its coat remaps", kLive);
+        free_slot = 0;
+    }
+    g_live[free_slot] = {player, c};
+}
+
+// a player of this class is alive now (its character file was read for this room)
+bool class_alive(const Cls* c)
+{
+    for (const Live& live : g_live) {
+        if (live.cls == c && live_valid(live)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 void forget_live(uintptr_t player)
@@ -157,7 +179,7 @@ uint32_t __stdcall remap_lookup(uintptr_t model, uint32_t motion)
         return pick(c, model, motion);
     }
     for (const Live& l : g_live) {
-        if (!l.player || !remaps_motions(l.cls)) {
+        if (!live_valid(l) || !remaps_motions(l.cls)) {
             continue;
         }
         static const uintptr_t kOwnCoat[2] = {0x52C0, 0};   // sdk/OwnObject's coat
@@ -390,7 +412,13 @@ void* make_class(int character)
         return nullptr;
     }
     build_vtable(*c);
-    character_files::load(c->name.c_str(), c->base, c->files);   // edits apply from the next room on
+    // read at the room's first build: edits apply from the next room on. A build while one is alive (a clone spawned
+    // mid-fight) keeps what that player uses: no disk read and parse on the game thread, no files swapped under it
+    if (!class_alive(c)) {
+        const character_files::Files previous = c->files;
+        character_files::load(c->name.c_str(), c->base, c->files);
+        character_files::apply(c->files, previous);
+    }
     if (remaps_motions(c)) {
         install_lookup_hook();
     }
@@ -474,6 +502,11 @@ int add(const ClassDesc& d, std::string* why)
         return fail("bad slot list");
     }
     const bool own = (d.flags & kOwnObject) != 0;
+    if (own && d.base != player_types::kDante) {
+        // own_object::fill_vtable fills the role's slots (181 save data, 150 the jump, 182-184) with Dante's: a
+        // Nero-role own object isn't traced yet
+        return fail("an own object (kOwnObject) takes Dante's role only for now");
+    }
     const int base_slots = own ? own_object::kSlots : kBases[d.base].slots;
     for (int i = 0; i < d.slot_count; ++i) {
         if (d.slots[i].index < 0 || d.slots[i].index >= base_slots + d.extra_slots || !d.slots[i].fn) {
@@ -599,9 +632,9 @@ int add_row(int owner, const uint32_t words[14])
     ++c->extra_rows;
     const uintptr_t now = (uintptr_t)c->moves.data();
     if (now != old) {   // the vector moved: players holding the old table get the new one
-        for (const Live& l : g_live) {
-            if (l.player && *(uintptr_t*)(l.player + kAtckDefTblOffset) == old) {
-                *(uintptr_t*)(l.player + kAtckDefTblOffset) = now;
+        for (const Live& live : g_live) {
+            if (live_valid(live) && *(uintptr_t*)(live.player + kAtckDefTblOffset) == old) {
+                *(uintptr_t*)(live.player + kAtckDefTblOffset) = now;
             }
         }
     }

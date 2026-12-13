@@ -1,4 +1,5 @@
 #include "MoveDef.hpp"
+#include "../../sdk/PlayerCalls.hpp"
 #include "XmlMove.hpp"
 #include "MoveDefShell.hpp"
 #include "../../mods/MoveTable.hpp"
@@ -29,6 +30,7 @@
 #include <vector>
 #include "../../sdk/Rollback.hpp"
 #include "../../sdk/BlownRate.hpp"
+#include "../../sdk/KnockDirection.hpp"
 #include "../../sdk/HitSlow.hpp"
 #include "../../sdk/OwnObject.hpp"
 
@@ -1180,59 +1182,13 @@ bool lockon_point(uintptr_t pl, float out[3]) {
     return true;
 }
 
-// uPlayer::checkStingerWall 0x804C90 (eax = the player; al): a wall (channel 0x20000) 45 cm up, 100 cm ahead
-bool check_wall(uintptr_t pl) {
-    uint8_t r = 0;
-    const uintptr_t fn = 0x00804C90;
-    __asm {
-        pushad
-        mov eax, pl
-        call fn
-        mov r, al
-        popad
-    }
-    return r != 0;
-}
+// a wall 45 cm up within 100 cm ahead (uPlayer::checkStingerWall, sdk/PlayerCalls)
+bool check_wall(uintptr_t pl) { return player_calls::stinger_wall(pl); }
 
-// The stinger jump off a ledge, as Dante's sub_7B8D90 starts it with his parameters: uPlayer::checkStingerJump 0x804020
-// (eax = the player, push yaw = mRotate.mTarget; al) against FALLSTOP faces ahead, then mSJumpParam +0x1520 (valid,
-// event 0, speeds +0x1524 / +0x1528 / +0x152C, yaw +0x1530, start point +0x1540), setAction(9) and moveActStingerJump
-// 0x8227E0 (eax = the player) this tick. True = he jumped (action 9 took over). The yaw is his facing (mRotate.mNow
-// +0x1710, what <ground> moves along without angle="target"), not Dante's mRotate.mTarget. It is read from memory again
-// after the call: a float local can live in an xmm register across an __asm block, and checkStingerJump uses them (the
-// jump took garbage angles, -4802 rad, and turned Vergil's Rapid Slash around at every ledge until 2026-12-05).
+// The stinger jump off a ledge (sdk/PlayerCalls: checkStingerJump toward his facing, mSJumpParam, action 9 this tick)
+// with the stage's speeds. True = he jumped (action 9 took over).
 bool stinger_jump(const xmlmove::Stage& st, uintptr_t pl) {
-    const uint32_t yaw_bits = at<uint32_t>(pl, 0x1710);
-    uint8_t hit = 0;
-    const uintptr_t check = 0x00804020;
-    __asm {
-        pushad
-        mov eax, pl
-        push yaw_bits
-        call check
-        mov hit, al
-        popad
-    }
-    if (hit != 1) return false;
-    at<uint32_t>(pl, 0x1530) = at<uint32_t>(pl, 0x1710);
-    at<float>(pl, 0x1524) = st.stinger_xz;
-    at<float>(pl, 0x1528) = st.stinger_y;
-    at<float>(pl, 0x152C) = st.stinger_add;
-    at<uint8_t>(pl, 0x1520) = 1;
-    at<uint8_t>(pl, 0x1521) = 0;
-    at<float>(pl, 0x1540) = at<float>(pl, 0x30);
-    at<float>(pl, 0x1544) = at<float>(pl, 0x34);
-    at<float>(pl, 0x1548) = at<float>(pl, 0x38);
-    using SetAction = void(__fastcall*)(uintptr_t, void*, int);
-    ((SetAction)(*(const uintptr_t* const*)pl)[101])(pl, nullptr, 9);
-    const uintptr_t move = 0x008227E0;
-    __asm {
-        pushad
-        mov eax, pl
-        call move
-        popad
-    }
-    return true;
+    return player_calls::stinger_jump(pl, st.stinger_xz, st.stinger_y, st.stinger_add);
 }
 
 // the stage's motion frame for its frame gates: 0 on the stage's first tick, whose frame is still the previous
@@ -2038,6 +1994,7 @@ std::optional<std::string> MoveDef::on_initialize() {
     rollback::add("MoveDef states", &movedef::save_rollback, &movedef::load_rollback);
     blown_rate::install();   // SE's launch-speed rates from any .atk's "ATKX" block (sdk/BlownRate)
     hit_slow::install();     // and its per-hit slows (sdk/HitSlow)
+    knock_direction::install();   // and its knock directions 2-5 (sdk/KnockDirection)
     load_all();
     player_types::on_added(&on_character_added);   // files naming a character added later (a plugin's) load then
     move_registry::set_vanilla_tick(&overlay_tick);

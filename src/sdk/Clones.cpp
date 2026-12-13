@@ -30,8 +30,15 @@ std::vector<Tick> g_ticks;
 std::unique_ptr<FunctionHook> g_hook;
 uintptr_t g_ret = 0;
 
+void despawn_now(uintptr_t clone);
+
 void __stdcall input_tick(uintptr_t pl) {
-    if (own_object::clone_owner(pl)) {
+    if (const uintptr_t owner = own_object::clone_owner(pl)) {
+        // its owner went first (a co-op player dropped, a despawn order): it goes too, before anything reads the owner
+        if (!devil4_sdk::check_exists_in_moveline((void*)owner, kLinePlayer)) {
+            despawn_now(pl);
+            return;
+        }
         float pos[3], yaw = 0.0f;
         if (own_object::take_clone_place(pl, pos, &yaw)) {   // its first tick after setup: beside its owner
             for (int i = 0; i < 3; ++i) at<float>(pl, 0x30 + 4 * i) = pos[i];   // uCoord::mPos
@@ -41,13 +48,11 @@ void __stdcall input_tick(uintptr_t pl) {
         at<uint8_t>(pl, 0x150B) = 1;   // mIsInvincible: uPlayer::isNoDamage
         // it locks onto what its owner holds (its own pick, from its place and facing, often took another enemy; the
         // user, 2026-12-12): a held lock is kept by updateLockOn, which only picks when none is held
-        if (const uintptr_t owner = own_object::clone_owner(pl)) {
-            const uPlayer* owner_player = reinterpret_cast<const uPlayer*>(owner);
-            uPlayer* clone_player = reinterpret_cast<uPlayer*>(pl);
-            clone_player->mLockOn.isLockOn = owner_player->mLockOn.isLockOn;
-            clone_player->mLockOn.pTarget = owner_player->mLockOn.pTarget;
-            clone_player->mLockOn.pParent = owner_player->mLockOn.pParent;
-        }
+        const uPlayer* owner_player = reinterpret_cast<const uPlayer*>(owner);
+        uPlayer* clone_player = reinterpret_cast<uPlayer*>(pl);
+        clone_player->mLockOn.isLockOn = owner_player->mLockOn.isLockOn;
+        clone_player->mLockOn.pTarget = owner_player->mLockOn.pTarget;
+        clone_player->mLockOn.pParent = owner_player->mLockOn.pParent;
     }
     for (const Tick& t : g_ticks) t.fn(pl, t.user);
 }
@@ -94,6 +99,15 @@ bool install() {
     return true;
 }
 
+// its shells end, then cUnit::kill (vtable 12: the unit goes at the move line's next pass)
+void despawn_now(uintptr_t clone) {
+    uint32_t shells[64];
+    const int count = player_shells::list(-1, clone, shells, 64);
+    for (int index = 0; index < count; ++index) player_shells::end(shells[index]);
+    using Kill = void(__fastcall*)(uintptr_t, void*);
+    reinterpret_cast<Kill>((*reinterpret_cast<const uintptr_t* const*>(clone))[12])(clone, nullptr);
+}
+
 } // namespace
 
 uintptr_t spawn(uintptr_t owner, const float* pos3, float yaw) {
@@ -112,12 +126,7 @@ bool alive(uintptr_t clone) {
 }
 
 void despawn(uintptr_t clone) {
-    if (!alive(clone)) return;
-    uint32_t shells[64];
-    const int n = player_shells::list(-1, clone, shells, 64);
-    for (int i = 0; i < n; ++i) player_shells::end(shells[i]);
-    using Kill = void(__fastcall*)(uintptr_t, void*);
-    reinterpret_cast<Kill>((*reinterpret_cast<const uintptr_t* const*>(clone))[12])(clone, nullptr);   // cUnit::kill
+    if (alive(clone)) despawn_now(clone);
 }
 
 // any actor may be asked (the push test): only a class object (known by its vtable) is read further

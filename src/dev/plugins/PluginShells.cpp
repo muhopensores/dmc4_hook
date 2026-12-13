@@ -1,4 +1,6 @@
 #include "PluginShells.hpp"
+#include "PluginHost.hpp"
+#include "PluginPlayers.hpp"
 #include "../../../plugin_sdk/include/dmc4_plugin.h"
 #include "../../sdk/PlayerShells.hpp"
 #include "../../sdk/PlayerTypes.hpp"
@@ -8,54 +10,65 @@
 namespace plugins {
 namespace {
 
-// a plugin's class: its callbacks, reached from sdk/PlayerShells' through `user`
+// a plugin's class: its callbacks (through call_plugin: skipped once the plugin stopped, a crash stops it), reached from
+// sdk/PlayerShells' through `user`
 struct Bridge {
+    dmc4_plugin* self = nullptr;
     dmc4_shell_class cls{};
 };
 std::deque<Bridge> g_bridges;
 
-void cb_update(uint32_t s, void* f, float dt, void* user) {
-    const Bridge* b = static_cast<const Bridge*>(user);
-    if (b->cls.update) b->cls.update(s, f, dt);
+void cb_update(uint32_t shell, void* fields, float delta, void* user) {
+    const Bridge* bridge = static_cast<const Bridge*>(user);
+    if (bridge->cls.update)
+        call_plugin(bridge->self, "a shell's update", [&] { bridge->cls.update(shell, fields, delta); });
 }
-void cb_hit(uint32_t s, void* f, const player_shells::Hit* h, void* user) {
-    const Bridge* b = static_cast<const Bridge*>(user);
-    if (!b->cls.hit) return;
+void cb_hit(uint32_t shell, void* fields, const player_shells::Hit* hit, void* user) {
+    const Bridge* bridge = static_cast<const Bridge*>(user);
+    if (!bridge->cls.hit) return;
     dmc4_shell_hit out{};
-    out.victim = (void*)h->victim;
-    out.group = (void*)h->group;
-    out.own_group = (void*)h->own_group;
-    out.pos[0] = h->pos[0]; out.pos[1] = h->pos[1]; out.pos[2] = h->pos[2];
-    out.can_stick = h->can_stick;
-    b->cls.hit(s, f, &out);
+    out.victim = (void*)hit->victim;
+    out.group = (void*)hit->group;
+    out.own_group = (void*)hit->own_group;
+    out.pos[0] = hit->pos[0]; out.pos[1] = hit->pos[1]; out.pos[2] = hit->pos[2];
+    out.can_stick = hit->can_stick;
+    call_plugin(bridge->self, "a shell's hit", [&] { bridge->cls.hit(shell, fields, &out); });
 }
-void cb_wall(uint32_t s, void* f, const float* p, const float* n, void* user) {
-    const Bridge* b = static_cast<const Bridge*>(user);
-    if (b->cls.wall) b->cls.wall(s, f, p, n);
+void cb_wall(uint32_t shell, void* fields, const float* point, const float* normal, void* user) {
+    const Bridge* bridge = static_cast<const Bridge*>(user);
+    if (bridge->cls.wall)
+        call_plugin(bridge->self, "a shell's wall", [&] { bridge->cls.wall(shell, fields, point, normal); });
 }
-void cb_destroy(uint32_t s, void* f, void* user) {
-    const Bridge* b = static_cast<const Bridge*>(user);
-    if (b->cls.destroy) b->cls.destroy(s, f);
+void cb_destroy(uint32_t shell, void* fields, void* user) {
+    const Bridge* bridge = static_cast<const Bridge*>(user);
+    if (bridge->cls.destroy)
+        call_plugin(bridge->self, "a shell's destroy", [&] { bridge->cls.destroy(shell, fields); });
 }
 
-int __cdecl register_class(dmc4_plugin* self, const dmc4_shell_class* c) {
-    if (!self || !c || c->size < sizeof(uint32_t) * 3) return -1;
+int __cdecl register_class(dmc4_plugin* self, const dmc4_shell_class* in) {
+    if (!self || !in || in->size < sizeof(uint32_t) * 3) return -1;
     player_shells::install();
     g_bridges.emplace_back();
-    Bridge& b = g_bridges.back();
-    std::memcpy(&b.cls, c, c->size < sizeof(b.cls) ? c->size : sizeof(b.cls));
-    player_shells::Class pc;
-    pc.name = b.cls.name ? b.cls.name : "";
-    pc.fields_size = b.cls.fields_size;
-    pc.update = cb_update;
-    pc.hit = cb_hit;
-    pc.wall = cb_wall;
-    pc.destroy = cb_destroy;
-    pc.user = &b;
-    return player_shells::add_class(pc);
+    Bridge& bridge = g_bridges.back();
+    bridge.self = self;
+    std::memcpy(&bridge.cls, in, in->size < sizeof(bridge.cls) ? in->size : sizeof(bridge.cls));
+    player_shells::Class shell_class;
+    shell_class.name = bridge.cls.name ? bridge.cls.name : "";
+    shell_class.fields_size = bridge.cls.fields_size;
+    shell_class.update = cb_update;
+    shell_class.hit = cb_hit;
+    shell_class.wall = cb_wall;
+    shell_class.destroy = cb_destroy;
+    shell_class.user = &bridge;
+    const int class_index = player_shells::add_class(shell_class);
+    if (class_index < 0) {
+        g_bridges.pop_back();
+        plugin_log(self, DMC4_LOG_ERROR, std::string("shell class ") + (in->name ? in->name : "(no name)") + " not registered");
+    }
+    return class_index;
 }
 dmc4_shell __cdecl spawn(int cls, void* owner, const float* pos3, float yaw) {
-    if (player_types::of((uintptr_t)owner) < 0) return 0;
+    if (!is_actor(owner)) return 0;
     return player_shells::spawn(cls, (uintptr_t)owner, pos3, yaw);
 }
 void* __cdecl fields(dmc4_shell s) { return player_shells::fields(s); }

@@ -67,6 +67,9 @@ void set_coat_hidden(uintptr_t player, bool hidden);
 // Every model's base map factor (uDevil4Model::setBaseMapFactor 0x9F7A80 on the body, head, hair and coat): an RGB
 // multiplier, 1 1 1 = as authored (SE's DT flash; a clone's tint). Held until set again; a form change keeps it.
 void set_tint(uintptr_t player, const float rgb[3]);
+// that tint (1 1 1 for anyone else): another writer of the factor (Coop's player tints) multiplies by it, so neither
+// undoes the other
+void tint_of(uintptr_t player, float rgb[3]);
 
 // Clones (sdk/Clones): an own object made as a copy of another player keeps its owner and spawn place in its block
 // (so a rollback rewinds them with it). take_clone_place hands the place out once, after the clone's setup.

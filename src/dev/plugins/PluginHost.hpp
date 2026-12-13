@@ -1,6 +1,7 @@
 #pragma once
 
 #include <string>
+#include <type_traits>
 #include <vector>
 
 namespace utility { class Config; }
@@ -27,6 +28,14 @@ void save_config(utility::Config& cfg);
 // (its callbacks go, the reason is logged with `what`) and returns false.
 bool run_guarded(dmc4_plugin* self, dmc4_callback fn, void* user, const char* what);
 bool running(const dmc4_plugin* self);   // loaded and not stopped
+
+// The same for a callback of any signature: `body` is a lambda that calls the plugin (and stores its result). Skipped
+// once the plugin has stopped; a crash in it stops the plugin. Every callback a plugin registers goes through this,
+// except its class's vtable slot functions, which the game calls directly.
+template <typename Body> bool call_plugin(dmc4_plugin* self, const char* what, Body&& body) {
+    using Stored = std::remove_reference_t<Body>;
+    return run_guarded(self, [](void* user) { (*static_cast<Stored*>(user))(); }, (void*)&body, what);
+}
 
 // For the api tables in other files: a line in the plugin's log (as api->log), and its DLL's file name.
 void plugin_log(dmc4_plugin* self, int level, const std::string& text);

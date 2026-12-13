@@ -9,6 +9,7 @@
 #include "../../sdk/sUnit.hpp"
 #include "../../sdk/cUnit.hpp"
 #include "../../sdk/Players.hpp"
+#include "../../sdk/OwnObject.hpp"
 #include "../../sdk/EnemyStep.hpp"
 #include "../../sdk/Rollback.hpp"
 #include "../../sdk/FrameHooks.hpp"
@@ -948,7 +949,13 @@ void set_bmf(uintptr_t model, const float* f) {
     if (model) reinterpret_cast<BmfFn>(kSetBaseMapFactor)(model, 0, f);
 }
 
-void tint_player(uintptr_t pl, const float* f) {
+void tint_player(uintptr_t pl, const float* tint) {
+    // an own object's own tint (a clone's colour, its Devil Trigger flash: own_object::set_tint) is kept under ours
+    float own_tint[3];
+    own_object::tint_of(pl, own_tint);
+    float combined[3];
+    for (int channel = 0; channel < 3; ++channel) combined[channel] = tint[channel] * own_tint[channel];
+    const float* f = combined;   // the models (own_object tints these); the weapons below get the co-op tint alone
     set_bmf(pl, f);
     set_bmf(pl + kHeadMdl, f);
     set_bmf(pl + kHairMdl, f);
@@ -959,7 +966,7 @@ void tint_player(uintptr_t pl, const float* f) {
     }
     for (int w = 0; w < 7; w++) {
         const uintptr_t weapon = *(uintptr_t*)(pl + kWeapons + 4 * w);
-        if (weapon) reinterpret_cast<BmfFn>(*(uintptr_t*)(*(uintptr_t*)weapon + kWeaponSetBmf))(weapon, 0, f);
+        if (weapon) reinterpret_cast<BmfFn>(*(uintptr_t*)(*(uintptr_t*)weapon + kWeaponSetBmf))(weapon, 0, tint);
     }
 }
 

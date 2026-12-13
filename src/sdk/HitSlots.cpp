@@ -30,7 +30,11 @@ uintptr_t g_loop_top = 0x50CD5B, g_loop_exit = 0x50CDC9;
 uintptr_t g_turn_on = 0x50CD96, g_turn_on_skip = 0x50CDBB;
 std::unique_ptr<FunctionHook> g_hook, g_gate;
 constexpr int kMaxCharacters = 64;
-SlotFilter g_filters[kMaxCharacters] = {};
+struct Filter {
+    SlotFilter function = nullptr;
+    void* user = nullptr;
+};
+Filter g_filters[kMaxCharacters] = {};
 int g_state = 0;   // 0 not tried, 1 in, -1 failed
 
 uint16_t sequence_work(uintptr_t model, uint32_t motion_type, int index) {
@@ -61,10 +65,11 @@ int __stdcall wants_se_slot(const uCollisionMgr* mgr) {
 int __stdcall slot_allowed(const uCollisionMgr* mgr, int slot) {
     const uintptr_t actor = reinterpret_cast<uintptr_t>(mgr->mpReportActor);
     const int character = actor ? player_classes::class_of(actor) : -1;
-    if (character < 0 || character >= kMaxCharacters || !g_filters[character]) {
+    if (character < 0 || character >= kMaxCharacters || !g_filters[character].function) {
         return 1;
     }
-    return g_filters[character](reinterpret_cast<void*>(actor), slot) ? 1 : 0;
+    const Filter& filter = g_filters[character];
+    return filter.function(reinterpret_cast<void*>(actor), slot, filter.user) ? 1 : 0;
 }
 
 naked void detour_turn_on() {
@@ -100,9 +105,9 @@ naked void detour_loop_end() {
 
 } // namespace
 
-void set_filter(int character, SlotFilter filter) {
+void set_filter(int character, SlotFilter filter, void* user) {
     if (character >= 0 && character < kMaxCharacters) {
-        g_filters[character] = filter;
+        g_filters[character] = {filter, user};
     }
 }
 

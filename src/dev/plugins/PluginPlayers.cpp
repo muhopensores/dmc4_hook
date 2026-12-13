@@ -15,6 +15,8 @@
 #include "../../sdk/PlayerClasses.hpp"
 #include "../../sdk/PlayerTypes.hpp"
 #include "../../sdk/HitSlots.hpp"
+#include "../../sdk/PlayerCalls.hpp"
+#include "../../sdk/CommandOverrides.hpp"
 #include "../coop/CoopContext.hpp"
 #include <algorithm>
 #include <cstring>
@@ -117,8 +119,12 @@ int __cdecl character_base(int character) { return player_types::base(character)
 
 int __cdecl register_class(dmc4_plugin* self, const dmc4_player_class* in) {
     if (!self || !in) return -1;
+    if (in->size < offsetof(dmc4_player_class, flags)) {   // the first version's fields (to `user`) at least
+        plugin_log(self, DMC4_LOG_ERROR, "players->register_class: the struct's size isn't set");
+        return -1;
+    }
     dmc4_player_class d = {};   // an older plugin's smaller struct: the rest stays zero
-    std::memcpy(&d, in, std::min<size_t>(in->size ? in->size : sizeof d, sizeof d));
+    std::memcpy(&d, in, std::min<size_t>(in->size, sizeof d));
     const std::string label = d.name ? d.name : "(no name)";
     int parent = -1;
     if (d.parent && *d.parent && (parent = player_types::find(d.parent)) < 0) {
@@ -204,14 +210,20 @@ uintptr_t __cdecl player_slot(int slot) { return player_classes::uplayer_slot(sl
 // ---- version 12: the game's uPlayer helpers for coded moves (conventions read from DX9 callers; addresses DX9) ----
 
 int __cdecl add_move_row(dmc4_plugin* self, int character, const uint32_t row[14]) {
+    if (!row) {
+        plugin_log(self, DMC4_LOG_ERROR, "add_move_row: no row");
+        return 0;
+    }
     const int owner = player_classes::table_owner(character);
-    if (owner < 0 || !row) {
+    if (owner < 0) {
         plugin_log(self, DMC4_LOG_ERROR, "add_move_row: character " + std::to_string(character) + " has no attack table of its own");
         return 0;
     }
     const int marker = player_classes::add_row(owner, row);
-    if (marker && !move_registry::register_move(owner, row[1], nullptr, nullptr))
+    if (marker && !move_registry::register_move(owner, row[1], nullptr, nullptr)) {
         plugin_log(self, DMC4_LOG_ERROR, "add_move_row: the move registry is full");
+        return 0;
+    }
     return marker;
 }
 
@@ -235,7 +247,7 @@ void* __cdecl lockon_target(void* player, float* pos3) {
 
 // uPlayer::getTargetAngle 0x7AD570 (__usercall: eax = the player, ecx = the point; xmm0 = the yaw)
 float __cdecl target_angle(void* player, const float* pos3) {
-    if (!player || !pos3) return 0.0f;
+    if (!actor(player) || !pos3) return 0.0f;
     alignas(16) float p[4] = { pos3[0], pos3[1], pos3[2], 0.0f };
     float* pp = p;
     float r = 0.0f;
@@ -358,9 +370,9 @@ std::deque<PluginMove> g_moves;
 
 void __stdcall plugin_move_tick(uintptr_t player, uint32_t id) {
     const int owner = player_classes::table_owner(player_types::of(player));
-    for (const PluginMove& m : g_moves) {
-        if (m.owner == owner && m.id == id && m.tick) {
-            m.tick(reinterpret_cast<void*>(player), id);   // called by the game's dispatch: not guardable
+    for (const PluginMove& move : g_moves) {
+        if (move.owner == owner && move.id == id && move.tick) {
+            call_plugin(move.self, "a move's tick (add_move)", [&] { move.tick(reinterpret_cast<void*>(player), id); });
             return;
         }
     }
@@ -465,7 +477,11 @@ int __cdecl attack_sphere(void* player, const float* pos3, float radius, const c
         devil4_sdk::release_resource((cResource*)rsrc);
         return 0;
     }
-    return PointShell::spawn(0x12, pos3, radius, rsrc, a, life) ? 1 : 0;   // unit line 18: shells
+    if (!PointShell::spawn(0x12, pos3, radius, rsrc, a, life)) {   // unit line 18: shells
+        devil4_sdk::release_resource((cResource*)rsrc);   // the shell holds the reference only once it exists
+        return 0;
+    }
+    return 1;
 }
 
 // the base's setInertiaMove (__usercall: eax = the player; Dante 0x7BA210, Nero 0x7E8E60)
@@ -574,9 +590,9 @@ struct InputTickCb {
     void* user;
 };
 std::deque<InputTickCb> g_input_ticks;
-void input_tick_thunk(uintptr_t player, void* u) {
-    const auto* c = static_cast<const InputTickCb*>(u);
-    c->fn((void*)player, c->user);   // every tick for every player: called directly, as the class slots are
+void input_tick_thunk(uintptr_t player, void* user) {
+    const auto* callback = static_cast<const InputTickCb*>(user);
+    call_plugin(callback->self, "an input tick", [&] { callback->fn((void*)player, callback->user); });
 }
 int __cdecl add_input_tick(dmc4_plugin* self, void (*fn)(void*, void*), void* user) {
     if (!self || !fn) return 0;
@@ -676,15 +692,84 @@ void __cdecl sound_set(void* player, int state) {
     }
 }
 
+// a character's hit slot filter and the plugin that set it (only that plugin may replace or remove it)
+struct HitFilter {
+    dmc4_plugin* self = nullptr;
+    int (*filter)(void*, int) = nullptr;
+};
+std::deque<HitFilter> g_hit_filters;
+int hit_filter_thunk(void* player, int slot, void* user) {
+    const auto* entry = static_cast<const HitFilter*>(user);
+    int allowed = 1;   // a stopped plugin's filter allows every slot (the game's own rule)
+    call_plugin(entry->self, "a hit slot filter", [&] { allowed = entry->filter(player, slot); });
+    return allowed;
+}
+std::vector<std::pair<int, HitFilter*>> g_hit_filter_of;   // character -> its entry
+
 int __cdecl hit_slot_filter(dmc4_plugin* self, int character, int (*filter)(void*, int)) {
-    if (character < 0) {
+    if (!self || character < 0 || !player_classes::base_slot(character, 0)) {
+        plugin_log(self, DMC4_LOG_ERROR, "hit_slot_filter: character " + std::to_string(character) + " isn't a registered class");
         return 0;
+    }
+    for (auto& [owner_character, entry] : g_hit_filter_of) {
+        if (owner_character != character) continue;
+        if (entry->self != self) {
+            plugin_log(self, DMC4_LOG_ERROR, "hit_slot_filter: another plugin set character " + std::to_string(character) + "'s filter");
+            return 0;
+        }
+        entry->filter = filter;
+        hit_slots::set_filter(character, filter ? &hit_filter_thunk : nullptr, entry);
+        return 1;
     }
     if (!hit_slots::install()) {
         plugin_log(self, DMC4_LOG_ERROR, "hit_slot_filter: the hook isn't in");
         return 0;
     }
-    hit_slots::set_filter(character, filter);
+    g_hit_filters.push_back({self, filter});
+    g_hit_filter_of.push_back({character, &g_hit_filters.back()});
+    hit_slots::set_filter(character, filter ? &hit_filter_thunk : nullptr, &g_hit_filters.back());
+    return 1;
+}
+
+// ---- version 24: sdk/PlayerCalls ----
+void __cdecl renda_set(void* player, int level, float min_time, float max_low, float max_mid, float max_high) {
+    if (actor(player)) player_calls::renda_set((uintptr_t)player, level, min_time, max_low, max_mid, max_high);
+}
+int __cdecl renda_check(void* player) { return actor(player) && player_calls::renda_check((uintptr_t)player) ? 1 : 0; }
+void __cdecl clear_motion_attr(void* player, uint32_t bits) {
+    if (actor(player)) player_calls::clear_motion_attr((uintptr_t)player, bits);
+}
+int __cdecl stinger_wall(void* player) { return actor(player) && player_calls::stinger_wall((uintptr_t)player) ? 1 : 0; }
+int __cdecl stinger_jump(void* player, float speed_xz, float speed_y, float add_y) {
+    return actor(player) && player_calls::stinger_jump((uintptr_t)player, speed_xz, speed_y, add_y) ? 1 : 0;
+}
+void __cdecl devil_stats(void* player, int devil) {
+    if (actor(player) && player_types::dante_role((uintptr_t)player)) player_calls::devil_stats((uintptr_t)player, devil != 0);
+}
+void __cdecl set_damage_scale(void* player, float scale) {
+    if (actor(player)) player_calls::set_damage_scale((uintptr_t)player, scale);
+}
+// getLockOnTarget (vtable slot 170, thiscall (bool, bool, uActor*), retn 0Ch): a cLockOnTarget, +0x8 the unit, +0x10 the
+// lock-on point, +0x24 mPlLength (its distance to the player)
+void* __cdecl lockon_pick(void* player, int lock, int soft, float* pos3, float* distance) {
+    if (!actor(player)) return nullptr;
+    constexpr uintptr_t kLockUnit = 0x8, kLockPoint = 0x10, kLockLength = 0x24;
+    using Fn = uintptr_t(__fastcall*)(void*, void*, int, int, int);
+    const uintptr_t target = reinterpret_cast<Fn>((*reinterpret_cast<uintptr_t**>(player))[170])(player, nullptr, lock ? 1 : 0,
+                                                                                                 soft ? 1 : 0, 0);
+    void* unit = target ? *reinterpret_cast<void**>(target + kLockUnit) : nullptr;
+    if (!unit) return nullptr;
+    if (pos3) std::memcpy(pos3, reinterpret_cast<const void*>(target + kLockPoint), 12);
+    if (distance) *distance = *reinterpret_cast<const float*>(target + kLockLength);
+    return unit;
+}
+
+int __cdecl set_command_hold(dmc4_plugin* self, int character, int command, int frames) {
+    if (!self || character < 0 || character >= player_types::count()) return 0;
+    if (!command_overrides::set_hold(character, command, frames)) {
+        plugin_log(self, DMC4_LOG_ERROR, "set_command_hold: command " + std::to_string(command) + " has no charge step");
+        return 0;
+    }
     return 1;
 }
 
@@ -758,10 +843,20 @@ const dmc4_players_api g_players = {
     sound_set,
     sound_floor_weapon,
     hit_slot_filter,
+    renda_set,
+    renda_check,
+    clear_motion_attr,
+    stinger_wall,
+    stinger_jump,
+    devil_stats,
+    set_damage_scale,
+    lockon_pick,
+    set_command_hold,
 };
 
 } // namespace
 
 const dmc4_players_api* players_api() { return &g_players; }
+bool is_actor(void* unit) { return actor(unit); }
 
 } // namespace plugins

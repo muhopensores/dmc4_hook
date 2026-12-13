@@ -1,6 +1,7 @@
 #include "PlayerWeapons.hpp"
 #include "PlayerTypes.hpp"
 #include "Players.hpp"
+#include "OwnObject.hpp"
 #include <spdlog/spdlog.h>
 #include <cstring>
 #include <deque>
@@ -48,6 +49,7 @@ struct Entry {
     std::string name;
     void* vtable[kSlots] = {};
     DtiNode node = {};
+    DtiNode* dti = nullptr;   // what getDTI answers: `node`, or uPlWeapon's own when the name was taken
     bool dti_made = false;
 };
 std::deque<Entry> g_classes;                    // a deque: vtables, nodes and names stay put
@@ -142,11 +144,12 @@ void ensure_dti(Entry& e) {
     e.dti_made = true;
     if (find_dti(reinterpret_cast<DtiNode*>(kDtiRoot), e.name.c_str())) {
         spdlog::warn("PlayerWeapons: the game already has a class {}; {}'s weapons report uPlWeapon's DTI", e.name, e.name);
-        e.node = *reinterpret_cast<DtiNode*>(kWeaponDti);
+        e.dti = reinterpret_cast<DtiNode*>(kWeaponDti);   // the node itself: identity and isKindOf checks hold
         return;
     }
     construct_dti(&e.node, e.name.c_str(), reinterpret_cast<DtiNode*>(kWeaponDti),
                   kFields + ((e.c.fields_size + 15u) & ~15u));
+    e.dti = &e.node;
 }
 
 // ---- the slots (thiscall as __fastcall: ecx = the weapon, edx unused) ----
@@ -164,7 +167,7 @@ void* __fastcall s_dtor(uintptr_t self, void*, unsigned flags) {
 }
 void* __fastcall s_get_dti(uintptr_t self, void*) {
     const int k = class_of(self);
-    return k >= 0 ? static_cast<void*>(&g_classes[k].node) : reinterpret_cast<void*>(kWeaponDti);
+    return k >= 0 && g_classes[k].dti ? static_cast<void*>(g_classes[k].dti) : reinterpret_cast<void*>(kWeaponDti);
 }
 void __fastcall s_setup(uintptr_t self, void*) {
     const int k = class_of(self);
@@ -286,7 +289,9 @@ uintptr_t of(uintptr_t pl, int id) {
 int id_of(uintptr_t w) { return w ? at<int32_t>(w, kId) : -1; }
 
 void restore_held(uintptr_t pl) {
-    if (!pl) return;
+    // a clone isn't one of the four players (it gets its owner's weapon from its plugin): left in the list, its entry
+    // would stay for good and could push out a real player's
+    if (!pl || own_object::clone_owner(pl)) return;
     for (const uintptr_t p : g_pending)
         if (p == pl) return;
     g_pending[g_pending_next] = pl;

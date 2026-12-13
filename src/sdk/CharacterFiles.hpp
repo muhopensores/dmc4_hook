@@ -117,11 +117,23 @@ struct Files {
         std::vector<CockpitUnit> units;
     };
     Cockpit cockpit;
+    // <attack file= entry= blown_y_rate=>: SE's launch-speed rate of its .atk entries (sdk/BlownRate)
+    struct AttackRate {
+        std::string file;   // game path without extension
+        int entry = 0;
+        float rate = 1.0f;
+    };
+    std::vector<AttackRate> attack_rates;
 };
 
 // Reads nativePC\character\<name>.xml for a character on `base` (player_types::kNero / kDante). No file = no redirects
-// (true). A file that can't be used logs why and gives no redirects (false).
+// (true). A file that can't be used logs why and gives no redirects (false). Only reads: `apply` puts it in force.
 bool load(const char* name, int base, Files& out);
+
+// Puts what a loaded file sets outside the class in force, when a player of the class is built: its attack rates
+// (those of `previous`, the room before's, go back to the game's own first) and, for netplay's comparison, the files
+// it names (sdk/LoadedFiles).
+void apply(const Files& files, const Files& previous);
 
 // The path of a field for a character with an own object (sdk/OwnObject loads them itself): the character file's,
 // else its base's (Dante's when `dante`); "" = none. Fields as the redirects name them: "model.body", "sound.mtn",

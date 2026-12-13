@@ -609,8 +609,14 @@ set(SDK_SRC
     sdk/CharacterFiles.cpp
     sdk/BlownRate.hpp
     sdk/BlownRate.cpp
+    sdk/KnockDirection.hpp
+    sdk/KnockDirection.cpp
     sdk/HitSlots.hpp
     sdk/HitSlots.cpp
+    sdk/PlayerCalls.hpp
+    sdk/PlayerCalls.cpp
+    sdk/CommandOverrides.hpp
+    sdk/CommandOverrides.cpp
     sdk/OwnObject.hpp
     sdk/OwnObject.cpp
     sdk/Clones.hpp

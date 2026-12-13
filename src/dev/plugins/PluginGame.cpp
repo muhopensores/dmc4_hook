@@ -3,6 +3,7 @@
 #include "../../sdk/Devil4.hpp"
 #include "../../mods/EnemySpawn.hpp"
 #include "PluginThink.hpp"
+#include "PluginPlayers.hpp"
 
 // Thin __cdecl wrappers: devil4_sdk's functions are mostly __stdcall and take C++ types; plugins get C types and NULL
 // checks. Left out on purpose: unit creation and the raw allocators (spawn_or_something, easy_spawn, mt_allocate_heap,
@@ -140,6 +141,56 @@ void* __cdecl effect_joint(const char* path, void* parent, int joint, const floa
     return devil4_sdk::effect_joint(const_cast<char*>(path), parent, joint, ofs3, quat4, group, material);
 }
 
+// version 24: materials and collision groups
+// uModel's material list (+0xA78, count +0xA7C), a material's u offset (+0xB0)
+int __cdecl set_material_scroll(void* model, int index, float u) {
+    constexpr uintptr_t kMaterials = 0xA78, kMaterialCount = 0xA7C, kUvOffsetU = 0xB0;
+    constexpr uint32_t kSaneCount = 256;
+    if (!model || index < 0) return 0;
+    const uintptr_t materials = *reinterpret_cast<const uintptr_t*>((uintptr_t)model + kMaterials);
+    const uint32_t count = *reinterpret_cast<const uint32_t*>((uintptr_t)model + kMaterialCount);
+    if (!materials || count > kSaneCount || (uint32_t)index >= count) return 0;
+    const uintptr_t material = reinterpret_cast<const uintptr_t*>(materials)[index];
+    if (!material) return 0;
+    *reinterpret_cast<float*>(material + kUvOffsetU) = u;
+    return 1;
+}
+// cCollisionGroup +0x98 its uCollisionMgr; the manager's report actor +0xD8 (as uActor::damagePreMessage reads it)
+constexpr uintptr_t kGroupManager = 0x98, kManagerActor = 0xD8;
+void* __cdecl group_actor(void* group) {
+    const uintptr_t manager = group ? *reinterpret_cast<const uintptr_t*>((uintptr_t)group + kGroupManager) : 0;
+    return manager ? *reinterpret_cast<void* const*>(manager + kManagerActor) : nullptr;
+}
+// the manager's attack data (+0x28C: the .atk, entry count +0x60, entry table +0x64, an entry's status +0xC) into the
+// group's mpAttackStatusSrc (+0xFC)
+int __cdecl group_use_entry(void* group, int entry) {
+    constexpr uintptr_t kManagerAttacks = 0x28C, kAttackCount = 0x60, kAttackEntries = 0x64, kEntryStatus = 0xC,
+                        kGroupAttackSrc = 0xFC;
+    const uintptr_t manager = group ? *reinterpret_cast<const uintptr_t*>((uintptr_t)group + kGroupManager) : 0;
+    const uintptr_t attacks = manager ? *reinterpret_cast<const uintptr_t*>(manager + kManagerAttacks) : 0;
+    if (!attacks || entry < 0 || entry >= *reinterpret_cast<const int*>(attacks + kAttackCount)) return 0;
+    const uintptr_t* entries = *reinterpret_cast<const uintptr_t* const*>(attacks + kAttackEntries);
+    const uintptr_t chosen = entries ? entries[entry] : 0;
+    if (!chosen) return 0;
+    *reinterpret_cast<uintptr_t*>((uintptr_t)group + kGroupAttackSrc) = *reinterpret_cast<const uintptr_t*>(chosen + kEntryStatus);
+    return 1;
+}
+
+// version 25: an actor's velocity (uActor::mVel +0xEC0)
+int __cdecl actor_velocity(void* actor, const float* set3, float* get3) {
+    constexpr uintptr_t kActorVelocity = 0xEC0;
+    constexpr int kEnemyLine = 15;
+    if (!actor || !(in_moveline(actor, kEnemyLine) || is_actor(actor))) return 0;
+    float* velocity = reinterpret_cast<float*>((uintptr_t)actor + kActorVelocity);
+    if (get3) {
+        for (int axis = 0; axis < 3; ++axis) get3[axis] = velocity[axis];
+    }
+    if (set3) {
+        for (int axis = 0; axis < 3; ++axis) velocity[axis] = set3[axis];
+    }
+    return 1;
+}
+
 const dmc4_game_api g_game = {
     sizeof(dmc4_game_api),
     object,
@@ -183,6 +234,10 @@ const dmc4_game_api g_game = {
     unit_state,
     actor_status,
     effect_joint,
+    set_material_scroll,
+    group_actor,
+    group_use_entry,
+    actor_velocity,
 };
 
 } // namespace
