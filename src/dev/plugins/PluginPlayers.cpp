@@ -18,6 +18,7 @@
 #include "../../sdk/PlayerCalls.hpp"
 #include "../../sdk/CommandOverrides.hpp"
 #include "../../sdk/PerfectDodge.hpp"
+#include "../../sdk/CameraFocus.hpp"
 #include "../../sdk/SlowTime.hpp"
 #include "../../sdk/CharacterSelect.hpp"
 #include "../../sdk/Rollback.hpp"
@@ -845,6 +846,33 @@ int __cdecl rollback_range(dmc4_plugin* self, const char* name, void* data, uint
     return id;
 }
 
+// version 28: the follow camera
+struct CameraFocusCb {
+    dmc4_plugin* self;
+    int (*fn)(void*, float*, int, void*);
+    void* user;
+};
+std::deque<CameraFocusCb> g_camera_focus_callbacks;
+int camera_focus_thunk(uintptr_t player, camera_focus::Point* out, int max, void* user) {
+    const auto* callback = static_cast<const CameraFocusCb*>(user);
+    static_assert(sizeof(camera_focus::Point) == 4 * sizeof(float), "points as 4 floats");
+    int written = 0;
+    call_plugin(callback->self, "the camera focus", [&] {
+        written = callback->fn((void*)player, reinterpret_cast<float*>(out), max, callback->user);
+    });
+    return written < 0 ? 0 : (written > max ? max : written);
+}
+int __cdecl camera_focus_add(dmc4_plugin* self, int (*fn)(void*, float*, int, void*), void* user) {
+    if (!self || !fn) return 0;
+    g_camera_focus_callbacks.push_back({self, fn, user});
+    if (!camera_focus::add_provider(&camera_focus_thunk, &g_camera_focus_callbacks.back())) {
+        g_camera_focus_callbacks.pop_back();
+        plugin_log(self, DMC4_LOG_ERROR, "camera_focus: the hook isn't in");
+        return 0;
+    }
+    return (int)g_camera_focus_callbacks.size();
+}
+
 const dmc4_players_api g_players = {
     sizeof(dmc4_players_api),
     count,
@@ -923,6 +951,7 @@ const dmc4_players_api g_players = {
     start_slow_time,
     player1_pick,
     rollback_range,
+    camera_focus_add,
 };
 
 } // namespace

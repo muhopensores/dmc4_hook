@@ -613,6 +613,8 @@ set(SDK_SRC
     sdk/KnockDirection.cpp
     sdk/PerfectDodge.hpp
     sdk/PerfectDodge.cpp
+    sdk/CameraFocus.hpp
+    sdk/CameraFocus.cpp
     sdk/SlowTime.hpp
     sdk/SlowTime.cpp
     sdk/CharacterSelect.hpp

@@ -43,7 +43,7 @@ extern "C" {
 #endif
 
 #define DMC4_PLUGIN_ABI 1          /* breaking changes: a plugin built for another ABI isn't loaded */
-#define DMC4_PLUGIN_API_VERSION 27 /* additions: functions appended to dmc4_api (and to the tables it points to) */
+#define DMC4_PLUGIN_API_VERSION 28 /* additions: functions appended to dmc4_api (and to the tables it points to) */
 
 #define DMC4_PLUGIN_EXPORT DMC4_EXTERN_C __declspec(dllexport)
 #define DMC4_PLUGIN_ABI_EXPORT() DMC4_PLUGIN_EXPORT uint32_t dmc4_plugin_abi(void) { return DMC4_PLUGIN_ABI; }
@@ -528,6 +528,13 @@ typedef struct dmc4_players_api {
      * at `data`, copied at every save, put back at every load. Plain data; state kept in a player's class fields
      * already rolls back (it's in the player object). > 0 = registered */
     int (*rollback_range)(dmc4_plugin* self, const char* name, void* data, uint32_t bytes);
+    /* ---- version 28: the follow camera ---- */
+    /* more for a player's follow camera to keep in view (dmc4_hook sdk/CameraFocus: a clone, a partner): fn(player,
+     * points, max, user) writes up to `max` points of 4 floats (x, y, z in game cm at the body's middle, weight > 0 =
+     * framed) and returns how many. While there are any, the camera backs off (its target and direction unchanged)
+     * until all of them are in view; add the lock-on target to frame it. It runs inside the camera's update,
+     * a simulated step: read game state only. > 0 = added */
+    int (*camera_focus)(dmc4_plugin* self, int (*fn)(void* player, float* points, int max, void* user), void* user);
 } dmc4_players_api;
 
 /* ---- rooms (api->rooms, version 4): new room classes, derived from the game's ----
