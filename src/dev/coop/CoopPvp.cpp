@@ -1,4 +1,5 @@
 #include "../../sdk/Clones.hpp"
+#include "../../sdk/NoPush.hpp"
 #include "CoopPvp.hpp"
 #include "Coop.hpp"
 #include "CoopContext.hpp"
@@ -338,6 +339,10 @@ bool __stdcall push_blocked(uintptr_t outer, uintptr_t inner) {
     const uintptr_t mo = at<uintptr_t>(outer, kGroupMgr), mi = at<uintptr_t>(inner, kGroupMgr);
     const uintptr_t ao = mo ? at<uintptr_t>(mo, kMgrReport) : 0, ai = mi ? at<uintptr_t>(mi, kMgrReport) : 0;
     if (ao && ai && (clones::owner_of(ao) == ai || clones::owner_of(ai) == ao)) {
+        return true;
+    }
+    // a player in a pass-through move (sdk/NoPush, plugin API 31 players->no_push) pushes no one
+    if (push_pass::active(ao) || push_pass::active(ai)) {
         return true;
     }
     if (!Coop::mod_enabled) {

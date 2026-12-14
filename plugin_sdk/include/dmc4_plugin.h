@@ -43,7 +43,7 @@ extern "C" {
 #endif
 
 #define DMC4_PLUGIN_ABI 1          /* breaking changes: a plugin built for another ABI isn't loaded */
-#define DMC4_PLUGIN_API_VERSION 29 /* additions: functions appended to dmc4_api (and to the tables it points to) */
+#define DMC4_PLUGIN_API_VERSION 31 /* additions: functions appended to dmc4_api (and to the tables it points to) */
 
 #define DMC4_PLUGIN_EXPORT DMC4_EXTERN_C __declspec(dllexport)
 #define DMC4_PLUGIN_ABI_EXPORT() DMC4_PLUGIN_EXPORT uint32_t dmc4_plugin_abi(void) { return DMC4_PLUGIN_ABI; }
@@ -213,6 +213,12 @@ typedef struct dmc4_game_api {
      * replaces it. The actor: a unit on the enemy line (15) or a player. 1 = done, 0 = not such an actor. A pull, a
      * push (CustomProjectile's black hole sets it on its hits; DMC5 Void Slash's rift does the same) */
     int (*actor_velocity)(void* actor, const float* set3, float* get3);
+
+    /* ---- version 30 ---- */
+
+    /* the object is of that class or derives from it (MtObject::isKindOf by class name, e.g. "uStageSetSnatch", a
+     * Grim Grip). 1 = it is */
+    int (*is_kind_of)(void* object, const char* class_name);
 } dmc4_game_api;
 
 /* ---- player classes (api->players, version 10): new characters made from the game's ----
@@ -555,6 +561,17 @@ typedef struct dmc4_players_api {
      * look is the user's AfterImage settings, whether its trail option is on or not). Call from the player's tick.
      * 1 = made */
     int (*afterimage)(void* player);
+    /* ---- version 30 ---- */
+    /* the character may lock onto Grim Grips and wake the grips on pads, as Nero does (SE's isSnatchPlayer: Nero,
+     * Vergil, Lady; dmc4_hook sdk/GripLockOn). snatch_action: its action that counts as snatching a grip, as Nero's
+     * snatch does (SE getSnatchActId; a pad's grip then runs its scripted jump), -1 = none. Reaching a grip is the
+     * character's own move. From init on. 1 = allowed */
+    int (*allow_grips)(dmc4_plugin* self, int character, int snatch_action);
+    /* ---- version 31 ---- */
+    /* the player pushes no one (and no one pushes him) for the next `frames` frames: actor-actor pushes skip him
+     * (dmc4_hook sdk/NoPush), for moves that pass through enemies. Call every tick of the move (it runs out on its own);
+     * 0 = off now */
+    void (*no_push)(void* player, int frames);
 } dmc4_players_api;
 
 /* ---- rooms (api->rooms, version 4): new room classes, derived from the game's ----

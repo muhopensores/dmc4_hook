@@ -4,6 +4,8 @@
 #include "../../mods/EnemySpawn.hpp"
 #include "PluginThink.hpp"
 #include "PluginPlayers.hpp"
+#include "../../sdk/MtDTI.hpp"
+#include <cstring>
 
 // Thin __cdecl wrappers: devil4_sdk's functions are mostly __stdcall and take C++ types; plugins get C types and NULL
 // checks. Left out on purpose: unit creation and the raw allocators (spawn_or_something, easy_spawn, mt_allocate_heap,
@@ -46,6 +48,13 @@ int __cdecl in_moveline(void* unit, int line) {
     return unit && line >= 0 && line < kLines && devil4_sdk::check_exists_in_moveline(unit, line);
 }
 void* __cdecl dti_of(void* obj) { return obj ? devil4_sdk::get_DTI(obj) : nullptr; }
+// version 30: the class chain by name
+int __cdecl is_kind_of(void* obj, const char* class_name) {
+    if (!obj || !class_name) return 0;
+    for (const MtDTI* dti = static_cast<const MtDTI*>(devil4_sdk::get_DTI(obj)); dti; dti = dti->mp_parent)
+        if (dti->m_name && std::strcmp(dti->m_name, class_name) == 0) return 1;
+    return 0;
+}
 void __cdecl center(void* unit, float* out) {
     if (!unit || !out) return;
     Vector3f v{};
@@ -238,6 +247,7 @@ const dmc4_game_api g_game = {
     group_actor,
     group_use_entry,
     actor_velocity,
+    is_kind_of,
 };
 
 } // namespace

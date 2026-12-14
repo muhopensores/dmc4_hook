@@ -609,6 +609,10 @@ set(SDK_SRC
     sdk/BlownRate.cpp
     sdk/KnockDirection.hpp
     sdk/KnockDirection.cpp
+    sdk/GripLockOn.hpp
+    sdk/GripLockOn.cpp
+    sdk/NoPush.hpp
+    sdk/NoPush.cpp
     sdk/PerfectDodge.hpp
     sdk/PerfectDodge.cpp
     sdk/CameraFocus.hpp

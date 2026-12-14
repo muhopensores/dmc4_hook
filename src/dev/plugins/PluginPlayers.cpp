@@ -24,6 +24,8 @@
 #include "../../sdk/Rollback.hpp"
 #include "../../sdk/MotionRegistry.hpp"
 #include "../../mods/AfterImage.hpp"
+#include "../../sdk/GripLockOn.hpp"
+#include "../../sdk/NoPush.hpp"
 #include "../coop/CoopContext.hpp"
 #include <algorithm>
 #include <cstring>
@@ -424,6 +426,17 @@ int __cdecl motion_set_word(int set, void* player, int block) {
 }
 
 int __cdecl afterimage(void* player) { return player && after_image::spawn((uintptr_t)player) ? 1 : 0; }
+// version 30
+int __cdecl allow_grips(dmc4_plugin* self, int character, int snatch_action) {
+    if (!self || !grip_lockon::allow(character, snatch_action)) {
+        if (self) plugin_log(self, DMC4_LOG_ERROR, "allow_grips: no such character, or the hooks failed");
+        return 0;
+    }
+    return 1;
+}
+
+// version 31
+void __cdecl no_push_for(void* player, int frames) { push_pass::set((uintptr_t)player, frames); }
 
 // ---- version 13: coded attacks ----
 
@@ -997,6 +1010,8 @@ const dmc4_players_api g_players = {
     motion_set_add,
     motion_set_word,
     afterimage,
+    allow_grips,
+    no_push_for,
 };
 
 } // namespace
