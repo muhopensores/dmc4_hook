@@ -22,6 +22,8 @@
 #include "../../sdk/SlowTime.hpp"
 #include "../../sdk/CharacterSelect.hpp"
 #include "../../sdk/Rollback.hpp"
+#include "../../sdk/MotionRegistry.hpp"
+#include "../../mods/AfterImage.hpp"
 #include "../coop/CoopContext.hpp"
 #include <algorithm>
 #include <cstring>
@@ -383,6 +385,45 @@ int __cdecl line_cast(const float* from3, const float* to3, uint32_t filter, flo
     if (hit3) { hit3[0] = hit.hitPos.x; hit3[1] = hit.hitPos.y; hit3[2] = hit.hitPos.z; }
     return 1;
 }
+
+// version 29: the surface hit too (dmc4_hook's WallRun reads walls the same way)
+int __cdecl line_cast_surface(const float* from3, const float* to3, uint32_t filter, float* hit3, float* normal3,
+                              uint32_t* surface_attr) {
+    if (!from3 || !to3) return 0;
+    collision::CollParam param = collision::line_param(filter ? filter : (collision::COLL_GROUND | collision::COLL_WALL));
+    MtLineSegment seg{ { from3[0], from3[1], from3[2] }, { to3[0], to3[1], to3[2] } };
+    collision::LineResult hit{};
+    if (!collision::find_intersection(&param, &seg, true, &hit)) return 0;
+    if (hit3) { hit3[0] = hit.hitPos.x; hit3[1] = hit.hitPos.y; hit3[2] = hit.hitPos.z; }
+    if (normal3) {
+        const MtVector3 normal = collision::tri_normal(&hit);
+        normal3[0] = normal.x; normal3[1] = normal.y; normal3[2] = normal.z;
+    }
+    if (surface_attr) *surface_attr = hit.pTriangle ? *(const uint32_t*)(hit.pTriangle + 0x14) : 0u;
+    return 1;
+}
+
+// version 29: motion sets of the plugins' characters (the registry's handle + 1)
+int __cdecl motion_set_add(dmc4_plugin* self, const char* character, const char* body_lmt, const char* coat_lmt) {
+    if (!self || !character || !body_lmt || !*body_lmt) return 0;
+    const int found = player_types::find(character);
+    const int base = found >= 0 ? player_types::base(found) : -1;
+    if (base < 0) { plugin_log(self, DMC4_LOG_ERROR, "motion_set_add: no character named so"); return 0; }
+    const int slot = base == player_types::kNero ? motion_registry::NERO : motion_registry::DANTE;
+    motion_registry::SetDesc desc;
+    desc.owner = std::string("plugin ") + character;
+    desc.body[slot] = body_lmt;
+    if (coat_lmt && *coat_lmt) desc.coat[slot] = coat_lmt;
+    const motion_registry::Handle handle = motion_registry::add(desc);
+    return handle >= 0 ? handle + 1 : 0;
+}
+int __cdecl motion_set_word(int set, void* player, int block) {
+    if (set <= 0 || !player) return -1;
+    if (!motion_registry::ready(set - 1, (uintptr_t)player)) return -1;
+    return motion_registry::word(set - 1, (uintptr_t)player, block);
+}
+
+int __cdecl afterimage(void* player) { return player && after_image::spawn((uintptr_t)player) ? 1 : 0; }
 
 // ---- version 13: coded attacks ----
 
@@ -952,6 +993,10 @@ const dmc4_players_api g_players = {
     player1_pick,
     rollback_range,
     camera_focus_add,
+    line_cast_surface,
+    motion_set_add,
+    motion_set_word,
+    afterimage,
 };
 
 } // namespace

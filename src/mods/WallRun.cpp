@@ -2,7 +2,8 @@
 #include "../sdk/Devil4.hpp"
 #include "../sdk/uActor.hpp"
 #include "../sdk/InputCommand.hpp"   // the pre-check and post-action ticks
-#include "../sdk/MotionRegistry.hpp"  // the custom LMT's bank
+#include "../sdk/MotionRegistry.hpp"
+#include "../sdk/PlayerTypes.hpp"  // the custom LMT's bank
 #include "../sdk/Enums_Internal.hpp" // CANCEL_NO
 #include "MoveTable.hpp"             // HookNeroKADTbl / HookDanteKADTbl: the gun rows the run matches itself
 #include "../sdk/SpineAim.hpp"       // the torso lean while shooting
@@ -813,9 +814,24 @@ void WallRun::wall_jump_port(uintptr_t pl) {
 // ---------------------------------------------------------------------------------------------------------------
 static void __stdcall wall_jump_from_hook(uintptr_t player) { WallRun::move(player); }
 
+// Nero's and Dante's own characters only: a plugin character on their base (Vergil) keeps the game's wall jump and
+// does its own wall run (the user, 2026-12-14: "should give him native wallrun, rather than going through the hook mod")
+static bool __stdcall runs_here(uintptr_t player) {
+    const int character = player_types::of(player);
+    return character == player_types::kNero || character == player_types::kDante;
+}
+static bool s_runs_here = false;
+
 naked void detour_wall_jump() {
     _asm {
         cmp byte ptr [WallRun::mod_enabled], 1
+        jne original
+        pushad
+        push eax
+        call runs_here
+        mov byte ptr [s_runs_here], al
+        popad
+        cmp byte ptr [s_runs_here], 1
         jne original
         pushad
         push eax                        // this
@@ -839,6 +855,13 @@ static bool __stdcall wall_jump_check_from_hook(uintptr_t player) { return WallR
 naked void detour_wall_jump_check() {
     _asm {
         cmp byte ptr [WallRun::mod_enabled], 1
+        jne original
+        pushad
+        push esi
+        call runs_here
+        mov byte ptr [s_runs_here], al
+        popad
+        cmp byte ptr [s_runs_here], 1
         jne original
         pushad
         push esi                        // this

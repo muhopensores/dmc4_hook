@@ -43,7 +43,7 @@ extern "C" {
 #endif
 
 #define DMC4_PLUGIN_ABI 1          /* breaking changes: a plugin built for another ABI isn't loaded */
-#define DMC4_PLUGIN_API_VERSION 28 /* additions: functions appended to dmc4_api (and to the tables it points to) */
+#define DMC4_PLUGIN_API_VERSION 29 /* additions: functions appended to dmc4_api (and to the tables it points to) */
 
 #define DMC4_PLUGIN_EXPORT DMC4_EXTERN_C __declspec(dllexport)
 #define DMC4_PLUGIN_ABI_EXPORT() DMC4_PLUGIN_EXPORT uint32_t dmc4_plugin_abi(void) { return DMC4_PLUGIN_ABI; }
@@ -535,6 +535,26 @@ typedef struct dmc4_players_api {
      * until all of them are in view; add the lock-on target to frame it. It runs inside the camera's update,
      * a simulated step: read game state only. > 0 = added */
     int (*camera_focus)(dmc4_plugin* self, int (*fn)(void* player, float* points, int max, void* user), void* user);
+    /* ---- version 29: surfaces ---- */
+    /* line_cast with the surface: normal3 (unit, game axes, the side the triangle faces) and surface_attr (the
+     * triangle's surface attribute word, .sbc +0x14: bit 0 = the wall jump refuses it, 0x10 force wall, 0x20 force
+     * floor); either may be NULL. filter as line_cast's (0 = ground and walls; 0x20000 = what the wall jump casts in),
+     * both sides (a hit from behind has a normal facing away from `from3`). 1 = hit */
+    int (*line_cast_surface)(const float* from3, const float* to3, uint32_t filter, float* hit3, float* normal3,
+                             uint32_t* surface_attr);
+    /* a motion set of a character's (dmc4_hook sdk/MotionRegistry): its body LMT and, optionally, its coat's (block j
+     * plays with block j; NULL = the coat keeps its pose), game paths without .lmt, placed in the free motion banks of
+     * the character's base (a registered character's name). Moves of a plugin's own code play them by motion_set_word.
+     * From init on. > 0 = a handle (the same files again: the same handle) */
+    int (*motion_set_add)(dmc4_plugin* self, const char* character, const char* body_lmt, const char* coat_lmt);
+    /* the motion word (bank << 8 | index, for set_motion) of the set's `block` on `player`; installs the set on the
+     * player's models when needed, so call it from the player's tick. -1 while it isn't on them yet (the registry
+     * builds in the background: a frame or so after the first ask) or past the file's blocks */
+    int (*motion_set_word)(int set, void* player, int block);
+    /* one afterimage of the player now (dmc4_hook AfterImage: a glowing copy of his pose that holds, then fades; its
+     * look is the user's AfterImage settings, whether its trail option is on or not). Call from the player's tick.
+     * 1 = made */
+    int (*afterimage)(void* player);
 } dmc4_players_api;
 
 /* ---- rooms (api->rooms, version 4): new room classes, derived from the game's ----
