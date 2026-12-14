@@ -15,8 +15,10 @@ constexpr uintptr_t kTypeRead = 0x4A9C1A;      // mov eax, [eax+0F4h] (the group
 constexpr uintptr_t kAfterBranches = 0x4A9D59; // x / y / z in xmm0 / xmm3 / xmm1 -> stored, normalised
 constexpr uintptr_t kGetAngle = 0xA32CC0;      // uCoord::getAngle(MtVector3* out), thiscall, returns out
 constexpr uintptr_t kWorldPos = 0xD0;          // uCoord: the world matrix's translation (what type 0 subtracts)
+constexpr uintptr_t kMediator = 0xE558B8;      // static_mediator_ptr: sMediator*, +0x24 = player 1
+constexpr uintptr_t kMediatorPlayer1 = 0x24;
 
-enum KnockType { kAgainstFacing = 2, kAwayUnlessInverted = 3, kTowardAttacker = 4, kAwayFromAttacker = 5 };
+enum KnockType { kTowardPlayer = 2, kAwayUnlessInverted = 3, kTowardAttacker = 4, kAwayFromAttacker = 5 };
 
 using GetAngle = float* (__thiscall*)(uintptr_t coord, float* out);
 
@@ -27,12 +29,13 @@ extern "C" void __cdecl knock_vector(int knock_type, uintptr_t attacker, uintptr
     const float* attacker_pos = world_pos(attacker);
     const float* victim_pos = world_pos(victim);
     switch (knock_type) {
-    case kAgainstFacing: {
-        float angle[4];
-        float yaw = reinterpret_cast<GetAngle>(kGetAngle)(attacker, angle)[1];
-        out[0] = -std::sin(yaw);
-        out[1] = 0.0f;
-        out[2] = -std::cos(yaw);
+    case kTowardPlayer: {   // dmc4_hook's own 2 (the Lucifer air throw's pull, once mods/PullKnockback): toward player 1
+        const uintptr_t mediator = *reinterpret_cast<const uintptr_t*>(kMediator);
+        const uintptr_t player = mediator ? *reinterpret_cast<const uintptr_t*>(mediator + kMediatorPlayer1) : 0;
+        const float* toward = player ? world_pos(player) : attacker_pos;
+        for (int axis = 0; axis < 3; ++axis) {
+            out[axis] = toward[axis] - victim_pos[axis];
+        }
         return;
     }
     case kTowardAttacker:

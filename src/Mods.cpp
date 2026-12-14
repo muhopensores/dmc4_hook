@@ -145,7 +145,6 @@ Mods::Mods() {
     ADD_MOD(PinProperties);
     ADD_MOD(LuciAirThrow);
     // ADD_MOD(uPlayerParamsEdit);
-    ADD_MOD(PullKnockback); // no gui
     ADD_MOD(SwordSpin);
     ADD_MOD(CustomProjectile);
     ADD_MOD(TauntSelect);

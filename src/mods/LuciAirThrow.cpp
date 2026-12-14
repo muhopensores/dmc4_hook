@@ -1,5 +1,6 @@
 #include "LuciAirThrow.hpp"
 #include "../sdk/BossMoves.hpp"
+#include "../sdk/KnockDirection.hpp"
 #include "../sdk/MoveRegistry.hpp"
 #include "../sdk/PlayerTypes.hpp"
 #include "MoveTable.hpp"
@@ -118,6 +119,7 @@ std::optional<std::string> LuciAirThrow::on_initialize() {
 		return "Failed to init LuciAirThrow mod4";
 	}
     register_boss_move();
+    knock_direction::install();   // its pins' pull: knock type 2, toward player 1 (sdk/KnockDirection)
     return Mod::on_initialize();
 }
 

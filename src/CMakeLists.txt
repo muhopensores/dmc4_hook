@@ -358,8 +358,6 @@ set(MODS_SRC
   mods/CustomAllocatorMem.cpp
   mods/uPlayerParamsEdit.hpp
   mods/uPlayerParamsEdit.cpp
-  mods/PullKnockback.hpp
-  mods/PullKnockback.cpp
   mods/SwordSpin.hpp
   mods/SwordSpin.cpp
   mods/CustomProjectile.hpp

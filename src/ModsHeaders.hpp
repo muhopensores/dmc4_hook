@@ -118,7 +118,6 @@
 #include "mods/LuciAirThrow.hpp"
 #include "mods/CustomAllocatorMem.hpp"
 // #include "mods/uPlayerParamsEdit.hpp"
-#include "mods/PullKnockback.hpp" // no gui
 #include "mods/SwordSpin.hpp"
 #include "mods/CustomProjectile.hpp"
 #include "mods/RedOrbCompletion.hpp"
