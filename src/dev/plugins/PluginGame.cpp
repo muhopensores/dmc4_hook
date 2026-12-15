@@ -200,6 +200,52 @@ int __cdecl actor_velocity(void* actor, const float* set3, float* get3) {
     return 1;
 }
 
+// version 32: holding an enemy (FreeRide's hold: the uEnemy hit-stop timer +0x1434 topped up, so uEnemy::move skips
+// every routine and the enemy stands in its pose; mVel +0xEC0 zeroed; mPos +0x30 / mQuat +0x40 placed)
+namespace held_enemy {
+constexpr uintptr_t kUnitState = 0x4, kPos = 0x30, kQuat = 0x40, kActorStatus = 0xEA8, kVelocity = 0xEC0,
+                    kHitStopTimer = 0x1434;
+constexpr uint32_t kDead = 0x80;
+constexpr int kEnemyLine = 15;
+bool alive(void* enemy) {
+    if (!enemy || !in_moveline(enemy, kEnemyLine)) return false;
+    const uintptr_t unit = (uintptr_t)enemy;
+    const uint32_t state = *reinterpret_cast<const uint32_t*>(unit + kUnitState) & 7;
+    return (state == 1 || state == 2) && !(*reinterpret_cast<const uint32_t*>(unit + kActorStatus) & kDead);
+}
+} // namespace held_enemy
+
+int __cdecl enemy_hold(void* enemy, const float* pos3, const float* quat4, float frames) {
+    using namespace held_enemy;
+    if (!alive(enemy)) return 0;
+    const uintptr_t unit = (uintptr_t)enemy;
+    float& timer = *reinterpret_cast<float*>(unit + kHitStopTimer);
+    if (timer < frames) timer = frames;
+    float* velocity = reinterpret_cast<float*>(unit + kVelocity);
+    velocity[0] = velocity[1] = velocity[2] = 0.0f;
+    if (pos3) {
+        float* position = reinterpret_cast<float*>(unit + kPos);
+        for (int axis = 0; axis < 3; ++axis) position[axis] = pos3[axis];
+    }
+    if (quat4) {
+        float* rotation = reinterpret_cast<float*>(unit + kQuat);
+        for (int part = 0; part < 4; ++part) rotation[part] = quat4[part];
+    }
+    return 1;
+}
+
+void __cdecl enemy_release(void* enemy) {
+    if (held_enemy::alive(enemy)) *reinterpret_cast<float*>((uintptr_t)enemy + held_enemy::kHitStopTimer) = 0.0f;
+}
+
+float __cdecl model_transparency(void* model, const float* set) {
+    constexpr uintptr_t kTransparency = 0xE20;   // uDevil4Model::mTransparency (draw 0x522DC0 skips it at <= 0)
+    if (!model || !is_kind_of(model, "uDevil4Model")) return -1.0f;
+    float& transparency = *reinterpret_cast<float*>((uintptr_t)model + kTransparency);
+    if (set) transparency = *set;
+    return transparency;
+}
+
 const dmc4_game_api g_game = {
     sizeof(dmc4_game_api),
     object,
@@ -248,6 +294,9 @@ const dmc4_game_api g_game = {
     group_use_entry,
     actor_velocity,
     is_kind_of,
+    enemy_hold,
+    enemy_release,
+    model_transparency,
 };
 
 } // namespace

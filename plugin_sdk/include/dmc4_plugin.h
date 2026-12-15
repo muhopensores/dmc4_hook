@@ -43,7 +43,7 @@ extern "C" {
 #endif
 
 #define DMC4_PLUGIN_ABI 1          /* breaking changes: a plugin built for another ABI isn't loaded */
-#define DMC4_PLUGIN_API_VERSION 31 /* additions: functions appended to dmc4_api (and to the tables it points to) */
+#define DMC4_PLUGIN_API_VERSION 33 /* additions: functions appended to dmc4_api (and to the tables it points to) */
 
 #define DMC4_PLUGIN_EXPORT DMC4_EXTERN_C __declspec(dllexport)
 #define DMC4_PLUGIN_ABI_EXPORT() DMC4_PLUGIN_EXPORT uint32_t dmc4_plugin_abi(void) { return DMC4_PLUGIN_ABI; }
@@ -219,6 +219,20 @@ typedef struct dmc4_game_api {
     /* the object is of that class or derives from it (MtObject::isKindOf by class name, e.g. "uStageSetSnatch", a
      * Grim Grip). 1 = it is */
     int (*is_kind_of)(void* object, const char* class_name);
+
+    /* ---- version 32 ---- */
+
+    /* holds an enemy this tick (a grab, FreeRide's hold made general): its hit-stop timer topped up to `frames` (at
+     * least), so it stands frozen in its own pose with every routine skipped, its velocity zeroed, and placed at pos3
+     * (game cm; NULL = where it is) turned by quat4 (x y z w; NULL = as it is). Call every tick to keep it; stopping (or
+     * enemy_release) lets it go. 1 = held, 0 = not a live unit on the enemy line */
+    int (*enemy_hold)(void* enemy, const float* pos3, const float* quat4, float frames);
+    /* ends a hold now: the hit-stop timer to 0 (a live enemy only) */
+    void (*enemy_release)(void* enemy);
+    /* a model's transparency (uDevil4Model::mTransparency +0xE20; drawing skips it at <= 0, as ModelExtension's
+     * <hide>): set3 isn't NULL = *set becomes it. Returns the value (after any set), -1 = not a uDevil4Model. The game
+     * rarely writes it for a player's sub-models (a camera fade of a model on a move line can): write it every frame */
+    float (*model_transparency)(void* model, const float* set);
 } dmc4_game_api;
 
 /* ---- player classes (api->players, version 10): new characters made from the game's ----
@@ -296,6 +310,11 @@ typedef struct dmc4_player_class {
  * needs: jump, joints, sub-models); the class's fields start after the hook's block; new slots start at 185.
  * Vibed/RE/own_player_class.md. */
 #define DMC4_CLASS_OWN_OBJECT 0x2u
+/* DMC4_CLASS_LOCKON_NO_STANCE (version 33): with DMC4_CLASS_OWN_OBJECT, lock-on works without a lock-on stance table
+ * (no long weapon, no stance motions): the target, camera and HUD as usual, but never the stance, its strafing walk
+ * or the gun's aim pose (mPose.stat stays 0; updateLockOn takes the lock-on button alone); the player moves freely
+ * with lock-on held (Ryu). */
+#define DMC4_CLASS_LOCKON_NO_STANCE 0x4u
 
 /* ---- the players (api->players, version 3): which player is which, with and without co-op ---- */
 typedef struct dmc4_players_api {
@@ -572,6 +591,10 @@ typedef struct dmc4_players_api {
      * (dmc4_hook sdk/NoPush), for moves that pass through enemies. Call every tick of the move (it runs out on its own);
      * 0 = off now */
     void (*no_push)(void* player, int frames);
+    /* ---- version 33 ---- */
+    /* 1 = the player's current attack has hit something (the base's hitMessage flag, cleared at each new action:
+     * Dante +0x14D95, Nero +0xCD81, an own object the hook's own; MoveDef's <next hit>), 0 = not (or no player) */
+    int (*attack_hit)(void* player);
 } dmc4_players_api;
 
 /* ---- rooms (api->rooms, version 4): new room classes, derived from the game's ----

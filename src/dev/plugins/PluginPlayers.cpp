@@ -186,7 +186,7 @@ int __cdecl register_class(dmc4_plugin* self, const dmc4_player_class* in) {
     cd.motion = d.motion ? t_motion : nullptr;
     cd.checksum = d.checksum ? t_checksum : nullptr;
     cd.user = &pc;
-    cd.flags = d.flags & (DMC4_CLASS_OWN_MOVES | DMC4_CLASS_OWN_OBJECT);
+    cd.flags = d.flags & (DMC4_CLASS_OWN_MOVES | DMC4_CLASS_OWN_OBJECT | DMC4_CLASS_LOCKON_NO_STANCE);
     cd.actions = d.actions;
     cd.action_count = d.action_count;
     std::string why;
@@ -252,7 +252,9 @@ int __cdecl add_move_row(dmc4_plugin* self, int character, const uint32_t row[14
         return 0;
     }
     const int marker = player_classes::add_row(owner, row);
-    if (marker && !move_registry::register_move(owner, row[1], nullptr, nullptr)) {
+    // the row's id through checkAtck's gate; an id add_move registered before keeps its tick (register_move replaces the
+    // entry: Ryu's rows, added after his ticks, left ids 1-3 with none and the attack stood still, 2026-12-15)
+    if (marker && !move_registry::registered(owner, row[1]) && !move_registry::register_move(owner, row[1], nullptr, nullptr)) {
         plugin_log(self, DMC4_LOG_ERROR, "add_move_row: the move registry is full");
         return 0;
     }
@@ -437,6 +439,16 @@ int __cdecl allow_grips(dmc4_plugin* self, int character, int snatch_action) {
 
 // version 31
 void __cdecl no_push_for(void* player, int frames) { push_pass::set((uintptr_t)player, frames); }
+
+// ---- version 33 ----
+// the base's hitMessage flag (MoveDef's attack_hit): Dante +0x14D95, Nero +0xCD81, an own object sdk/OwnObject's
+int __cdecl attack_hit(void* player) {
+    const uintptr_t pl = (uintptr_t)player;
+    if (!pl) return 0;
+    if (!player_types::has_base_object(pl)) return own_object::attack_hit(pl) ? 1 : 0;
+    const bool nero = player_types::is_nero_base(player_types::of(pl));
+    return *reinterpret_cast<const uint8_t*>(pl + (nero ? 0xCD81 : 0x14D95)) != 0 ? 1 : 0;
+}
 
 // ---- version 13: coded attacks ----
 
@@ -1012,6 +1024,7 @@ const dmc4_players_api g_players = {
     afterimage,
     allow_grips,
     no_push_for,
+    attack_hit,
 };
 
 } // namespace

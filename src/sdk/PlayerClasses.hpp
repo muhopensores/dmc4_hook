@@ -68,6 +68,10 @@ constexpr uint32_t kOwnMoves = 1;
 // uPlayer's (own_object::fill_vtable, 185 slots: new slots from 185); `base_slot` gives those defaults; its fields sit
 // after own_object::kObjectSize.
 constexpr uint32_t kOwnObject = 2;
+// kLockOnNoStance (with kOwnObject): lock-on without a stance table: sdk/OwnObject lets uPlayer::main's checkPose
+// through (the target) while the stance checks still refuse (no stance, strafe or aim pose). Plugin API 33.
+constexpr uint32_t kLockOnNoStance = 4;
+bool has_flag(uintptr_t player, uint32_t flag);   // the player's registered class has `flag`
 
 // The class's own attack table (kOwnMoves), nullptr for other characters: rows of 14 dwords, ended by a row whose
 // first dword is 3.

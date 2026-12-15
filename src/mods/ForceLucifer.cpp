@@ -1,5 +1,6 @@
 #include "ForceLucifer.hpp"
 #include "InputStates.hpp"
+#include "../sdk/PlayerTypes.hpp"
 
 #if 1
 bool ForceLucifer::mod_enabled = false;
@@ -7,17 +8,23 @@ uintptr_t ForceLucifer::force_lucifer_continue = NULL;
 bool ForceLucifer::enable_force_ecstasy_timer = false;
 
 static uint8_t rose_flag = 0;
+static uint8_t plain_dante_flag = 0;
+
+// the Lucifer's owner is Dante himself, not a class on his base (a plugin character carries Dante's weapons too: Ryu
+// held a Lucifer that the force kept on, its green glow on his back, 2026-12-15)
+static uint8_t __stdcall owner_is_dante(uintptr_t owner) {
+    return owner && player_types::of(owner) == player_types::kDante ? 1 : 0;
+}
 
 // uPlWpLucifer::setEnable 0x835F9D: esi = the Lucifer, +0x1378 its owner (the Dante it belongs to), al = on / off
 naked void force_lucifer_proc(void) {
     _asm {
-        push eax
-        mov eax, [esi+0x1378]
-        test eax, eax
-        jz notdante
-        cmp byte ptr [eax+0x1494], 0 // controller id in case Nero uses this
-    notdante:
-        pop eax
+        pushad
+        push dword ptr [esi+0x1378]
+        call owner_is_dante          // __stdcall: pops its argument; 0 for none / Nero / another class
+        mov [plain_dante_flag], al
+        popad
+        cmp byte ptr [plain_dante_flag], 1
         jne code
         cmp dword ptr [esi+0x1378], 0
         je code

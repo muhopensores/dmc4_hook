@@ -6284,6 +6284,12 @@ std::optional<std::string> Macro::on_initialize() {
 }
 
 bool __stdcall Macro::dispatch_player_pad_update(cPeripheral* peripheral) {
+    // uPlayer::cPeripheral::update reads player 1's bindings through sMediator +0x24 without a check (0x7AFEDB), and
+    // every uPlayer's main runs it first thing (0x7A7E84), before Clones' owner check (0x7A7EA2). A second player (a
+    // clone, a co-op player) that still moves while player 1 is gone, e.g. a Bloody Palace floor change, crashed there
+    // (a friend's report, 2026-12-15). With no player 1 the update is skipped: the stock game never runs it then
+    sMediator* mediator = devil4_sdk::get_sMediator();
+    if (!mediator || !mediator->player_ptr) return true;
     on_pad_update_tick(peripheral);
 
     if (input_active) {

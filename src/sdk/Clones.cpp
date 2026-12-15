@@ -127,7 +127,10 @@ uintptr_t spawn(uintptr_t owner, const float* pos3, float yaw) {
     if (!u) return 0;
     own_object::mark_clone((uintptr_t)u, owner, pos3, yaw);
     at<uint8_t>((uintptr_t)u, kControlNumber) = kNoControl;   // no player's control number
-    CharSwitcher::external_spawn_requested = true;   // its setGameSystem leaves sMediator's player alone (one-shot)
+    // no CharSwitcher::external_spawn_requested: its setGameSystem detour skips own-object clones before it reads the
+    // flag, so the flag set here was never cleared, and the next real player (a Bloody Palace floor's new player 1)
+    // took it: sMediator's player stayed null and every reader crashed (cPeripheral::update 0x7AFEDB,
+    // uDevilCamera::checkPlayerJumpPoint 0x532439; a friend's report, 2026-12-15)
     devil4_sdk::sUnit_spawn(u, kLinePlayer);
     spdlog::info("Clones: spawn {:x} of {:x} f{}", (uintptr_t)u, owner, frame_hooks::tick_frame());
     return (uintptr_t)u;

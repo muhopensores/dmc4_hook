@@ -127,11 +127,34 @@ uintptr_t ret_lock_main, ret_pose_begin, ret_pose_end, ret_pose_run_begin, ret_p
 bool __stdcall own_lockon(uintptr_t player) {
     return not_base(player) && *reinterpret_cast<const uintptr_t*>(player + 0x16DC) != 0;
 }
-#define OWN_HAS_GUN(name, reg, after)                                                                                    \
+// kLockOnNoStance (API 33: Ryu runs freely with lock-on held): main's checkPose keeps refusing it (own_lockon: no
+// stance table), so mPose.stat +0x16D0 stays 0 and the shared code that turns lock-on into the stance never does
+// (setActionFootwork 0x7AA2CC -> setPoseMotion + action 13, which read the null table: the first test crashed there;
+// setActionFall, checkRunBegin / End). Only updateLockOn 0x820840 wants stat: at its compare (0x82089B) the class skips
+// it, so the lock-on button alone (its next test, +0x140C & 0x10) picks the target.
+bool __stdcall lockon_no_stance(uintptr_t player) {
+    return not_base(player) && player_classes::has_flag(player, player_classes::kLockOnNoStance);
+}
+uintptr_t ret_lockon_stat;   // the original compare (cmp [edi+16D0h], ebx), then 0x8208A1's jz
+naked void lockon_stat() {
+    __asm {
+        pushad
+        push edi
+        call lockon_no_stance
+        test al, al
+        popad
+        jz original
+        push 0x008208A7
+        ret
+    original:
+        jmp dword ptr [ret_lockon_stat]
+    }
+}
+#define OWN_HAS_GUN(name, reg, after, check)                                                                                    \
     naked void name() {                                                                                                \
         __asm { pushad }                                                                                               \
         __asm { push reg }                                                                                             \
-        __asm { call own_lockon }                                                                                      \
+        __asm { call check }                                                                                           \
         __asm { test al, al }                                                                                          \
         __asm { popad }                                                                                                \
         __asm { jnz own }                                                                                              \
@@ -141,11 +164,11 @@ bool __stdcall own_lockon(uintptr_t player) {
         __asm { test esp, esp }                                                                                        \
         __asm { ret }                                                                                                  \
     }
-OWN_HAS_GUN(lock_main, edi, 0x007A82ED)
-OWN_HAS_GUN(pose_begin, esi, 0x0080399B)
-OWN_HAS_GUN(pose_end, edi, 0x008039FA)
-OWN_HAS_GUN(pose_run_begin, esi, 0x00803A4B)
-OWN_HAS_GUN(pose_run_end, esi, 0x00803B1B)
+OWN_HAS_GUN(lock_main, edi, 0x007A82ED, own_lockon)
+OWN_HAS_GUN(pose_begin, esi, 0x0080399B, own_lockon)
+OWN_HAS_GUN(pose_end, edi, 0x008039FA, own_lockon)
+OWN_HAS_GUN(pose_run_begin, esi, 0x00803A4B, own_lockon)
+OWN_HAS_GUN(pose_run_end, esi, 0x00803B1B, own_lockon)
 #undef OWN_HAS_GUN
 // setPoseWeapon 0x7AADE0 (usercall, edi = the player, returns al)
 naked void pose_weapon() {
@@ -201,7 +224,8 @@ bool install() {
               hook(0x8039F3, (void*)&pose_end, &ret_pose_end, "uPlayer::checkPoseEnd") &&
               hook(0x803A44, (void*)&pose_run_begin, &ret_pose_run_begin, "uPlayer::checkPoseRunBegin") &&
               hook(0x803B14, (void*)&pose_run_end, &ret_pose_run_end, "uPlayer::checkPoseRunEnd") &&
-              hook(0x7AADE0, (void*)&pose_weapon, &ret_pose_weapon, "uPlayer::setPoseWeapon");
+              hook(0x7AADE0, (void*)&pose_weapon, &ret_pose_weapon, "uPlayer::setPoseWeapon") &&
+              hook(0x82089B, (void*)&lockon_stat, &ret_lockon_stat, "uPlayer::updateLockOn stance check");
     if (ok) {
         const uintptr_t fns[3] = {(uintptr_t)&cockpit_46, (uintptr_t)&cockpit_47, (uintptr_t)&cockpit_48};
         for (int i = 0; i < 3; ++i) {

@@ -666,6 +666,13 @@ uintptr_t base_slot(int character, int slot)
     return c->base_fns.empty() ? ((const uintptr_t*)base_of(*c).vtable)[slot] : c->base_fns[slot];
 }
 
+bool has_flag(uintptr_t player, uint32_t flag)
+{
+    const int character = class_of(player);
+    const Cls* c = character >= 0 ? by_character(character) : nullptr;
+    return c && (c->flags & flag) != 0;
+}
+
 const uint32_t* own_move_table(int character)
 {
     const Cls* c = by_character(character);
