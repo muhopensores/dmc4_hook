@@ -14,6 +14,23 @@
 
 namespace blown_rate {
 namespace {
+// the entry of an .atk (entries = cAttackStatus*[num], each +0xC kAttackStatus*) a group's attack status (+0xFC) is: by
+// pointer, else by content: plugin API attack_sphere's shells read the entry into a kAttackStatus of their own, and by
+// pointer alone neither its ATKX slow nor its blown rate ever applied (Ryu's Wind Path kick and Izuna launch,
+// 2026-12-16). -1 = none
+int entry_index(const uintptr_t* entries, int num, uintptr_t src) {
+    for (int i = 0; i < num; ++i) {
+        if (entries[i] && *(const uintptr_t*)(entries[i] + 0x0C) == src) return i;
+    }
+    for (int i = 0; i < num; ++i) {
+        const uintptr_t status = entries[i] ? *(const uintptr_t*)(entries[i] + 0x0C) : 0;
+        if (status && std::memcmp((const void*)status, (const void*)src, 0x58) == 0) return i;   // an entry's 0x58 bytes
+    }
+    return -1;
+}
+} // namespace
+
+namespace {
 
 struct Rate {
     std::string path;   // lower case, backslashes
@@ -85,13 +102,7 @@ float rate_of(uintptr_t group) {
     if (!entries || num <= 0 || num > 4096) {
         return 1.0f;
     }
-    int index = -1;
-    for (int i = 0; i < num; ++i) {
-        if (entries[i] && *(const uintptr_t*)(entries[i] + 0x0C) == src) {
-            index = i;
-            break;
-        }
-    }
+    const int index = entry_index(entries, num, src);
     if (index < 0) {
         return 1.0f;
     }
@@ -325,13 +336,7 @@ bool atkx_slow(uintptr_t group, float& rate, int& timer) {
     if (!entries || num <= 0 || num > 4096) {
         return false;
     }
-    int index = -1;
-    for (int i = 0; i < num; ++i) {
-        if (entries[i] && *(const uintptr_t*)(entries[i] + 0x0C) == src) {
-            index = i;
-            break;
-        }
-    }
+    const int index = entry_index(entries, num, src);
     const uint8_t* buf = *(const uint8_t* const*)(atk + 0x6C);
     const uint32_t size = *(const uint32_t*)(atk + 0x50);
     if (index < 0 || !buf || size < 8) {
