@@ -108,9 +108,13 @@ public:
     char pad_1214[0x160];
     uint16_t buttonInputRaw; // 0x1374
     uint16_t stickInputRaw;  // 0x1376
-    char pad_1378[0x4c];
-    float stickDirection;    // 0x13C4
-    char pad_13C8[0x3D];
+    char pad_1378[0x48];
+    float lStickMagnitude; // 0x13c0
+    float lStickDirection; // 0x13C4
+    char pad_13c8[0x10];
+    float rStickMagnitude; // 0x13d8
+    float rStickDirection; // 0x13dc
+    char pad_13C8[0x25];
     uint8_t padID;           // 0x1405
     char pad_1406[0x06];
     uint8_t inputHold[4];    // 0x140C

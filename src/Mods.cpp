@@ -195,6 +195,7 @@ Mods::Mods() {
     ADD_MOD(EnvironmentalHazards);
     ADD_MOD(ExceedLock);
     ADD_MOD(BrainrotPalace);
+    ADD_MOD(InputDisplay);
 #ifndef PUBLIC_BUILD
     ADD_MOD(AfterImage);
     ADD_MOD(EnemyAI);

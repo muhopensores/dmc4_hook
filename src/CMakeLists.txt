@@ -2,6 +2,8 @@
 set(MODS_SRC
   mods/RoomRespawn.hpp
   mods/RoomRespawn.cpp
+  mods/InputDisplay.hpp
+  mods/InputDisplay.cpp
   mods/BrainrotPalace.hpp
   mods/BrainrotPalace.cpp
   mods/DisappearingPlatform.hpp

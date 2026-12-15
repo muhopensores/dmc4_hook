@@ -171,6 +171,7 @@
 #include "mods/BackForwardQuickDrive.hpp"
 #include "mods/ExceedLock.hpp"
 #include "mods/BrainrotPalace.hpp"
+#include "mods/InputDisplay.hpp"
 #ifndef PUBLIC_BUILD
 #include "mods/AfterImage.hpp"
 #include "mods/EnemyAI.hpp"
