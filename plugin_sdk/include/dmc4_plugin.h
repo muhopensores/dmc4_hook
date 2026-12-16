@@ -43,7 +43,7 @@ extern "C" {
 #endif
 
 #define DMC4_PLUGIN_ABI 1          /* breaking changes: a plugin built for another ABI isn't loaded */
-#define DMC4_PLUGIN_API_VERSION 34 /* additions: functions appended to dmc4_api (and to the tables it points to) */
+#define DMC4_PLUGIN_API_VERSION 35 /* additions: functions appended to dmc4_api (and to the tables it points to) */
 
 #define DMC4_PLUGIN_EXPORT DMC4_EXTERN_C __declspec(dllexport)
 #define DMC4_PLUGIN_ABI_EXPORT() DMC4_PLUGIN_EXPORT uint32_t dmc4_plugin_abi(void) { return DMC4_PLUGIN_ABI; }
@@ -603,6 +603,12 @@ typedef struct dmc4_players_api {
      * glowing edges in rgb3 (0-1), at strength alpha (0-1) before it fades (the glow's reach / power and the hold / fade
      * times are the settings'). Call from the player's tick. 1 = made */
     int (*afterimage_tinted)(void* player, const float* rgb3, float alpha);
+    /* ---- version 35 ---- */
+    /* a model's joint (a joint NUMBER) in the world now: its uModel joint matrix (mWmat, the game's row-vector layout:
+     * rows 0-2 the joint's x / y / z axes, scaled, row 3 its position in game cm) copied into out16. Any uModel (a
+     * player, an enemy, an attached model); the matrix is the last one the model's update built (this frame's once
+     * the model has moved, else the last frame's). 1 = copied, 0 = no such joint (out16 untouched) */
+    int (*joint_world)(void* model, int joint, float* out16);
 } dmc4_players_api;
 
 /* ---- rooms (api->rooms, version 4): new room classes, derived from the game's ----

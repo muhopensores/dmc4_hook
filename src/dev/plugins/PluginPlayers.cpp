@@ -11,6 +11,7 @@
 #include "../../sdk/Clones.hpp"
 #include "../../sdk/Bindings.hpp"
 #include "../../sdk/uPlayer.hpp"
+#include "../../sdk/ModelCns.hpp"
 #include "../../sdk/Players.hpp"
 #include "../../sdk/PlayerClasses.hpp"
 #include "../../sdk/PlayerTypes.hpp"
@@ -428,6 +429,14 @@ int __cdecl motion_set_word(int set, void* player, int block) {
 }
 
 int __cdecl afterimage(void* player) { return player && after_image::spawn((uintptr_t)player) ? 1 : 0; }
+int __cdecl joint_world(void* model, int joint, float* out16) {
+    if (!model || !out16 || joint < 0 || joint > 255) return 0;
+    const float* matrix = model_cns::joint_matrix((uintptr_t)model, joint);
+    if (!matrix) return 0;
+    for (int index = 0; index < 16; ++index) out16[index] = matrix[index];
+    return 1;
+}
+
 int __cdecl afterimage_tinted(void* player, const float* rgb3, float alpha) {
     return player && rgb3 && after_image::spawn_tinted((uintptr_t)player, rgb3, alpha) ? 1 : 0;
 }
@@ -1029,6 +1038,7 @@ const dmc4_players_api g_players = {
     no_push_for,
     attack_hit,
     afterimage_tinted,
+    joint_world,
 };
 
 } // namespace
