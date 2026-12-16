@@ -60,7 +60,8 @@ char  model_paths[2][4][128] = {
 };
 
 namespace {
-bool spawn_copy(uintptr_t pl, bool warm);   // (below)
+struct Tint { float rgb[3]; float alpha; };
+bool spawn_copy(uintptr_t pl, bool warm, const Tint* tint = nullptr);   // (below)
 
 template <class T> inline T& at(uintptr_t base, uintptr_t off) { return *reinterpret_cast<T*>(base + off); }
 constexpr float kSmearFrames = 4.0f;   // the smear's length in frames of the player's movement
@@ -172,6 +173,9 @@ struct Clone : CustomUnit<Clone> {
     float smear_vec[3] = {};        // cm: where the copy "was" a frame ago, back along the player's way (at full strength)
     float hue = 0.0f;               // the colour cycle's hue when it was left
     float strength = 0.0f;          // the last apply()'s
+    bool tinted = false;            // a mod's own copy (spawn_tinted): the glow in its own colour, at its own strength
+    float tint[3] = { 1.0f, 1.0f, 1.0f };
+    float tint_alpha = 1.0f;
     int warming = 0;                // frames left of a warm-up: drawn at strength 0, then hidden
 
     explicit Clone(int index) : pool_index(index) {
@@ -310,7 +314,7 @@ struct Clone : CustomUnit<Clone> {
         const float fit = len > kSmearMax ? kSmearMax / len : 1.0f;
         for (int i = 0; i < 3; ++i) smear_vec[i] = vel[i] * kSmearFrames * fit;
         hue = g_hue;
-        const Look want = (glow && textures_ready()) ? LOOK_GLOW : LOOK_PLAIN;
+        const Look want = ((glow || tinted) && textures_ready()) ? LOOK_GLOW : LOOK_PLAIN;
         auto* body = (uDevil4Model*)pl;
         mPos = body->mPos;
         mQuat = body->mQuat;
@@ -341,7 +345,7 @@ struct Clone : CustomUnit<Clone> {
     // The look's live values (the GUI can change them while copies are out) at `strength` (1 full, 0 gone).
     void apply(float strength) {
         this->strength = strength;
-        const float a = std::clamp(opacity * strength, 0.0f, 1.0f);
+        const float a = std::clamp((tinted ? tint_alpha : opacity) * strength, 0.0f, 1.0f);
         for (int k = 0; k < slot_num; ++k) {
             const ModelSlot& s = slots[k];
             if (!s.on) continue;
@@ -563,11 +567,16 @@ void trail_request(uintptr_t pl) {
 }
 
 bool spawn(uintptr_t pl) { return spawn_copy(pl, false); }
+bool spawn_tinted(uintptr_t pl, const float rgb[3], float alpha) {
+    if (!rgb) return false;
+    const Tint tint{ { rgb[0], rgb[1], rgb[2] }, std::clamp(alpha, 0.0f, 1.0f) };
+    return spawn_copy(pl, false, &tint);
+}
 
 namespace {
 // warm: made, posed and drawn at strength 0 for a few frames, then hidden. A room's first copy built its models and drew
 // its glow material for the first time mid-dash: a ~30 ms GPU hitch (2560 x 1440), now paid as the room starts.
-bool spawn_copy(uintptr_t pl, bool warm) {
+bool spawn_copy(uintptr_t pl, bool warm, const Tint* tint) {
     static const bool off = test_switch("DMC4_TEST_NO_AFTERIMAGE") != nullptr;   // test: no copies, whatever the settings
     if (!pl || off) return false;
     // rollback netplay drives the ticks: no copies. Even in the local world, a copy reads and poses its source player's
@@ -597,6 +606,11 @@ bool spawn_copy(uintptr_t pl, bool warm) {
     const int idx = player_info::index_of(pl);
     static const float still[3] = {};
     if (hitch_log()) spdlog::info("f{} copy {} {}", g_frame_no, pick->pool_index, warm ? "warms up" : "left");
+    pick->tinted = tint != nullptr;
+    if (tint) {
+        for (int i = 0; i < 3; ++i) pick->tint[i] = tint->rgb[i];
+        pick->tint_alpha = tint->alpha;
+    }
     pick->activate(pl, (idx >= 0 && idx < kPlayers && g_trails[idx].player == pl) ? g_trails[idx].vel : still);
     if (warm) {
         pick->warming = 4;
@@ -652,7 +666,8 @@ void AfterImage::on_frame(fmilliseconds& dt) {
     if (rim_glow::base_ready())    // each copy's glow colour: rim_color, or with the colour cycle its hue
         for (int i = 0; i < kPoolMax; ++i) {
             float rgb[3] = { rim_color[0], rim_color[1], rim_color[2] };
-            if (cycle && g_pool[i]) hue_rgb(g_pool[i]->hue, rgb);
+            if (g_pool[i] && g_pool[i]->tinted) for (int c = 0; c < 3; ++c) rgb[c] = g_pool[i]->tint[c];
+            else if (cycle && g_pool[i]) hue_rgb(g_pool[i]->hue, rgb);
             g_cubes[i].update(rgb);
         }
     post_fx::streak::set(trail && streak, streak_opacity, streak_length, rim_color, cycle, g_hue);

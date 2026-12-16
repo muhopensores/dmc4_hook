@@ -43,7 +43,7 @@ extern "C" {
 #endif
 
 #define DMC4_PLUGIN_ABI 1          /* breaking changes: a plugin built for another ABI isn't loaded */
-#define DMC4_PLUGIN_API_VERSION 33 /* additions: functions appended to dmc4_api (and to the tables it points to) */
+#define DMC4_PLUGIN_API_VERSION 34 /* additions: functions appended to dmc4_api (and to the tables it points to) */
 
 #define DMC4_PLUGIN_EXPORT DMC4_EXTERN_C __declspec(dllexport)
 #define DMC4_PLUGIN_ABI_EXPORT() DMC4_PLUGIN_EXPORT uint32_t dmc4_plugin_abi(void) { return DMC4_PLUGIN_ABI; }
@@ -315,6 +315,9 @@ typedef struct dmc4_player_class {
  * or the gun's aim pose (mPose.stat stays 0; updateLockOn takes the lock-on button alone); the player moves freely
  * with lock-on held (Ryu). */
 #define DMC4_CLASS_LOCKON_NO_STANCE 0x4u
+/* DMC4_CLASS_NO_LOCKON_ROLL (version 34): with DMC4_CLASS_OWN_OBJECT, a jump with lock-on held is a plain jump: no
+ * lock-on side roll / back flip (DX9's pose jump, action 18), whatever the stick (Ryu: his slide is his roll). */
+#define DMC4_CLASS_NO_LOCKON_ROLL 0x8u
 
 /* ---- the players (api->players, version 3): which player is which, with and without co-op ---- */
 typedef struct dmc4_players_api {
@@ -595,6 +598,11 @@ typedef struct dmc4_players_api {
     /* 1 = the player's current attack has hit something (the base's hitMessage flag, cleared at each new action:
      * Dante +0x14D95, Nero +0xCD81, an own object the hook's own; MoveDef's <next hit>), 0 = not (or no player) */
     int (*attack_hit)(void* player);
+    /* ---- version 34 ---- */
+    /* one afterimage of the player now in a colour of its own, whatever the user's AfterImage settings: a copy with
+     * glowing edges in rgb3 (0-1), at strength alpha (0-1) before it fades (the glow's reach / power and the hold / fade
+     * times are the settings'). Call from the player's tick. 1 = made */
+    int (*afterimage_tinted)(void* player, const float* rgb3, float alpha);
 } dmc4_players_api;
 
 /* ---- rooms (api->rooms, version 4): new room classes, derived from the game's ----
@@ -916,6 +924,26 @@ typedef struct dmc4_weapon_class {
     void (*destroy)(void* weapon, void* fields, void* player);            /* its player is going away */
 } dmc4_weapon_class;
 
+/* a sword blur level (version 34; the game's uEfctBlurHandler::kBaseParam, 0x8C bytes). Rebellion's first: generator 0,
+ * joint_bottom 1, joint_top -1, offset -30, length 122.5, ot_offset -1, divisions 16, points 12, texture_type 1, axis 0,
+ * on_top all 1, on_bottom all 0, off_top {1, 0.2, 0, 1, 0.2, 0}, off_bottom all 0 */
+typedef struct dmc4_sword_blur {
+    uint32_t generator;       /* the .efl record (generator) it draws */
+    int32_t joint_bottom;     /* joint NUMBERS of the model */
+    int32_t joint_top;        /* -1: from offset to offset + length along `axis` of joint_bottom */
+    float offset, length;     /* cm */
+    int32_t ot_offset;        /* draw-order offset */
+    uint32_t divisions;       /* segments between two remembered points (2-30) */
+    uint32_t points;          /* points remembered: the trail's length in frames */
+    uint32_t texture_type;    /* 0-7 */
+    uint32_t axis;            /* 0-5: +Z -Z +Y -Y +X -X of joint_bottom */
+    uint8_t shrink, perge, pad[2];
+    float on_top[6];          /* alpha while on, at the top: start / add / end of colour 0, then of colour 1 */
+    float on_bottom[6];
+    float off_top[6];         /* while fading out */
+    float off_bottom[6];
+} dmc4_sword_blur;
+
 typedef struct dmc4_weapons_api {
     uint32_t size;   /* sizeof(dmc4_weapons_api) in the hook: functions are only appended */
 
@@ -942,6 +970,13 @@ typedef struct dmc4_weapons_api {
     uint32_t (*model_parts)(void* model);
     void (*set_model_parts)(void* model, uint32_t parts);
     void (*remove_model)(void* model);
+    /* ---- version 34 ---- */
+    /* the game's sword blur (uPlSwordBlur: Rebellion's / Red Queen's trail, dmc4_hook sdk/SwordBlur) on a model
+     * attach_model made: efl_path (without extension) drawn by 1-2 levels (one uEfctBlurHandler each). It draws while
+     * the owner's motion has the second LMT event table's bit 31 on (the flag Dante's and Nero's swords read: Albam's
+     * Sound table), fades out when it goes off, and goes with the model; meanwhile the owner's own Rebellion / Red
+     * Queen / Caliburn blurs stay hidden. One per model. 1 = made */
+    int (*sword_blur)(void* model, const char* efl_path, const struct dmc4_sword_blur* levels, int level_count);
 } dmc4_weapons_api;
 
 /* ---- the HUD (api->hud, version 20) ----

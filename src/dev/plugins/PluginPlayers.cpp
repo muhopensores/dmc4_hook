@@ -186,7 +186,7 @@ int __cdecl register_class(dmc4_plugin* self, const dmc4_player_class* in) {
     cd.motion = d.motion ? t_motion : nullptr;
     cd.checksum = d.checksum ? t_checksum : nullptr;
     cd.user = &pc;
-    cd.flags = d.flags & (DMC4_CLASS_OWN_MOVES | DMC4_CLASS_OWN_OBJECT | DMC4_CLASS_LOCKON_NO_STANCE);
+    cd.flags = d.flags & (DMC4_CLASS_OWN_MOVES | DMC4_CLASS_OWN_OBJECT | DMC4_CLASS_LOCKON_NO_STANCE | DMC4_CLASS_NO_LOCKON_ROLL);
     cd.actions = d.actions;
     cd.action_count = d.action_count;
     std::string why;
@@ -428,6 +428,9 @@ int __cdecl motion_set_word(int set, void* player, int block) {
 }
 
 int __cdecl afterimage(void* player) { return player && after_image::spawn((uintptr_t)player) ? 1 : 0; }
+int __cdecl afterimage_tinted(void* player, const float* rgb3, float alpha) {
+    return player && rgb3 && after_image::spawn_tinted((uintptr_t)player, rgb3, alpha) ? 1 : 0;
+}
 // version 30
 int __cdecl allow_grips(dmc4_plugin* self, int character, int snatch_action) {
     if (!self || !grip_lockon::allow(character, snatch_action)) {
@@ -1025,6 +1028,7 @@ const dmc4_players_api g_players = {
     allow_grips,
     no_push_for,
     attack_hit,
+    afterimage_tinted,
 };
 
 } // namespace

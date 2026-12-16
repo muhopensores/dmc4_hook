@@ -1,5 +1,6 @@
 #include "ModelAttach.hpp"
 #include "Devil4.hpp"
+#include "SwordBlur.hpp"
 #include <cstring>
 
 namespace model_attach {
@@ -24,6 +25,7 @@ constexpr uintptr_t kActorTrans = 0x12DC;             // uActor::mbActorTrans: t
 constexpr uint32_t  ATTR_DRAW = 0x800, ATTR_VISIBLE = 0x4000;
 // our block after the model: [0xEA0, 0xEC0) the fields below, then one cCnsMatrix (0x70) per joint
 constexpr uintptr_t kOwner = 0xEA0, kMode = 0xEA4, kCount = 0xEA8, kTag = 0xEAC, kActor = 0xEB0, kCns = 0xEC0, kCnsSize = 0x70;
+constexpr uintptr_t kBlur = 0xEB4, kBlurOn = 0xEB8;   // its sword blur (sdk/SwordBlur) and whether it's drawing
 constexpr uint32_t  kTagValue = 0x5458454D;           // "MEXT"
 
 template <class T> T& at(uintptr_t base, uintptr_t off) { return *reinterpret_cast<T*>(base + off); }
@@ -94,6 +96,7 @@ void __fastcall move_after(uintptr_t self, uintptr_t) {
         }
     }
     ((void(__fastcall*)(uintptr_t, int))fn_move)(self, 0);
+    if (const uintptr_t blur = at<uintptr_t>(self, kBlur)) sword_blur::update(blur, owner, at<uint32_t>(self, kBlurOn));
 }
 
 void init_cns(uintptr_t c) {
@@ -160,6 +163,10 @@ uintptr_t spawn(uintptr_t owner, const char* mod_path, Mode mode, int joint, con
 void despawn(uintptr_t model) {
     if (!is_attachment(model)) return;
     detach_joints(model);
+    if (const uintptr_t blur = at<uintptr_t>(model, kBlur)) {   // (a room change kills both: this runs only on a despawn)
+        sword_blur::kill(blur);
+        at<uintptr_t>(model, kBlur) = 0;
+    }
     at<uintptr_t>(model, kOwner) = 0;
     at<uintptr_t>(model, kParent) = 0;
     uint32_t& f = at<uint32_t>(model, kFlags);
@@ -176,6 +183,14 @@ bool is_skin_constraint(uintptr_t model, uintptr_t constraint) {
     if (!is_attachment(model) || at<int>(model, kMode) != SKIN) return false;
     const uintptr_t lo = model + kCns;
     return constraint >= lo && constraint < lo + at<uint32_t>(model, kCount) * kCnsSize;
+}
+
+bool add_sword_blur(uintptr_t model, const char* efl, const sword_blur::Level* levels, int level_count) {
+    if (!is_attachment(model) || at<uintptr_t>(model, kBlur) || !at<uintptr_t>(model, kOwner)) return false;
+    const uintptr_t blur = sword_blur::create(model, at<uintptr_t>(model, kOwner), efl, levels, level_count);
+    at<uintptr_t>(model, kBlur) = blur;
+    at<uint32_t>(model, kBlurOn) = 0;
+    return blur != 0;
 }
 
 bool is_attachment(uintptr_t model) { return model && at<uintptr_t>(model, 0) == (uintptr_t)g_vtbl && at<uint32_t>(model, kTag) == kTagValue; }

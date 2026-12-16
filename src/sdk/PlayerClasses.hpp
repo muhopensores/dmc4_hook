@@ -71,6 +71,8 @@ constexpr uint32_t kOwnObject = 2;
 // kLockOnNoStance (with kOwnObject): lock-on without a stance table: sdk/OwnObject lets uPlayer::main's checkPose
 // through (the target) while the stance checks still refuse (no stance, strafe or aim pose). Plugin API 33.
 constexpr uint32_t kLockOnNoStance = 4;
+// kNoLockOnRoll (with kOwnObject): a jump with lock-on held is a plain jump (sdk/OwnObject's slot 150). Plugin API 34.
+constexpr uint32_t kNoLockOnRoll = 8;
 bool has_flag(uintptr_t player, uint32_t flag);   // the player's registered class has `flag`
 
 // The class's own attack table (kOwnMoves), nullptr for other characters: rows of 14 dwords, ended by a row whose

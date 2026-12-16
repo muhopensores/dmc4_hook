@@ -88,6 +88,13 @@ void __cdecl remove_model(void* model) {
     if (model && model_attach::owner_of((uintptr_t)model)) model_attach::despawn((uintptr_t)model);
 }
 
+int __cdecl sword_blur(void* model, const char* efl_path, const dmc4_sword_blur* levels, int level_count) {
+    static_assert(sizeof(dmc4_sword_blur) == sizeof(sword_blur::Level));
+    if (!model || !model_attach::owner_of((uintptr_t)model) || !efl_path || !levels) return 0;
+    return model_attach::add_sword_blur((uintptr_t)model, efl_path, reinterpret_cast<const sword_blur::Level*>(levels),
+                                        level_count) ? 1 : 0;
+}
+
 const dmc4_weapons_api g_weapons = {
     sizeof(dmc4_weapons_api),
     register_class,
@@ -104,6 +111,7 @@ const dmc4_weapons_api g_weapons = {
     model_parts,
     set_model_parts,
     remove_model,
+    sword_blur,
 };
 
 } // namespace

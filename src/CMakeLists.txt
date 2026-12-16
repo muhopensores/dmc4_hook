@@ -589,6 +589,8 @@ set(SDK_SRC
     sdk/Wind.cpp
     sdk/ModelAttach.hpp
     sdk/ModelAttach.cpp
+    sdk/SwordBlur.hpp
+    sdk/SwordBlur.cpp
     sdk/ModelCns.hpp
     sdk/ModelCns.cpp
     sdk/ModelShape.hpp

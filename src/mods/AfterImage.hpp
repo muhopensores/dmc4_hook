@@ -53,6 +53,9 @@ extern char  model_paths[2][4][128];  // per character (0 Dante, 1 Nero): body, 
 
 void request_spawn();                 // one copy of player 1 at his next tick (any thread)
 bool spawn(uintptr_t player);         // one copy of this player now (his tick only); false when it couldn't be made
+// one copy in a colour of its own (whatever the settings): the glowing edges in rgb, at strength alpha before it fades;
+// the glow's reach / power and the hold / fade times are the settings'
+bool spawn_tinted(uintptr_t player, const float rgb[3], float alpha);
 void trail_request(uintptr_t player); // a mod's move wants the trail: call it on every tick it does (the next tick reads it)
 
 } // namespace after_image

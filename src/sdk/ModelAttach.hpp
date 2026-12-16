@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include "SwordBlur.hpp"
 
 // Extra models attached to another model at runtime (hats, coats, accessories): RE note model_attachments.md (DX9). A
 // plain uDevil4Model unit built by hand (its DTI's newInstance returns 0), given its .mod with uModel::setModel, with a
@@ -39,6 +40,10 @@ void despawn(uintptr_t model);
 // (-1 = its root), the offset kept. The owner (visibility, lifetime) stays. An attachment on another attachment must
 // have been spawned after it (same line: the parent's matrices are updated first).
 void set_parent(uintptr_t model, uintptr_t parent, int joint);
+
+// the game's sword blur on it (sdk/SwordBlur: drawn while the owner's motion has the second event table's bit 31 on,
+// killed with the model; the owner's own weapon blurs are kept hidden meanwhile). One per model; false = not made
+bool add_sword_blur(uintptr_t model, const char* efl, const sword_blur::Level* levels, int level_count);
 
 bool      is_attachment(uintptr_t model);   // one of ours (a tag in the block after the model)
 uintptr_t owner_of(uintptr_t model);        // 0 once let go

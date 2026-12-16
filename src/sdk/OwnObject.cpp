@@ -600,6 +600,24 @@ void __fastcall s_no_weapon_save(uintptr_t, void*, int) {}
 
 } // namespace
 
+// slot 150 checkJumpBegin: Dante's (uPlayer members only), and for a class with kNoLockOnRoll with the lock-on bit of the
+// interface (+0x317C & 0x10) hidden from it: with it, the stick picked the pose jump (action 18: side roll, back flip)
+// over the jump (uPlayerDante::checkJumpBegin 0x7B8570's switch on setPoseJumpDir's +0x16C4)
+constexpr uintptr_t kDanteCheckJumpBegin = 0x7B8570;
+constexpr uintptr_t kInterfaceFlags = 0x317C;
+constexpr uint32_t  kInterfaceLockOn = 0x10;
+bool __fastcall own_jump_begin(uintptr_t player, uintptr_t) {
+    using Check = bool(__fastcall*)(uintptr_t, uintptr_t);   // thiscall, no stack arguments
+    const auto check = reinterpret_cast<Check>(kDanteCheckJumpBegin);
+    if (!player_classes::has_flag(player, player_classes::kNoLockOnRoll)) return check(player, 0);
+    uint32_t& interface_flags = *reinterpret_cast<uint32_t*>(player + kInterfaceFlags);
+    const uint32_t lock_on = interface_flags & kInterfaceLockOn;
+    interface_flags &= ~kInterfaceLockOn;
+    const bool jumped = check(player, 0);
+    interface_flags |= lock_on;
+    return jumped;
+}
+
 void fill_vtable(uintptr_t* t, bool dante) {
     const auto* up = reinterpret_cast<const uintptr_t*>(kUPlayerVtable);
     for (int i = 0; i < 181; ++i) g_uplayer[i] = t[i] = up[i];
@@ -613,8 +631,8 @@ void fill_vtable(uintptr_t* t, bool dante) {
     t[125] = 0x7B2060; t[126] = 0x7E1980; t[127] = 0x7B2060;
     t[128] = 0x8ABBE0; t[129] = 0x7B2070; t[130] = 0x507A20;   // joint numbers 1 13 1 2 16 20
     t[131] = (uintptr_t)&s_ankle_offset;
-    t[150] = 0x7B8570;                                   // checkJumpBegin (uPlayer's returns false; Dante's, uPlayer
-                                                         // members only)
+    t[150] = (uintptr_t)&own_jump_begin;                 // checkJumpBegin (uPlayer's returns false; Dante's, uPlayer
+                                                         // members only, own_jump_begin)
     (void)dante;   // Dante's role only (player_classes::add refuses a Nero-role own object: these are Dante's)
     t[81] = t[82] = (uintptr_t)&s_no_weapon_save;       // the weapon ids stay out of the role's save
     t[181] = 0x7B3700;                                   // getProperSaveData (copies the active save block's bytes)
