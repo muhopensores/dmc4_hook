@@ -17,6 +17,7 @@ void load_all(const char* folder, const utility::Config& cfg);
 
 // game thread, once per game frame (the frame hook)
 void frame();
+uint64_t frame_number();   // game frames since the hook started (the plugins' frame callback count)
 
 // the menu: one section per plugin with its status, log and the plugin's own panel
 void draw();

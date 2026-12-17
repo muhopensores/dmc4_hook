@@ -504,6 +504,8 @@ bool load(const char* path, File& out) {
             n.idle          = (int)num(nx.attribute("idle"), -1);
             n.stick_neutral = ieq(nx.attribute("stick").as_string(), "neutral");
             n.hit           = bnum(nx.attribute("hit"), false);
+            n.hit_from      = (int)num(nx.attribute("hit_from"), -1);
+            if (n.hit_from >= 0) n.hit = true;
             n.presses       = (int)num(nx.attribute("presses"), -1);
             n.within        = (int)num(nx.attribute("within"), 0);
             if (n.presses > 0 && !n.button) { spdlog::warn("MoveDef: {}: <next presses=> needs button=", path); n.presses = -1; }

@@ -54,10 +54,14 @@ struct Request {
     float return_deg = 0.0f;                     // the twist to give back along the spine (shares, joint limits), slewed
     float lean_deg = 0.0f;                       // rotate joint 1 about lean_axis by this (0 = none)
     glm::vec3 lean_axis{ 0.0f, 0.0f, 1.0f };     // world, unit
+    bool  tilt_set = false;                      // the whole body turned about tilt_axis by tilt_deg (joint 0, after the
+    float tilt_deg = 0.0f;                       // hips' turn; exact every tick): a plugin's body_tilt (NG3's warp slashes
+    glm::vec3 tilt_axis{ 1.0f, 0.0f, 0.0f };     // lean Ryu along their dash). World, unit
 };
 typedef bool (*Provider)(uintptr_t player, Request& out);   // true = `out` filled
 bool add_provider(Provider fn);   // register from on_initialize (installs the hooks); at most 8. false = full, or a hook failed (logged)
 bool install();                   // the hooks alone, for a mod that only calls inertialize; once, later calls return the result
+bool installed();                 // the hooks are in (own objects' local pass runs local_pass only then: OwnObject)
 void draw_readout(uintptr_t player);   // ImGui lines for a mod's readout: the last pass's aim / hips / lean, the player's fades
 
 void __stdcall tick(uintptr_t player);   // runs between updateLocalMatrix and updateWorldMatrix

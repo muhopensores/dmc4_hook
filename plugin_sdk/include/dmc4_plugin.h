@@ -43,7 +43,7 @@ extern "C" {
 #endif
 
 #define DMC4_PLUGIN_ABI 1          /* breaking changes: a plugin built for another ABI isn't loaded */
-#define DMC4_PLUGIN_API_VERSION 35 /* additions: functions appended to dmc4_api (and to the tables it points to) */
+#define DMC4_PLUGIN_API_VERSION 38 /* additions: functions appended to dmc4_api (and to the tables it points to) */
 
 #define DMC4_PLUGIN_EXPORT DMC4_EXTERN_C __declspec(dllexport)
 #define DMC4_PLUGIN_ABI_EXPORT() DMC4_PLUGIN_EXPORT uint32_t dmc4_plugin_abi(void) { return DMC4_PLUGIN_ABI; }
@@ -609,6 +609,24 @@ typedef struct dmc4_players_api {
      * player, an enemy, an attached model); the matrix is the last one the model's update built (this frame's once
      * the model has moved, else the last frame's). 1 = copied, 0 = no such joint (out16 untouched) */
     int (*joint_world)(void* model, int joint, float* out16);
+    /* ---- version 36 ---- */
+    /* the player's invulnerability (uPlayer::mIsInvincible +0x150B: uPlayer::damageMessage ignores hits while it's set;
+     * grabs check it too). on = 1 sets, 0 clears; the game's own code also writes it (spawns, catapults), so a move sets
+     * it for its window and clears it at the window's end */
+    void (*set_invincible)(void* player, int on);
+    /* ---- version 37 ---- */
+    /* the player's whole body turned about a world axis (axis3, game axes, any length > 0) by `degrees` (right-handed),
+     * pivoting at the hips (dmc4_hook sdk/SpineAim: joint 0 after the pose, before the world matrices), drawn for the
+     * next `frames` game frames: renew it every tick of the move (a hit's stop included, as frames count game frames).
+     * degrees 0 or frames 0 ends it now. NG3's warp slashes lean Ryu along their dash. 1 = set */
+    int (*body_tilt)(void* player, const float* axis3, float degrees, int frames);
+    /* ---- version 38 ---- */
+    /* the main view's follow camera holds still for the next `frames` frames while `player` is the game's player
+     * (dmc4_hook sdk/CameraFocus): its target and place stay what they were the update before the hold began, then it
+     * eases back to him. Renew it every tick of the move (NG3's warp slashes: its camera doesn't track Ryu through
+     * them). follow (0-1): how much of the game's own camera move it keeps each update (0 = still, 0.5 = it trails him
+     * by half the gap: the rising warps, where he climbs). 0 frames = off now. 1 = set */
+    int (*camera_hold)(void* player, int frames, float follow);
 } dmc4_players_api;
 
 /* ---- rooms (api->rooms, version 4): new room classes, derived from the game's ----

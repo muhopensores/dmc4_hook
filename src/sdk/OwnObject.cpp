@@ -9,6 +9,7 @@
 #include "ModelAttach.hpp"
 #include "PlayerWeapons.hpp"
 #include "FrameHooks.hpp"
+#include "SpineAim.hpp"
 #include <spdlog/spdlog.h>
 #include <cstring>
 #include <memory>
@@ -618,6 +619,105 @@ bool __fastcall own_jump_begin(uintptr_t player, uintptr_t) {
     return jumped;
 }
 
+// slot 13, the local pass (uModel::updateLocalMatrix): SpineAim's once its hooks are in (its pokes and their undo at
+// moveMotion's entry need both), so its providers reach own objects too (body_tilt: Ryu's warp slashes leaning, which
+// showed nothing on him, 2026-12-16: SpineAim patches Nero's / Dante's vtables only, an own object runs uPlayer's)
+void __fastcall s_local_pass(uintptr_t model, uintptr_t edx) {
+    if (spine_aim::installed()) spine_aim::local_pass(model, edx);
+    else ((void(__thiscall*)(uintptr_t))0x9E87E0)(model);
+}
+
+// slot 164, moveActFlipped (actions 28 / 29: an attack flipped back off a shield or a guard): uPlayer's is an empty
+// function, so an own object stood frozen in it for good (Ryu on a Bianco Angelo's shield, 2026-12-17). Dante's stops
+// him, plays a repel motion by his grip and goes back to footwork when it ends; this one stops him on its first tick
+// (a plugin plays its own motion from its tick: Ryu's attack bounce) and, when the motion ends, footwork on the
+// ground, the fall in the air
+void __fastcall s_flipped(uintptr_t pl, uintptr_t) {
+    int& phase = *reinterpret_cast<int*>(pl + 0x1504);               // mBdyAction[1].phase
+    float* velocity = reinterpret_cast<float*>(pl + 0xEC0);           // mVel, then mAcc at +0x10
+    if (phase == 0) {
+        for (int axis = 0; axis < 3; ++axis) velocity[axis] = velocity[4 + axis] = 0.0f;
+        phase = 1;
+        return;
+    }
+    if (!*reinterpret_cast<const bool*>(pl + 0x2A54)) return;         // mMotionFrameEnd[0]: the motion played out
+    phase = 2;
+    bool land = false;
+    const uintptr_t is_land = 0x7BF8E0, footwork = 0x7AA2C0, fall = 0x7AA410;
+    __asm {
+        mov eax, pl
+        call is_land
+        mov land, al
+    }
+    if (land) {
+        const float interp = 9.0f;
+        __asm {
+            pushad
+            mov esi, pl
+            push 1
+            push interp
+            call footwork
+            popad
+        }
+    } else {
+        const float interp = 9.0f, speed_y = velocity[1], gravity = 1000000.0f, drag = 0.98f;
+        __asm {
+            pushad
+            push 1
+            push drag
+            push speed_y
+            push interp
+            mov eax, pl
+            mov edi, 8
+            movss xmm1, gravity
+            call fall
+            popad
+        }
+    }
+}
+
+// slot 165, moveActFlippedAir (action 30: an air attack flipped back): uPlayer's is empty too. Dante's stops him,
+// plays motion 29 and hops him back along a jump; this one stops him on its first tick (the plugin plays its motion
+// and moves him: Ryu's wall backflip), then lands him when he comes down onto the floor, or the fall when the motion
+// ends in the air
+void __fastcall s_flipped_air(uintptr_t pl, uintptr_t) {
+    int& phase = *reinterpret_cast<int*>(pl + 0x1504);
+    float* velocity = reinterpret_cast<float*>(pl + 0xEC0);
+    if (phase == 0) {
+        for (int axis = 0; axis < 3; ++axis) velocity[axis] = velocity[4 + axis] = 0.0f;
+        phase = 1;
+        return;
+    }
+    if (phase != 1) return;
+    bool land = false;
+    const uintptr_t is_land = 0x7BF8E0, fall = 0x7AA410;
+    __asm {
+        mov eax, pl
+        call is_land
+        mov land, al
+    }
+    if (velocity[1] <= 0.0f && land) {
+        phase = 2;
+        reinterpret_cast<void(__fastcall*)(uintptr_t, uintptr_t)>(0x7AA6A0)(pl, 0);   // setActionLand
+        return;
+    }
+    if (!*reinterpret_cast<const bool*>(pl + 0x2A54)) return;   // mMotionFrameEnd[0]
+    phase = 2;
+    const float interp = 9.0f, speed_y = velocity[1], gravity = 1000000.0f, drag = 0.98f;
+    __asm {
+        pushad
+        push 1
+        push drag
+        push speed_y
+        push interp
+        mov eax, pl
+        mov edi, 8
+        movss xmm1, gravity
+        call fall
+        popad
+    }
+}
+
 void fill_vtable(uintptr_t* t, bool dante) {
     const auto* up = reinterpret_cast<const uintptr_t*>(kUPlayerVtable);
     for (int i = 0; i < 181; ++i) g_uplayer[i] = t[i] = up[i];
@@ -641,6 +741,9 @@ void fill_vtable(uintptr_t* t, bool dante) {
     // the sub-model slots
     t[37] = (uintptr_t)&s_hit_message;
     t[7] = (uintptr_t)&s_move_ex;
+    t[13] = (uintptr_t)&s_local_pass;
+    t[164] = (uintptr_t)&s_flipped;
+    t[165] = (uintptr_t)&s_flipped_air;
     t[8] = (uintptr_t)&s_sync;
     t[9] = (uintptr_t)&s_draw;
     t[12] = (uintptr_t)&s_kill;

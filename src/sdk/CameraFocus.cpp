@@ -3,6 +3,7 @@
 #include "Rollback.hpp"
 #include <spdlog/spdlog.h>
 #include <cmath>
+#include <windows.h>
 #include <memory>
 #include <vector>
 
@@ -117,8 +118,66 @@ float wanted_extra(uintptr_t camera) {
     return needed - game_distance > kMaxPull ? kMaxPull : needed - game_distance;
 }
 
+// the hold (hold()): the player, until when (ms), and the camera's values from the update before it began
+struct Hold {
+    uintptr_t player;
+    uint64_t until_ms;
+    uintptr_t camera;
+    bool held;                 // the snapshot is in use
+    float follow;              // share of the game's move kept (0 = still)
+    float target[3], position[3];
+};
+Hold g_hold = {};
+// every camera's values from its last update (the snapshot a hold starts from)
+struct Last {
+    uintptr_t camera;
+    float target[3], position[3];
+};
+Last g_last[kMaxCameras] = {};
+
+void hold_camera(uintptr_t camera) {
+    float* end_target = at_float(camera, kEndTarget);
+    float* end_position = at_float(camera, kEndPosition);
+    const uintptr_t mediator = *reinterpret_cast<const uintptr_t*>(kMediator);
+    const uintptr_t player = mediator ? *reinterpret_cast<const uintptr_t*>(mediator + kMediatorPlayer) : 0;
+    const bool active = g_hold.player && g_hold.player == player && g_hold.until_ms > GetTickCount64();
+    Last* last = nullptr;
+    for (Last& entry : g_last)
+        if (entry.camera == camera) { last = &entry; break; }
+    if (active) {
+        if (!g_hold.held || g_hold.camera != camera) {   // the hold begins: last update's values (before his move)
+            g_hold.camera = camera;
+            g_hold.held = true;
+            for (int axis = 0; axis < 3; ++axis) {
+                g_hold.target[axis] = last ? last->target[axis] : end_target[axis];
+                g_hold.position[axis] = last ? last->position[axis] : end_position[axis];
+            }
+        }
+        // the held values follow the game's by `follow` of the gap each update (0: they stay)
+        for (int axis = 0; axis < 3; ++axis) {
+            g_hold.target[axis] += (end_target[axis] - g_hold.target[axis]) * g_hold.follow;
+            g_hold.position[axis] += (end_position[axis] - g_hold.position[axis]) * g_hold.follow;
+            end_target[axis] = g_hold.target[axis];
+            end_position[axis] = g_hold.position[axis];
+        }
+    } else {
+        g_hold.held = false;
+    }
+    if (!last) {
+        for (Last& entry : g_last)
+            if (!entry.camera) { last = &entry; break; }
+        if (!last) last = &g_last[0];
+        last->camera = camera;
+    }
+    for (int axis = 0; axis < 3; ++axis) {
+        last->target[axis] = end_target[axis];
+        last->position[axis] = end_position[axis];
+    }
+}
+
 void frame_points(uintptr_t camera) {
     if (!camera) return;
+    hold_camera(camera);
     const float wanted = wanted_extra(camera);
     Zoom* zoom = zoom_of(camera, wanted > 0.0f);
     if (!zoom) return;
@@ -162,6 +221,19 @@ bool install() {
 }
 
 } // namespace
+
+bool hold(uintptr_t player, int frames, float follow) {
+    if (!install()) return false;
+    if (frames <= 0 || !player) {
+        if (!player || g_hold.player == player) g_hold.until_ms = 0;
+        return true;
+    }
+    if (g_hold.player != player) g_hold.held = false;
+    g_hold.player = player;
+    g_hold.follow = follow < 0.0f ? 0.0f : follow > 1.0f ? 1.0f : follow;
+    g_hold.until_ms = GetTickCount64() + (uint64_t)frames * 1000 / 60 + 1;
+    return true;
+}
 
 bool add_provider(Provider provider, void* user) {
     if (!provider || !install()) return false;

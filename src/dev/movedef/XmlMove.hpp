@@ -122,6 +122,9 @@ struct Next {                                           // <next ... to=>: a sta
     bool stick_neutral = false;                         // stick="neutral": mAnlgPow == 0
     bool hit = false;                                   // hit="true": the move's attack has hit since its entry began (the
                                                         // base's hitMessage flag, cleared by every new action)
+    int hit_from = -1;                                  // hit_from="N" (implies hit): the first hit of the stage landed on
+                                                        // its tick N or later (an enemy hit in the first ticks, e.g. one
+                                                        // the move starts beside and leaves, doesn't count)
     int presses = -1;                                   // presses="N" within="M" button=: at least N presses of that button
     int within = 0;                                     // in the player's last M ticks of game time, whatever moves ran
                                                         // (a row entry counts the presses of the move before it)

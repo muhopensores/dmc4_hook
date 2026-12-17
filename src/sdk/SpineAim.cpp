@@ -367,11 +367,12 @@ void __stdcall tick(uintptr_t pl) {
         if (r.wanted_set) { req.wanted_set = true; req.wanted_yaw = r.wanted_yaw; req.ref_facing = r.ref_facing; req.aim_arms = r.aim_arms; }
         if (r.hips_set) { req.hips_set = true; req.hips_deg = r.hips_deg; req.return_deg = r.return_deg; }
         if (r.lean_deg != 0.0f) { req.lean_deg = r.lean_deg; req.lean_axis = r.lean_axis; }
+        if (r.tilt_set) { req.tilt_set = true; req.tilt_deg = r.tilt_deg; req.tilt_axis = r.tilt_axis; }
     }
     const int upper = at<int>(pl, kBdyUpperNo);
 
     State* sp = find_state(pl);
-    const bool wants = req.aim || req.wanted_set || req.hips_set || req.lean_deg != 0.0f;
+    const bool wants = req.aim || req.wanted_set || req.hips_set || req.lean_deg != 0.0f || req.tilt_set;
     if (!sp && !wants) return;                      // a visitor that twists nothing (a shell, a bystander): no slot
     State& s = sp ? *sp : state_for(pl);
     s.last_seen = g_tick;
@@ -451,6 +452,10 @@ void __stdcall tick(uintptr_t pl) {
         if (std::fabs(s.hips) >= 0.01f) {                                 // the hips (and so the legs) turned about world up
             const glm::quat R0 = R * mt_quat(&at<float>(j0, kJQuat));
             rotate_local(j0, glm::normalize(glm::inverse(R0) * up), s.hips);
+        }
+        if (req.tilt_set && std::fabs(req.tilt_deg) >= 0.01f) {          // the whole body about a world axis (body_tilt)
+            const glm::quat R0 = R * mt_quat(&at<float>(j0, kJQuat));
+            rotate_local(j0, glm::normalize(glm::inverse(R0) * req.tilt_axis), req.tilt_deg);
         }
         R = R * mt_quat(&at<float>(j0, kJQuat));
     }
@@ -588,6 +593,8 @@ Patch::Ptr slot_patch(uintptr_t slot) {
     return Patch::create(slot, bytes, true);
 }
 } // namespace
+
+bool installed() { return g_installed > 0; }
 
 bool install() {
     if (g_installed) return g_installed > 0;

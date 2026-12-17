@@ -508,6 +508,8 @@ std::vector<Info> list() {
     return out;
 }
 
+uint64_t frame_number() { return g_frame.load(); }
+
 void frame() {
     ++g_frame;
     units_frame();

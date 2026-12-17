@@ -27,8 +27,10 @@
 #include "../../mods/AfterImage.hpp"
 #include "../../sdk/GripLockOn.hpp"
 #include "../../sdk/NoPush.hpp"
+#include "../../sdk/SpineAim.hpp"
 #include "../coop/CoopContext.hpp"
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <deque>
 #include <string>
@@ -429,6 +431,55 @@ int __cdecl motion_set_word(int set, void* player, int block) {
 }
 
 int __cdecl afterimage(void* player) { return player && after_image::spawn((uintptr_t)player) ? 1 : 0; }
+// body_tilt: per player, the axis / angle and the game frame it lasts to; SpineAim asks through the provider
+struct BodyTilt { uintptr_t player; float axis[3]; float degrees; uint64_t until; };
+BodyTilt g_tilts[8];
+bool g_tilt_provider = false;
+bool tilt_provider(uintptr_t player, spine_aim::Request& out) {
+    const uint64_t now = frame_number();
+    for (const BodyTilt& tilt : g_tilts) {
+        if (tilt.player != player || tilt.until < now) continue;
+        out.tilt_set = true;
+        out.tilt_deg = tilt.degrees;
+        out.tilt_axis = glm::vec3(tilt.axis[0], tilt.axis[1], tilt.axis[2]);
+        return true;
+    }
+    return false;
+}
+int __cdecl body_tilt(void* player, const float* axis3, float degrees, int frames) {
+    if (!player) return 0;
+    if (!g_tilt_provider) {
+        if (!spine_aim::add_provider(&tilt_provider)) return 0;
+        g_tilt_provider = true;
+    }
+    const uint64_t now = frame_number();
+    BodyTilt* slot = nullptr;
+    for (BodyTilt& tilt : g_tilts)
+        if (tilt.player == (uintptr_t)player) { slot = &tilt; break; }
+    if (!slot)
+        for (BodyTilt& tilt : g_tilts)
+            if (!tilt.player || tilt.until < now) { slot = &tilt; break; }
+    if (!slot) return 0;
+    const float size = axis3 ? std::sqrt(axis3[0] * axis3[0] + axis3[1] * axis3[1] + axis3[2] * axis3[2]) : 0.0f;
+    if (frames <= 0 || degrees == 0.0f || size < 1e-6f) {
+        slot->player = 0;
+        return 1;
+    }
+    slot->player = (uintptr_t)player;
+    for (int axis = 0; axis < 3; ++axis) slot->axis[axis] = axis3[axis] / size;
+    slot->degrees = degrees;
+    slot->until = now + (uint64_t)frames;
+    return 1;
+}
+
+int __cdecl camera_hold(void* player, int frames, float follow) {
+    return camera_focus::hold((uintptr_t)player, frames, follow) ? 1 : 0;
+}
+
+void __cdecl set_invincible(void* player, int on) {
+    if (player) static_cast<uPlayer*>(player)->mIsInvincible = on != 0;
+}
+
 int __cdecl joint_world(void* model, int joint, float* out16) {
     if (!model || !out16 || joint < 0 || joint > 255) return 0;
     const float* matrix = model_cns::joint_matrix((uintptr_t)model, joint);
@@ -1039,6 +1090,9 @@ const dmc4_players_api g_players = {
     attack_hit,
     afterimage_tinted,
     joint_world,
+    set_invincible,
+    body_tilt,
+    camera_hold,
 };
 
 } // namespace

@@ -32,5 +32,11 @@ constexpr float kEaseIn = 0.01f;
 constexpr float kHold = 60.0f;          // cm: a wanted distance this close to the shown one changes nothing
 
 bool add_provider(Provider provider, void* user);   // installs the hooks on first use
+// the follow camera of `player` (the main view's, sMediator's player) holds still for the next `frames` frames (1/60 s
+// each, real time): its target and place stay what they were the update before the hold began, then the game eases it
+// back to him. Renew it every tick of the move (NG3's warp slashes: its camera doesn't track Ryu through the warps).
+// follow (0-1): how much of the game's own move of the camera it keeps (0 = still; 0.5 = half way toward where the game
+// would put it, each update). 0 frames = off now. false = no hooks
+bool hold(uintptr_t player, int frames, float follow = 0.0f);
 
 } // namespace camera_focus

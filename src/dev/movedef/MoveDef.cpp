@@ -202,6 +202,7 @@ struct PlayerState {                   // what the phase word can't hold, per pl
     int used = 0;                      // starts since the last landing
     int wait_ticks = 0, stuck_ticks = 0;
     int stage_ticks = 0;               // ticks since the stage's entry (<next ticks=>); overlays: since their motion started
+    int hit_tick = -1;                 // the stage tick its attack first hit on (<next hit_from=>), -1 = not yet
     uint32_t ticks_motion = 0xFFFF;    // overlays: the motion stage_ticks counts for
     float last_frame = -1.0f;
     int idle[4] = { 0, 0, 0, 0 };      // ticks since melee / gun / jump / style was last pressed (<next idle=>)
@@ -1018,6 +1019,7 @@ bool next_fires(const xmlmove::Next& n, const PlayerState& s, uintptr_t pl) {
     if (n.stick_neutral && at<int>(pl, pl::mAnlgPow) != 0) return false;
     if (n.wall && !check_wall(pl)) return false;
     if (n.hit && !attack_hit(pl, character_of(pl))) return false;
+    if (n.hit_from >= 0 && (s.hit_tick < 0 || s.hit_tick < n.hit_from)) return false;
     return n.frame >= 0.0f || n.ticks >= 0 || n.motion_end || n.landing || n.byte >= 0 || n.button || n.hit || n.wall ||
            n.presses > 0 || n.presses_below > 0;   // no condition = never
 }
@@ -1083,7 +1085,10 @@ void run_stage(Move& m, uintptr_t pl);
 
 bool run_nexts(Move& m, uintptr_t pl) {
     const xmlmove::Stage& st = m.stage();
-    const PlayerState& s = m.state_for(pl);
+    PlayerState& s = m.state_for(pl);
+    // <next hit_from=>: the tick the hit landed on, the stage's entry = 0 (the collision runs before this check, so a hit
+    // is seen on its own tick: measured on SE Vergil's Rapid Slash dash, 2026-12-17)
+    if (s.hit_tick < 0 && attack_hit(pl, character_of(pl))) s.hit_tick = s.stage_ticks;
     for (const xmlmove::Next& n : st.nexts) {
         if (!next_fires(n, s, pl)) continue;
         if (n.to == "exit") {
@@ -1336,6 +1341,7 @@ void run_stage(Move& m, uintptr_t pl) {
         s.jump_held = st.eat_press != 0;
         s.wait_ticks = s.stuck_ticks = 0; s.last_frame = -1.0f;
         s.stage_ticks = 0;
+        s.hit_tick = -1;
         s.snap = (at<uint32_t>(pl, pl::mActStat) & 0x1) != 0;          // action 12 keeps the stand / jump bits it found
         snap_ground(s, pl);
         s.attrs_fired = 0;
