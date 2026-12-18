@@ -1,0 +1,57 @@
+#pragma once
+// enemy_classes - enemy classes on the exe's sample enemy uEmSample (Vibed/RE/enemy_machinery.md, Vibed/NGEnemies;
+// plugin API 39, api->enemies).
+//
+// uEmSample (DTI 0xE596A8, 0x20E0 bytes, vtable 0xBD9030, 105 slots) is a complete enemy in the shipped exe: think
+// tables, walk / turn / attack / guard states, and the generic damage / blown / High Time / air / grab / die states with
+// DMC4's damage messages. A class here is a uEmSample object with the class's fields after it and its own copy of the
+// vtable:
+// - slot 5 setup: uEmSample's (em000's paths; while it runs, the class's redirects swap a requested path for the
+//   class's: sdk/ResourceHooks), then the class's setup;
+// - slot 30 main: uEmSample's (its states 1-17 run, 10-17 being DMC4's damage handling), then the class's update. The
+//   class's own states are 18 and up: uEmSample's state switch has no case for them, so only the update runs them
+//   (before it, uEm019_00::updatePos 0x66F740 as uEmSample's states end with: velocity / acceleration into position);
+// - slot 0 the deleting destructor: the class's destroy first;
+// - uEmSample::checkAction 0x72BF50 (each state's "what next" at its motion's end; usercall eax = the enemy) asks the
+//   class's think first: a state > 0 is requested, 0 lets uEmSample's think tables decide.
+// The state is byte +0x14 (its phase +0x15); a request is the dword +0xEA0 (state, phase 0), applied by uActor::move
+// 0x4A7399 on the next frame. Spawning is dmc4_hook EnemySpawn's route: the object, its spawn coordinates (+0x1380)
+// and appear type (+0x1398) before it joins line 15 (without them it falls through the floor).
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace enemy_classes {
+
+struct Redirect {
+    std::string from;   // a path uEmSample's setup requests ("model\\game\\em000\\em000")
+    std::string to;     // the class's file instead
+};
+
+struct Class {
+    std::string name;
+    uint32_t fields_size = 0;
+    std::vector<Redirect> redirects;
+    void (*setup)(uintptr_t enemy, void* fields, void* user) = nullptr;
+    void (*update)(uintptr_t enemy, void* fields, float delta, void* user) = nullptr;
+    int (*think)(uintptr_t enemy, void* fields, void* user) = nullptr;
+    void (*destroy)(uintptr_t enemy, void* fields, void* user) = nullptr;
+    void* user = nullptr;
+};
+
+constexpr uint32_t kSampleSize = 0x20E0;
+constexpr int kFirstOwnState = 18;
+
+int add(const Class& cls);                        // the class id, -1 when it can't (hooks)
+uintptr_t spawn(int id, const float pos[3]);      // a new enemy of the class on line 15, 0 = failed
+int class_of(uintptr_t enemy);                    // -1 for any other unit
+void* fields(uintptr_t enemy);                    // nullptr for any other unit
+int state(uintptr_t enemy, int* phase);           // byte +0x14 (and +0x15)
+void request_state(uintptr_t enemy, int state);   // applied next frame, phase 0
+void set_phase(uintptr_t enemy, int phase);
+bool play(uintptr_t enemy, int motion, float interp, float start, float speed);   // uModel::setMotionEx, layer 0
+bool motion_end(uintptr_t enemy);                 // vtable +0x128
+float yaw(uintptr_t enemy);                       // its facing, radians about +Y (from uCoord::mQuat +0x40)
+void set_yaw(uintptr_t enemy, float yaw);
+
+} // namespace enemy_classes

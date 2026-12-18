@@ -511,6 +511,8 @@ set(DEV_SRC
   dev/plugins/PluginUnits.cpp
   dev/plugins/PluginShells.hpp
   dev/plugins/PluginShells.cpp
+  dev/plugins/PluginEnemies.hpp
+  dev/plugins/PluginEnemies.cpp
   dev/plugins/PluginWeapons.hpp
   dev/plugins/PluginWeapons.cpp
   dev/plugins/PluginHud.hpp
@@ -647,6 +649,8 @@ set(SDK_SRC
     sdk/HitSlow.cpp
     sdk/ResourceHooks.hpp
     sdk/ResourceHooks.cpp
+    sdk/EnemyClasses.hpp
+    sdk/EnemyClasses.cpp
     sdk/BossMoves.hpp
     sdk/BossMoves.cpp
     sdk/PlayerExt.hpp

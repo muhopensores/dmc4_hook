@@ -43,7 +43,7 @@ extern "C" {
 #endif
 
 #define DMC4_PLUGIN_ABI 1          /* breaking changes: a plugin built for another ABI isn't loaded */
-#define DMC4_PLUGIN_API_VERSION 38 /* additions: functions appended to dmc4_api (and to the tables it points to) */
+#define DMC4_PLUGIN_API_VERSION 39 /* additions: functions appended to dmc4_api (and to the tables it points to) */
 
 #define DMC4_PLUGIN_EXPORT DMC4_EXTERN_C __declspec(dllexport)
 #define DMC4_PLUGIN_ABI_EXPORT() DMC4_PLUGIN_EXPORT uint32_t dmc4_plugin_abi(void) { return DMC4_PLUGIN_ABI; }
@@ -1066,6 +1066,57 @@ typedef struct dmc4_hud_api {
     int (*gold_orbs)(void);
 } dmc4_hud_api;
 
+/* ---- enemies (api->enemies, version 39): enemy classes on the exe's sample enemy uEmSample ----
+ *
+ * A class is a uEmSample object (Vibed/RE/enemy_machinery.md) with the class's fields after it. uEmSample brings a whole
+ * enemy: lock-on, collision, DMC4's damage handling (hit reactions from its LMT, launches, High Time, juggles, Buster,
+ * death and orbs) and its own think tables, walk / turn / attack / guard states. A class keeps that and adds:
+ * - redirects: uEmSample's setup loads em000's (Scarecrow's) files; each `from` path it requests (as written there:
+ *   "rom\\enemy\\em000", "model\\game\\em000\\em000", "motion\\em000\\em000", "Collision\\em000" (all four
+ *   collision files), "sound\\se\\enemy\\em000\\em000" / "...em000a") loads `to` instead (paths without extension);
+ * - states: the state byte (state()) runs uEmSample's states 1-17 (1 wait, 2 walk, 4 / 5 turn, 6 attack, 7 guard,
+ *   10-16 damage / blown / High Time / air / grabs, 17 die); 18 and up are the class's own, run by its update;
+ * - think: asked whenever a uEmSample state ends (uEmSample::checkAction): a state to go to, or 0 for uEmSample's
+ *   think tables. Its own states get uEmSample's position update (velocity / acceleration) each tick, as its states do.
+ * Threads: the callbacks run on the game thread in the enemy's tick. Positions are game cm, game axes (Y up). */
+typedef struct dmc4_enemy_redirect {
+    const char* from;   /* a path uEmSample's setup requests */
+    const char* to;     /* the class's file instead */
+} dmc4_enemy_redirect;
+
+typedef struct dmc4_enemy_class {
+    uint32_t size;                           /* sizeof(dmc4_enemy_class) */
+    const char* name;
+    uint32_t fields_size;                    /* the class's own bytes per enemy (zeroed at spawn): enemies->fields */
+    const dmc4_enemy_redirect* redirects;    /* copied */
+    uint32_t redirect_count;
+    void (*setup)(void* enemy, void* fields);               /* after uEmSample's setup (its files are loaded) */
+    void (*update)(void* enemy, void* fields, float dt);    /* each tick, after uEmSample's state ran; dt = game frames */
+    int (*think)(void* enemy, void* fields);                /* the next state, 0 = uEmSample's tables decide */
+    void (*destroy)(void* enemy, void* fields);             /* the game frees it: the last call with this enemy */
+} dmc4_enemy_class;
+
+typedef struct dmc4_enemies_api {
+    uint32_t size;   /* sizeof(dmc4_enemies_api) in the hook: functions are only appended */
+
+    /* ---- version 39 ---- */
+
+    /* the class id (>= 0), -1 = failed. From init */
+    int (*register_class)(dmc4_plugin* self, const dmc4_enemy_class* cls);
+    /* a new enemy of class `cls` standing at pos3 (facing the player), on the enemy line. NULL = failed */
+    void* (*spawn)(int cls, const float* pos3);
+    int (*class_of)(void* enemy);         /* its class id, -1 for any other unit */
+    void* (*fields)(void* enemy);         /* its class's bytes, NULL for any other unit */
+    int (*state)(void* enemy, int* phase);          /* the state byte (and its phase byte), -1 for any other unit */
+    void (*request_state)(void* enemy, int state);  /* to `state` from the next frame, phase 0 */
+    void (*set_phase)(void* enemy, int phase);      /* the phase byte, now */
+    /* plays a motion of its LMT on its body (block number), blending over `interp` frames from `start`. 1 = played */
+    int (*play)(void* enemy, int motion, float interp, float start, float speed);
+    int (*motion_end)(void* enemy);       /* its motion has played to the end (1) */
+    float (*yaw)(void* enemy);            /* its facing, radians about +Y (0 = +Z) */
+    void (*set_yaw)(void* enemy, float yaw);   /* turns it there now (upright) */
+} dmc4_enemies_api;
+
 typedef struct dmc4_api {
     uint32_t abi;             /* DMC4_PLUGIN_ABI of the hook */
     uint32_t version;         /* DMC4_PLUGIN_API_VERSION of the hook: the functions up to that version are present */
@@ -1165,6 +1216,11 @@ typedef struct dmc4_api {
 
     /* a character's own HUD on Dante's cockpit, from its character file's <cockpit> (dmc4_hud_api above) */
     const dmc4_hud_api* hud;
+
+    /* ---- version 39 ---- */
+
+    /* enemy classes on uEmSample: own files, states, decisions (dmc4_enemies_api above) */
+    const dmc4_enemies_api* enemies;
 } dmc4_api;
 
 #ifdef __cplusplus
