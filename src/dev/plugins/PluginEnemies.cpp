@@ -35,6 +35,13 @@ int cb_think(uintptr_t enemy, void* fields, void* user) {
         call_plugin(bridge->self, "an enemy's think", [&] { next = bridge->cls.think((void*)enemy, fields); });
     return next;
 }
+int cb_attacked(uintptr_t enemy, void* fields, void* user) {
+    const Bridge* bridge = static_cast<const Bridge*>(user);
+    int guard = 0;   // no callback: ignored
+    if (bridge->cls.attacked)
+        call_plugin(bridge->self, "an enemy's attacked", [&] { guard = bridge->cls.attacked((void*)enemy, fields); });
+    return guard;
+}
 void cb_destroy(uintptr_t enemy, void* fields, void* user) {
     const Bridge* bridge = static_cast<const Bridge*>(user);
     if (bridge->cls.destroy)
@@ -56,10 +63,23 @@ int __cdecl register_class(dmc4_plugin* self, const dmc4_enemy_class* in) {
         if (redirect.from && redirect.to) enemy_class.redirects.push_back({redirect.from, redirect.to});
     }
     bridge.cls.redirects = nullptr;   // copied above: the plugin's array isn't kept
+    if (in->size >= offsetof(dmc4_enemy_class, step_point_count) + sizeof(uint32_t)) {   // version 40
+        for (uint32_t index = 0; bridge.cls.step_points && index < bridge.cls.step_point_count; ++index) {
+            const dmc4_enemy_step_point& point = bridge.cls.step_points[index];
+            enemy_classes::StepPoint step;
+            step.joint = point.joint;
+            step.radius = point.radius;
+            for (int axis = 0; axis < 3; ++axis) step.offset[axis] = point.offset[axis];
+            enemy_class.step_points.push_back(step);
+        }
+    }
+    bridge.cls.step_points = nullptr;
     enemy_class.setup = cb_setup;
     enemy_class.update = cb_update;
     enemy_class.think = cb_think;
     enemy_class.destroy = cb_destroy;
+    if (in->size >= offsetof(dmc4_enemy_class, attacked) + sizeof(void*)) enemy_class.attacked = cb_attacked;
+    else bridge.cls.attacked = nullptr;   // an older plugin: no callback
     enemy_class.user = &bridge;
     const int class_index = enemy_classes::add(enemy_class);
     if (class_index < 0) {
@@ -80,6 +100,33 @@ int __cdecl play(void* enemy, int motion, float interp, float start, float speed
 int __cdecl motion_end(void* enemy) { return enemy_classes::motion_end((uintptr_t)enemy) ? 1 : 0; }
 float __cdecl yaw(void* enemy) { return enemy_classes::yaw((uintptr_t)enemy); }
 void __cdecl set_yaw(void* enemy, float angle) { enemy_classes::set_yaw((uintptr_t)enemy, angle); }
+// version 40
+void __cdecl velocity(void* enemy, float* out3) { enemy_classes::velocity((uintptr_t)enemy, out3); }
+void __cdecl set_velocity(void* enemy, const float* vel3) { enemy_classes::set_velocity((uintptr_t)enemy, vel3); }
+void __cdecl set_acceleration(void* enemy, const float* acc3) { enemy_classes::set_acceleration((uintptr_t)enemy, acc3); }
+int __cdecl last_hit(void* enemy, dmc4_enemy_hit* out) {
+    if (!out) return 0;
+    enemy_classes::Hit hit;
+    const bool found = enemy_classes::last_hit((uintptr_t)enemy, hit);
+    static_assert(sizeof out->name == sizeof hit.name, "name sizes");
+    std::memcpy(out->name, hit.name, sizeof out->name);
+    out->damage = hit.damage;
+    out->attack_level = hit.attack_level;
+    out->attack_level_interrupt = hit.attack_level_interrupt;
+    out->attack_level_blown = hit.attack_level_blown;
+    out->damage_type = hit.damage_type;
+    out->damage_type_interrupt = hit.damage_type_interrupt;
+    out->damage_type_blown = hit.damage_type_blown;
+    out->blown_angle_type = hit.blown_angle_type;
+    out->attacker = (void*)hit.attacker;
+    out->kind = hit.kind;
+    out->serial = hit.serial;
+    for (int axis = 0; axis < 3; ++axis) out->knock_direction[axis] = hit.knock_direction[axis];
+    return found ? 1 : 0;
+}
+int __cdecl action_status(void* enemy) { return enemy_classes::action_status((uintptr_t)enemy); }
+void __cdecl set_action_status(void* enemy, int status) { enemy_classes::set_action_status((uintptr_t)enemy, status); }
+float __cdecl motion_frame(void* enemy) { return enemy_classes::motion_frame((uintptr_t)enemy); }
 
 const dmc4_enemies_api g_enemies = {
     sizeof(dmc4_enemies_api),
@@ -94,6 +141,13 @@ const dmc4_enemies_api g_enemies = {
     motion_end,
     yaw,
     set_yaw,
+    velocity,
+    set_velocity,
+    set_acceleration,
+    last_hit,
+    action_status,
+    set_action_status,
+    motion_frame,
 };
 
 } // namespace

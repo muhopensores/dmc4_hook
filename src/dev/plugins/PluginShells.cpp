@@ -71,6 +71,10 @@ dmc4_shell __cdecl spawn(int cls, void* owner, const float* pos3, float yaw) {
     if (!is_actor(owner)) return 0;
     return player_shells::spawn(cls, (uintptr_t)owner, pos3, yaw);
 }
+dmc4_shell __cdecl spawn_with(int cls, void* owner, const float* pos3, float yaw, const char* col, const char* atk) {
+    if (!owner) return 0;
+    return player_shells::spawn_with(cls, (uintptr_t)owner, pos3, yaw, col, atk);
+}
 void* __cdecl fields(dmc4_shell s) { return player_shells::fields(s); }
 void* __cdecl unit(dmc4_shell s) { return (void*)player_shells::unit(s); }
 void* __cdecl owner(dmc4_shell s) { return (void*)player_shells::owner(s); }
@@ -116,6 +120,7 @@ const dmc4_shells_api g_shells = {
     end,
     list,
     effect,
+    spawn_with,
 };
 
 } // namespace

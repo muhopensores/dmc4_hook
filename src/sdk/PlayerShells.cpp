@@ -124,6 +124,7 @@ struct Shell : CustomUnit<Shell> {
     uint32_t handle = 0;
     int cls = -1;
     uintptr_t owner = 0;
+    const Data* data = nullptr;                // its .col / .atk (the owner character's <shells>, or spawn_with's)
     uintptr_t model_res = 0;
     bool coll_ready = false, dead = false, destroyed = false, moving = false, wall_test = false;
     float vel[3] = {};
@@ -310,7 +311,20 @@ int add_class(const Class& c) {
     return (int)g_classes.size() - 1;
 }
 
+namespace {
+uint32_t spawn_data(int cls, uintptr_t owner, const float* pos3, float yaw, const Data* data);
+}
 uint32_t spawn(int cls, uintptr_t owner, const float* pos3, float yaw) {
+    // the owner character's shell data (its own collision manager reports this shell as the attacker)
+    const character_files::Files* f = player_classes::files_of(owner);
+    return spawn_data(cls, owner, pos3, yaw, f ? data_for(f->shells.col, f->shells.atk) : nullptr);
+}
+uint32_t spawn_with(int cls, uintptr_t owner, const float* pos3, float yaw, const char* col, const char* atk) {
+    if (!col || !atk) return 0;
+    return spawn_data(cls, owner, pos3, yaw, data_for(col, atk));
+}
+namespace {
+uint32_t spawn_data(int cls, uintptr_t owner, const float* pos3, float yaw, const Data* data) {
     init_lock();
     if (cls < 0 || cls >= (int)g_classes.size() || !alive(owner) || !pos3) return 0;
     const Class& c = g_classes[cls];
@@ -338,18 +352,17 @@ uint32_t spawn(int cls, uintptr_t owner, const float* pos3, float yaw) {
         h = ((g_slots[slot].gen & 0x3FFFFF) << 10) | (uint32_t)(slot + 1);
     }
     s->handle = h;
-    // the owner character's shell data (its own collision manager reports this shell as the attacker)
-    if (const character_files::Files* f = player_classes::files_of(owner)) {
-        if (const Data* d = data_for(f->shells.col, f->shells.atk)) {
-            custom_utils::load_atk_col((void*)d->atk_res, (void*)d->col_res, &s->coll, s);
-            s->coll_ready = true;
-        }
+    if (data) {
+        custom_utils::load_atk_col((void*)data->atk_res, (void*)data->col_res, &s->coll, s);
+        s->coll_ready = true;
+        s->data = data;
     }
     custom_utils::updateLmat(s);
     custom_utils::updateWmat(s);
     devil4_sdk::spawn_or_something((void*)sUnitPtr, (MtObject*)s, kLine);
     return h;
 }
+} // namespace
 
 uintptr_t unit(uint32_t h) { return (uintptr_t)get(h); }
 void set_speed(uint32_t h, float rate) {
@@ -424,8 +437,7 @@ void show(uint32_t h, bool visible) {
 bool set_collision(uint32_t h, int col_group, int atk_entry, float life, bool through) {
     Shell* s = get(h);
     if (!s || !s->coll_ready || col_group < 0 || atk_entry < 0) return false;
-    const character_files::Files* f = player_classes::files_of(s->owner);
-    const Data* d = f ? data_for(f->shells.col, f->shells.atk) : nullptr;
+    const Data* d = s->data;
     if (!d || atk_entry >= at<int>(d->atk_res, 0x60)) return false;
     uCollisionMgr* mgr = &s->coll;
     const uintptr_t fn = kSetColAtk;

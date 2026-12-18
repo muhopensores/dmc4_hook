@@ -28,14 +28,22 @@ struct Redirect {
     std::string to;     // the class's file instead
 };
 
+struct StepPoint {
+    int joint = 0;
+    float radius = 0.0f;
+    float offset[3] = {0.0f, 0.0f, 0.0f};
+};
+
 struct Class {
     std::string name;
+    std::vector<StepPoint> step_points;   // installed on each enemy after uEmSample's setup (the game's step table)
     uint32_t fields_size = 0;
     std::vector<Redirect> redirects;
     void (*setup)(uintptr_t enemy, void* fields, void* user) = nullptr;
     void (*update)(uintptr_t enemy, void* fields, float delta, void* user) = nullptr;
     int (*think)(uintptr_t enemy, void* fields, void* user) = nullptr;
     void (*destroy)(uintptr_t enemy, void* fields, void* user) = nullptr;
+    int (*attacked)(uintptr_t enemy, void* fields, void* user) = nullptr;   // 1 = guard (uEmSample's answer); none = ignore
     void* user = nullptr;
 };
 
@@ -51,7 +59,27 @@ void request_state(uintptr_t enemy, int state);   // applied next frame, phase 0
 void set_phase(uintptr_t enemy, int phase);
 bool play(uintptr_t enemy, int motion, float interp, float start, float speed);   // uModel::setMotionEx, layer 0
 bool motion_end(uintptr_t enemy);                 // vtable +0x128
+float motion_frame(uintptr_t enemy);              // its body motion's frame (+0x348)
 float yaw(uintptr_t enemy);                       // its facing, radians about +Y (from uCoord::mQuat +0x40)
 void set_yaw(uintptr_t enemy, float yaw);
+void velocity(uintptr_t enemy, float* out3);             // uActor::mVel +0xEC0
+void set_velocity(uintptr_t enemy, const float* vel3);
+void set_acceleration(uintptr_t enemy, const float* acc3);   // +0x1F90 (uEm019_00::updatePos's)
+// the hit that last landed: the attack entry (a kAttackStatus, 0x58 bytes) of the attacker's group, copied as
+// uDamage::calc sends the enemy its contact message (vtable slots 48 hit, 49 interrupt, 50 blown)
+struct Hit {
+    char name[16];
+    float damage;
+    int attack_level, attack_level_interrupt, attack_level_blown;
+    int damage_type, damage_type_interrupt, damage_type_blown;
+    int blown_angle_type;
+    uintptr_t attacker;
+    int kind;          // 0 a hit under its thresholds, 1 interrupt, 2 blown
+    uint32_t serial;   // counts the enemy's hits
+    float knock_direction[3];   // uActor::mDamageVec +0x12F0 as the message came
+};
+bool last_hit(uintptr_t enemy, Hit& out);
+int action_status(uintptr_t enemy);               // +0xEA8
+void set_action_status(uintptr_t enemy, int status);
 
 } // namespace enemy_classes

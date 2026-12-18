@@ -36,6 +36,9 @@ int add_class(const Class& c);                 // the class id (>= 0); -1 = too 
 // A shell of class `cls` owned by player `owner` at pos3 (game cm), facing `yaw` (radians about +Y). 0 = failed (no
 // such class / owner, out of slots or memory). Its collision data is the owner's character file <shells>.
 uint32_t spawn(int cls, uintptr_t owner, const float* pos3, float yaw);
+// ... with its own collision data instead (.col / .atk paths without extension) and any live unit as its owner: an
+// enemy's projectile (its .col group's kind says whom it hits, as for the enemy's own groups)
+uint32_t spawn_with(int cls, uintptr_t owner, const float* pos3, float yaw, const char* col, const char* atk);
 
 uintptr_t unit(uint32_t shell);                // the game unit, 0 when gone
 void set_speed(uint32_t shell, float rate);    // its cWorkRate multiplier (1 = normal)

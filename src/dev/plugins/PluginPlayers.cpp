@@ -476,6 +476,45 @@ int __cdecl camera_hold(void* player, int frames, float follow) {
     return camera_focus::hold((uintptr_t)player, frames, follow) ? 1 : 0;
 }
 
+// version 40: uDevilCamera::vibReq_2 0x531A80 (this in edi; kind, strength, frames, axis, MtVector3* at; retn 14h), the
+// call NeroGunslinger's shot shake makes: kind 3, the x axis (1), no position
+constexpr uintptr_t kVibRequest2 = 0x00531A80;
+constexpr uintptr_t kCameraOfMediator = 0xD0;   // sMediator -> uDevilCamera
+int __cdecl camera_shake(void* player, int strength, int frames) {
+    (void)player;
+    if (strength <= 0 || frames <= 0) return 0;
+    const uintptr_t mediator = *(const uintptr_t*)static_mediator_ptr;
+    const uintptr_t camera = mediator ? *(const uintptr_t*)(mediator + kCameraOfMediator) : 0;
+    if (!camera) return 0;
+    uintptr_t function = kVibRequest2;
+    __asm {
+        pushad
+        mov edi, camera
+        push 0
+        push 1
+        push frames
+        push strength
+        push 3
+        call function
+        popad
+    }
+    return 1;
+}
+
+// uPlayer::setPadVibration 0x7AC130 (this in edx, kind in eax)
+constexpr uintptr_t kSetPadVibration = 0x007AC130;
+void __cdecl pad_vibration(void* player, int kind) {
+    if (!player || kind < 0) return;
+    uintptr_t function = kSetPadVibration;
+    __asm {
+        pushad
+        mov edx, player
+        mov eax, kind
+        call function
+        popad
+    }
+}
+
 void __cdecl set_invincible(void* player, int on) {
     if (player) static_cast<uPlayer*>(player)->mIsInvincible = on != 0;
 }
@@ -1093,6 +1132,8 @@ const dmc4_players_api g_players = {
     set_invincible,
     body_tilt,
     camera_hold,
+    camera_shake,
+    pad_vibration,
 };
 
 } // namespace

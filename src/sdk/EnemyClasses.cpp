@@ -4,8 +4,10 @@
 #include "../utility/FunctionHook.hpp"
 #include <spdlog/spdlog.h>
 #include <cmath>
+#include <windows.h>
 #include <cstring>
 #include <deque>
+#include <unordered_map>
 #include <memory>
 
 namespace enemy_classes {
@@ -23,11 +25,43 @@ constexpr uintptr_t kSpawnCoords = 0x1380, kAppearType = 0x1398, kStateByte = 0x
                     kStateRequest = 0xEA0, kDeltaTime = 0x10, kTrackedMotion = 0x2010;
 constexpr int kEnemyLine = 15;
 constexpr int kSlotSetup = 5, kSlotMain = 30, kSlotDestructor = 0, kSlotMotionEnd = 74;
+constexpr int kSlotAttackMessage = 44;   // uEmSample::attackMessage 0x72F260 (thiscall, 2 args, retn 8): guard, state 7
+// the contact messages uDamage::calc 0x51BE10 sends the enemy it hit (thiscall: attacker's group, own group; retn 8),
+// one a hit: 48 a hit under its interrupt / blown thresholds (0x51C41D; uEmSample's is an empty stub), 49
+// interruptMessage 0x72F0F0 (0x51C4C8: damage state 10 / 13), 50 blownMessage 0x72F130 (0x51C48A: uEmSample acts only on
+// knock kinds 4 / 5 and push shells, so Streak, Calibur, Shuffle change nothing there)
+constexpr int kSlotHitMessage = 48, kSlotInterruptMessage = 49, kSlotBlownMessage = 50;
 
 struct Registered {
     Class cls;
     uintptr_t table[kSampleSlots] = {};
+    std::vector<uint32_t> step_table;   // the game's layout: 8 dwords a point, a joint of -1 ends it
 };
+
+// the step points (uActor::isEmJump 0x4AB170 / calcEmJumpMask): +0x1318 the table (32 bytes a point: joint, radius,
+// two unread words, offset x y z, an unread word; joint -1 ends it), +0x131C the mask of live points, +0x1320 on
+constexpr uintptr_t kStepTable = 0x1318, kStepMask = 0x131C, kStepOn = 0x1320;
+void build_step_table(Registered& entry) {
+    entry.step_table.clear();
+    for (const StepPoint& point : entry.cls.step_points) {
+        uint32_t words[8] = {};
+        words[0] = static_cast<uint32_t>(point.joint);
+        std::memcpy(&words[1], &point.radius, 4);
+        std::memcpy(&words[4], point.offset, 12);
+        const float one = 1.0f;
+        std::memcpy(&words[7], &one, 4);
+        entry.step_table.insert(entry.step_table.end(), words, words + 8);
+    }
+    const uint32_t end[8] = {0xFFFFFFFFu, 0, 0, 0, 0, 0, 0, 0};
+    entry.step_table.insert(entry.step_table.end(), end, end + 8);
+}
+void install_step_points(uintptr_t enemy, const Registered& entry) {
+    const size_t count = entry.cls.step_points.size();
+    if (!count || count > 31) return;
+    *reinterpret_cast<uintptr_t*>(enemy + kStepTable) = reinterpret_cast<uintptr_t>(entry.step_table.data());
+    *reinterpret_cast<uint32_t*>(enemy + kStepMask) = (1u << count) - 1u;
+    *reinterpret_cast<uint8_t*>(enemy + kStepOn) = 1;
+}
 std::deque<Registered> g_classes;
 uintptr_t g_sample[kSampleSlots] = {};
 std::unique_ptr<FunctionHook> g_check_action_hook;
@@ -50,6 +84,7 @@ void __fastcall s_setup(uintptr_t enemy, void*) {
     g_setting_up = entry;
     reinterpret_cast<void(__fastcall*)(uintptr_t, void*)>(g_sample[kSlotSetup])(enemy, nullptr);
     g_setting_up = nullptr;
+    if (entry) install_step_points(enemy, *entry);
     if (entry && entry->cls.setup) entry->cls.setup(enemy, reinterpret_cast<void*>(enemy + kSampleSize), entry->cls.user);
 }
 void __fastcall s_main(uintptr_t enemy, void*) {
@@ -67,8 +102,88 @@ void __fastcall s_main(uintptr_t enemy, void*) {
     if (entry && entry->cls.update)
         entry->cls.update(enemy, reinterpret_cast<void*>(enemy + kSampleSize), at<float>(enemy, kDeltaTime), entry->cls.user);
 }
+// the attacking group of the last attack that hit each class enemy (the contact messages): its attack entry is a copy in
+// the group at +0xA4 (uDamage::calc 0x51BE4C: lea ebp, [group + 0A4h], the kAttackStatus it applies)
+constexpr uintptr_t kGroupAttackStatus = 0xA4;
+constexpr size_t kAttackStatusSize = 0x58;
+// ... copied when the message comes (the group can be gone later: a finished move, a shell; reading through a kept
+// pointer crashed in an enemy's update, the user's test 2026-12-18), with the attacker: [[group + 0x98] + 0xD8], as
+// uDamage::calc 0x51BE2C / 0x51BE3A takes it
+constexpr uintptr_t kGroupOwner = 0x98, kOwnerActor = 0xD8;
+struct AttackCopy {
+    uint8_t status[kAttackStatusSize];
+    uintptr_t attacker;
+    int kind;          // 0 hit, 1 interrupt, 2 blown
+    uint32_t serial;   // counts its hits
+    float knock[3];    // the victim's mDamageVec as the message came
+};
+std::unordered_map<uintptr_t, AttackCopy> g_attacks;
+// uActor::mDamageVec: the knock direction uActor::calcDamageVec 0x4A9BD0 works out before the damage messages (by the
+// attack's blown angle type: 0 from the attacker's position to the victim, 1 the attacker's facing), unit length
+constexpr uintptr_t kDamageVec = 0x12F0;
+
+// a contact message: the hit remembered for last_hit (the attacker's group comes first)
+void __cdecl record_hit(uintptr_t enemy, uintptr_t attacker_group, int kind) {
+    if (!registered_of(enemy) || !attacker_group) return;
+    AttackCopy& copy = g_attacks[enemy];
+    std::memcpy(copy.status, reinterpret_cast<const void*>(attacker_group + kGroupAttackStatus), kAttackStatusSize);
+    const uintptr_t owner = at<uintptr_t>(attacker_group, kGroupOwner);
+    copy.attacker = owner ? at<uintptr_t>(owner, kOwnerActor) : 0;
+    copy.kind = kind;
+    ++copy.serial;
+    for (int axis = 0; axis < 3; ++axis) copy.knock[axis] = at<float>(enemy, kDamageVec + 4 * axis);
+}
+// the three messages: the hit recorded, then uEmSample's own with every register as it came
+__declspec(naked) void s_hit_message() {
+    __asm {
+        pushad
+        push 0
+        push dword ptr [esp + 0x28]
+        push ecx
+        call record_hit
+        add esp, 12
+        popad
+        jmp dword ptr [g_sample + 4 * 48]
+    }
+}
+__declspec(naked) void s_interrupt_message() {
+    __asm {
+        pushad
+        push 1
+        push dword ptr [esp + 0x28]
+        push ecx
+        call record_hit
+        add esp, 12
+        popad
+        jmp dword ptr [g_sample + 4 * 49]
+    }
+}
+__declspec(naked) void s_blown_message() {
+    __asm {
+        pushad
+        push 2
+        push dword ptr [esp + 0x28]
+        push ecx
+        call record_hit
+        add esp, 12
+        popad
+        jmp dword ptr [g_sample + 4 * 50]
+    }
+}
+
+// an attack is coming at it (sent as the attack swings, hit or not): the class decides whether uEmSample answers
+// (state 7, its guard)
+void __fastcall s_attack_message(uintptr_t enemy, void*, uintptr_t attacker_group, uintptr_t own_group) {
+    const Registered* entry = registered_of(enemy);
+    const bool guard = entry && entry->cls.attacked &&
+                       entry->cls.attacked(enemy, reinterpret_cast<void*>(enemy + kSampleSize), entry->cls.user) != 0;
+    if (guard)
+        reinterpret_cast<void(__fastcall*)(uintptr_t, void*, uintptr_t, uintptr_t)>(g_sample[kSlotAttackMessage])(
+            enemy, nullptr, attacker_group, own_group);
+}
 void* __fastcall s_destructor(uintptr_t enemy, void*, int flags) {
     const Registered* entry = registered_of(enemy);
+    g_attacks.erase(enemy);
     if (entry && entry->cls.destroy) entry->cls.destroy(enemy, reinterpret_cast<void*>(enemy + kSampleSize), entry->cls.user);
     return reinterpret_cast<void*(__fastcall*)(uintptr_t, void*, int)>(g_sample[kSlotDestructor])(enemy, nullptr, flags);
 }
@@ -138,9 +253,15 @@ int add(const Class& cls) {
     g_classes.emplace_back();
     Registered& entry = g_classes.back();
     entry.cls = cls;
+    build_step_table(entry);
     std::memcpy(entry.table, g_sample, sizeof entry.table);
     entry.table[kSlotSetup] = reinterpret_cast<uintptr_t>(&s_setup);
     entry.table[kSlotMain] = reinterpret_cast<uintptr_t>(&s_main);
+    entry.table[kSlotAttackMessage] = reinterpret_cast<uintptr_t>(&s_attack_message);
+    static_assert(kSlotHitMessage == 48 && kSlotInterruptMessage == 49 && kSlotBlownMessage == 50, "the thunks' slots");
+    entry.table[kSlotHitMessage] = reinterpret_cast<uintptr_t>(&s_hit_message);
+    entry.table[kSlotInterruptMessage] = reinterpret_cast<uintptr_t>(&s_interrupt_message);
+    entry.table[kSlotBlownMessage] = reinterpret_cast<uintptr_t>(&s_blown_message);
     entry.table[kSlotDestructor] = reinterpret_cast<uintptr_t>(&s_destructor);
     spdlog::info("EnemyClasses: enemy class {} registered ({} bytes of its own, {} redirect(s))", cls.name, cls.fields_size,
                  cls.redirects.size());
@@ -216,6 +337,9 @@ bool motion_end(uintptr_t enemy) {
     const uintptr_t function = (*reinterpret_cast<const uintptr_t* const*>(enemy))[kSlotMotionEnd];
     return reinterpret_cast<bool(__fastcall*)(uintptr_t, void*, int)>(function)(enemy, nullptr, 0);
 }
+// the frame its body motion is on: uModel's motion layer 0 (+0x348, what uEmSample::damage keys its push table on)
+constexpr uintptr_t kMotionFrame = 0x348;
+float motion_frame(uintptr_t enemy) { return registered_of(enemy) ? at<float>(enemy, kMotionFrame) : 0.0f; }
 
 float yaw(uintptr_t enemy) {
     if (!registered_of(enemy)) return 0.0f;
@@ -228,6 +352,61 @@ void set_yaw(uintptr_t enemy, float angle) {
     at<float>(enemy, kQuat + 4) = std::sin(angle * 0.5f);
     at<float>(enemy, kQuat + 8) = 0.0f;
     at<float>(enemy, kQuat + 12) = std::cos(angle * 0.5f);
+}
+
+// copies a kAttackStatus into out (false = it couldn't be read)
+bool read_status(uintptr_t status, Hit& out) {
+    __try {
+        std::memcpy(out.name, reinterpret_cast<const void*>(status), sizeof out.name);
+        out.name[sizeof out.name - 1] = 0;
+        out.damage = *reinterpret_cast<const float*>(status + 0x14);
+        out.attack_level = *reinterpret_cast<const int*>(status + 0x18);
+        out.attack_level_interrupt = *reinterpret_cast<const int*>(status + 0x1C);
+        out.attack_level_blown = *reinterpret_cast<const int*>(status + 0x20);
+        out.damage_type = *reinterpret_cast<const int*>(status + 0x2C);
+        out.damage_type_interrupt = *reinterpret_cast<const int*>(status + 0x30);
+        out.damage_type_blown = *reinterpret_cast<const int*>(status + 0x34);
+        out.blown_angle_type = *reinterpret_cast<const int*>(status + 0x50);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool last_hit(uintptr_t enemy, Hit& out) {
+    out = Hit{};
+    if (!registered_of(enemy)) return false;
+    const auto landed = g_attacks.find(enemy);   // the contact messages' copy
+    if (landed == g_attacks.end()) return false;
+    read_status(reinterpret_cast<uintptr_t>(landed->second.status), out);
+    out.attacker = landed->second.attacker;
+    out.kind = landed->second.kind;
+    out.serial = landed->second.serial;
+    for (int axis = 0; axis < 3; ++axis) out.knock_direction[axis] = landed->second.knock[axis];
+    return true;
+}
+
+// uEmSample's action status +0xEA8: its states write it (footwork 1, damage 9, damage in the air 10, guard 17); the
+// game reads bit 0x2 as "in the air" (interruptMessage 0x72F0FA) and bit 0x10 as guarding (uDamage::calc 0x51BEDB)
+constexpr uintptr_t kActionStatus = 0xEA8;
+int action_status(uintptr_t enemy) { return registered_of(enemy) ? at<int32_t>(enemy, kActionStatus) : 0; }
+void set_action_status(uintptr_t enemy, int status) {
+    if (registered_of(enemy)) at<int32_t>(enemy, kActionStatus) = status;
+}
+
+// velocity / acceleration: uEm019_00::updatePos 0x66F740 reads +0xEC0 (uActor::mVel) and +0x1F90
+constexpr uintptr_t kVelocity = 0xEC0, kAcceleration = 0x1F90;
+void velocity(uintptr_t enemy, float* out3) {
+    if (!out3) return;
+    for (int axis = 0; axis < 3; ++axis) out3[axis] = registered_of(enemy) ? at<float>(enemy, kVelocity + 4 * axis) : 0.0f;
+}
+void set_velocity(uintptr_t enemy, const float* vel3) {
+    if (!vel3 || !registered_of(enemy)) return;
+    for (int axis = 0; axis < 3; ++axis) at<float>(enemy, kVelocity + 4 * axis) = vel3[axis];
+}
+void set_acceleration(uintptr_t enemy, const float* acc3) {
+    if (!acc3 || !registered_of(enemy)) return;
+    for (int axis = 0; axis < 3; ++axis) at<float>(enemy, kAcceleration + 4 * axis) = acc3[axis];
 }
 
 } // namespace enemy_classes

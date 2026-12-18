@@ -43,7 +43,7 @@ extern "C" {
 #endif
 
 #define DMC4_PLUGIN_ABI 1          /* breaking changes: a plugin built for another ABI isn't loaded */
-#define DMC4_PLUGIN_API_VERSION 39 /* additions: functions appended to dmc4_api (and to the tables it points to) */
+#define DMC4_PLUGIN_API_VERSION 40 /* additions: functions appended to dmc4_api (and to the tables it points to) */
 
 #define DMC4_PLUGIN_EXPORT DMC4_EXTERN_C __declspec(dllexport)
 #define DMC4_PLUGIN_ABI_EXPORT() DMC4_PLUGIN_EXPORT uint32_t dmc4_plugin_abi(void) { return DMC4_PLUGIN_ABI; }
@@ -627,6 +627,16 @@ typedef struct dmc4_players_api {
      * them). follow (0-1): how much of the game's own camera move it keeps each update (0 = still, 0.5 = it trails him
      * by half the gap: the rising warps, where he climbs). 0 frames = off now. 1 = set */
     int (*camera_hold)(void* player, int frames, float follow);
+    /* ---- version 40 ---- */
+    /* a screen shake on the main view's camera as the game's presets make one (uDevilCamera::vibReq_2: kind 3, the x
+     * axis, no position, so the camera's distance doesn't weaken it), `strength` strong for `frames` frames. The game's
+     * presets are 150-425 strong over 5-32 frames; NeroGunslinger's light shot shake is 60 over 5. `player` = the player
+     * whose move it is (for split views later; the main camera now). A camera takes at most 8 shakes at once (the game's
+     * cap), so one past that is dropped. 1 = requested */
+    int (*camera_shake)(void* player, int strength, int frames);
+    /* the player's pad rumbles with one of the game's rumble kinds (uPlayer::setPadVibration: `kind` indexes his
+     * chartbl\pl_vibration table, mPadVibParam; Nero's Blue Rose shot 0x11, its charge shots 4 / 6 / 8 by level) */
+    void (*pad_vibration)(void* player, int kind);
 } dmc4_players_api;
 
 /* ---- rooms (api->rooms, version 4): new room classes, derived from the game's ----
@@ -928,6 +938,11 @@ typedef struct dmc4_shells_api {
     /* an effect (.efl path without extension) at the shell: following it (it fades when the shell ends) or placed where
      * the shell is, turned as it is. group = the .efl GroupFlag mask of the owner's variant. The uDevil4Effect, NULL = none */
     void* (*effect)(dmc4_shell shell, const char* efl_path, int follow, uint32_t group);
+    /* ---- version 40 ---- */
+    /* spawn with the shell's own hit data (.col / .atk paths without extension) instead of the owner character's
+     * <shells>, and any live unit as its owner (an enemy: its projectile; the .col group's kind says whom it hits, as
+     * for the enemy's own groups). The shell ends with its owner. 0 = failed */
+    dmc4_shell (*spawn_with)(int cls, void* owner, const float* pos3, float yaw, const char* col_path, const char* atk_path);
 } dmc4_shells_api;
 
 /* ---- weapons (api->weapons, version 16): a character's weapons as real game weapons ----
@@ -1084,6 +1099,14 @@ typedef struct dmc4_enemy_redirect {
     const char* to;     /* the class's file instead */
 } dmc4_enemy_redirect;
 
+/* a point a player can enemy-step (jump cancel) off (version 40): the game's step points (uActor::isEmJump 0x4AB170: a
+ * jump counts when the point is within `radius` cm of the jumper's position + 85 cm up) */
+typedef struct dmc4_enemy_step_point {
+    int joint;             /* a joint NUMBER of its model */
+    float radius;          /* cm */
+    float offset[3];       /* in the joint's frame, cm */
+} dmc4_enemy_step_point;
+
 typedef struct dmc4_enemy_class {
     uint32_t size;                           /* sizeof(dmc4_enemy_class) */
     const char* name;
@@ -1094,7 +1117,37 @@ typedef struct dmc4_enemy_class {
     void (*update)(void* enemy, void* fields, float dt);    /* each tick, after uEmSample's state ran; dt = game frames */
     int (*think)(void* enemy, void* fields);                /* the next state, 0 = uEmSample's tables decide */
     void (*destroy)(void* enemy, void* fields);             /* the game frees it: the last call with this enemy */
+    /* ---- version 40 ---- */
+    /* where players enemy-step off it (copied). uEmSample has none (its setup never sets the table), so a class without
+     * them can't be stepped on */
+    const dmc4_enemy_step_point* step_points;
+    uint32_t step_point_count;
+    /* an attack is coming at it (uEmSample::attackMessage 0x72F260, vtable slot 44: sent as the attack swings, whether
+     * it then hits or not). 1 = uEmSample's answer, its guard (state 7, unless its action status has a 0x58 bit), 0 =
+     * ignore it. NULL = 0. Not a hit: see last_hit */
+    int (*attacked)(void* enemy, void* fields);
 } dmc4_enemy_class;
+
+/* the hit that last landed on an enemy (version 40, enemies->last_hit): its attack entry (the attacker's .atk
+ * kAttackStatus, as the game applied it), the attacker, and which contact message the game sent for it (uDamage::calc
+ * 0x51BE10 sends one a hit) */
+typedef struct dmc4_enemy_hit {
+    char name[16];             /* the entry's mAsName ("RED-AirStre_00") */
+    float damage;
+    int attack_level, attack_level_interrupt, attack_level_blown;
+    int damage_type, damage_type_interrupt, damage_type_blown;   /* damage_type_blown: DMC4's knock-away kind (Nero's /
+                               * Dante's .atk: 2 none, 3 knocked straight back (Stinger), 4 launched (High Time), 5 slammed
+                               * (Aerial Rave's finisher, Helm Breaker), 8 thrown floating (Calibur)) */
+    int blown_angle_type;      /* the knock direction's rule (uActor::calcDamageVec) */
+    void* attacker;            /* the unit that hit it (a player), NULL = not known */
+    int kind;                  /* 0 a hit under the enemy's interrupt / blown thresholds (uEmSample does nothing), 1
+                                * interrupt (uEmSample: damage state 10, in the air 13), 2 blown (uEmSample acts only on
+                                * knock kinds 4 launch / 5 slam: Streak, Calibur, Shuffle change nothing there) */
+    uint32_t serial;           /* counts this enemy's hits: a new value = a new hit */
+    float knock_direction[3];  /* the way the game would knock it (uActor::mDamageVec, calcDamageVec 0x4A9BD0, by
+                                * blown_angle_type: 0 from the attacker's position to it, 1 the attacker's facing), unit
+                                * length, game axes */
+} dmc4_enemy_hit;
 
 typedef struct dmc4_enemies_api {
     uint32_t size;   /* sizeof(dmc4_enemies_api) in the hook: functions are only appended */
@@ -1115,6 +1168,27 @@ typedef struct dmc4_enemies_api {
     int (*motion_end)(void* enemy);       /* its motion has played to the end (1) */
     float (*yaw)(void* enemy);            /* its facing, radians about +Y (0 = +Z) */
     void (*set_yaw)(void* enemy, float yaw);   /* turns it there now (upright) */
+    /* ---- version 40 ---- */
+    /* its velocity (uActor::mVel +0xEC0) and acceleration (+0x1F90), game cm a frame / a frame per frame: what
+     * uEm019_00::updatePos moves it by (pos += vel dt + acc dt^2 / 2, vel += acc dt) in uEmSample's states and in the
+     * class's own. The damage states write the velocity themselves every frame (uEmSample::damage: a push-back keyed on
+     * its reaction motion's frame); in the class's own states it stays what it was set to (or what the last damage
+     * state left: clear it on entering one). Out pointers / in pointers: 3 floats */
+    void (*velocity)(void* enemy, float* out3);
+    void (*set_velocity)(void* enemy, const float* vel3);
+    void (*set_acceleration)(void* enemy, const float* acc3);
+    /* the hit that last landed on it. Compare its serial each update to see a new hit. 1 = filled, 0 = no hit yet
+     * (out zeroed) */
+    int (*last_hit)(void* enemy, dmc4_enemy_hit* out);
+    /* uEmSample's action status (+0xEA8), which its own states write (footwork 1, damage 9, damage in the air 10, guard
+     * 17) and the game reads: bit 0x2 = in the air (an interrupt then goes to the air damage state), bit 0x10 =
+     * guarding (uDamage::calc asks its guard message). A class's own states keep the last value unless they set it */
+    int (*action_status)(void* enemy);
+    void (*set_action_status)(void* enemy, int status);
+    /* the frame its body motion is on (the motion `play` started), game frames */
+    float (*motion_frame)(void* enemy);
+    /* (no floor flag: uEmSample::moveEx's +0x172C stayed 0 on the test instance while one stood on the floor, so a class
+     * tells the floor itself, e.g. players->line_cast down from its feet) */
 } dmc4_enemies_api;
 
 typedef struct dmc4_api {
