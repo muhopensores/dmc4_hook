@@ -43,7 +43,7 @@ extern "C" {
 #endif
 
 #define DMC4_PLUGIN_ABI 1          /* breaking changes: a plugin built for another ABI isn't loaded */
-#define DMC4_PLUGIN_API_VERSION 40 /* additions: functions appended to dmc4_api (and to the tables it points to) */
+#define DMC4_PLUGIN_API_VERSION 42 /* additions: functions appended to dmc4_api (and to the tables it points to) */
 
 #define DMC4_PLUGIN_EXPORT DMC4_EXTERN_C __declspec(dllexport)
 #define DMC4_PLUGIN_ABI_EXPORT() DMC4_PLUGIN_EXPORT uint32_t dmc4_plugin_abi(void) { return DMC4_PLUGIN_ABI; }
@@ -1142,7 +1142,10 @@ typedef struct dmc4_enemy_hit {
     void* attacker;            /* the unit that hit it (a player), NULL = not known */
     int kind;                  /* 0 a hit under the enemy's interrupt / blown thresholds (uEmSample does nothing), 1
                                 * interrupt (uEmSample: damage state 10, in the air 13), 2 blown (uEmSample acts only on
-                                * knock kinds 4 launch / 5 slam: Streak, Calibur, Shuffle change nothing there) */
+                                * knock kinds 4 launch / 5 slam: Streak, Calibur, Shuffle change nothing there); (version 41) 3 = Nero's
+                                * Snatch reached it (uEmSample starts its pulled state when it may), 4 = his Buster's
+                                * grab reached it (uEmSample doesn't take it: the class may start its own answer);
+                                * neither does damage */
     uint32_t serial;           /* counts this enemy's hits: a new value = a new hit */
     float knock_direction[3];  /* the way the game would knock it (uActor::mDamageVec, calcDamageVec 0x4A9BD0, by
                                 * blown_angle_type: 0 from the attacker's position to it, 1 the attacker's facing), unit
@@ -1189,6 +1192,22 @@ typedef struct dmc4_enemies_api {
     float (*motion_frame)(void* enemy);
     /* (no floor flag: uEmSample::moveEx's +0x172C stayed 0 on the test instance while one stood on the floor, so a class
      * tells the floor itself, e.g. players->line_cast down from its feet) */
+    /* ---- version 41: the room's route graph (the game's own enemy pathing; rRouteNode files, nearly every room has
+     * scr\st<room>\data\st<room>-ground-00) ---- */
+    /* loads a route file for this enemy (path without extension; NULL = the room's ground route). After it the game
+     * keeps a path from the enemy to the player, asked again whenever it is used up or lost. 1 = loaded, 0 = no such
+     * file (a room without route data: head straight for the player). Call it once, from the class's setup */
+    int (*set_route)(void* enemy, const char* path);
+    /* the point to head for now: the centre of the next node on its path to the player. Call it every frame the enemy
+     * is closing in (it also advances along the path: a node within 150 cm counts as reached). 0 = nothing to follow
+     * (no route file, the path isn't found yet, or it is used up: the player is in reach), out3 untouched */
+    int (*path_goal)(void* enemy, float* out3);
+    /* ---- version 42 ---- */
+    /* its stage ground check (uCollisionMgr::mCheckGroundEnable in uEmSample::moveEx): 0 = off, 1 = on, -1 = leave it;
+     * returns what it was (-1 = not a class enemy). Turn it off while a player holds the enemy and places it each tick:
+     * the check measures from its collision shapes, which turn with it, and an enemy held upside down was stopped about
+     * 4 m over the floor on the way down (Nero's Izuna Drop on the claw ninja). Turn it back on when it is let go */
+    int (*ground_check)(void* enemy, int on);
 } dmc4_enemies_api;
 
 typedef struct dmc4_api {

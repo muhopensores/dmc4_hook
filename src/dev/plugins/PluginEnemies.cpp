@@ -127,6 +127,11 @@ int __cdecl last_hit(void* enemy, dmc4_enemy_hit* out) {
 int __cdecl action_status(void* enemy) { return enemy_classes::action_status((uintptr_t)enemy); }
 void __cdecl set_action_status(void* enemy, int status) { enemy_classes::set_action_status((uintptr_t)enemy, status); }
 float __cdecl motion_frame(void* enemy) { return enemy_classes::motion_frame((uintptr_t)enemy); }
+// version 41
+int __cdecl set_route(void* enemy, const char* path) { return enemy_classes::set_route((uintptr_t)enemy, path) ? 1 : 0; }
+int __cdecl path_goal(void* enemy, float* out3) { return enemy_classes::path_goal((uintptr_t)enemy, out3) ? 1 : 0; }
+// version 42
+int __cdecl ground_check(void* enemy, int on) { return enemy_classes::ground_check((uintptr_t)enemy, on); }
 
 const dmc4_enemies_api g_enemies = {
     sizeof(dmc4_enemies_api),
@@ -148,6 +153,9 @@ const dmc4_enemies_api g_enemies = {
     action_status,
     set_action_status,
     motion_frame,
+    set_route,
+    path_goal,
+    ground_check,
 };
 
 } // namespace

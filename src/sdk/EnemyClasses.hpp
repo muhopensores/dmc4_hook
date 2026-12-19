@@ -60,6 +60,13 @@ void set_phase(uintptr_t enemy, int phase);
 bool play(uintptr_t enemy, int motion, float interp, float start, float speed);   // uModel::setMotionEx, layer 0
 bool motion_end(uintptr_t enemy);                 // vtable +0x128
 float motion_frame(uintptr_t enemy);              // its body motion's frame (+0x348)
+// the room's route graph: set_route loads an rRouteNode (nullptr = the room's scr\\st<room>\\data\\st<room>-ground-00)
+// into uEmSample's route member, after which its preMain keeps a path to the player; path_goal steps along it and
+// gives the next node's centre (false: no route file, no path yet, or the player is in reach without one)
+bool set_route(uintptr_t enemy, const char* path);
+bool path_goal(uintptr_t enemy, float* out3);
+// its uCollisionMgr's ground check (mCheckGroundEnable): on 0 / 1, -1 = unchanged; returns the old value, -1 = not ours
+int ground_check(uintptr_t enemy, int on);
 float yaw(uintptr_t enemy);                       // its facing, radians about +Y (from uCoord::mQuat +0x40)
 void set_yaw(uintptr_t enemy, float yaw);
 void velocity(uintptr_t enemy, float* out3);             // uActor::mVel +0xEC0

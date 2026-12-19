@@ -1,9 +1,11 @@
 #include "EnemyClasses.hpp"
 #include "Devil4.hpp"
+#include "sMediator.hpp"
 #include "ResourceHooks.hpp"
 #include "../utility/FunctionHook.hpp"
 #include <spdlog/spdlog.h>
 #include <cmath>
+#include <cstdio>
 #include <windows.h>
 #include <cstring>
 #include <deque>
@@ -31,6 +33,7 @@ constexpr int kSlotAttackMessage = 44;   // uEmSample::attackMessage 0x72F260 (t
 // interruptMessage 0x72F0F0 (0x51C4C8: damage state 10 / 13), 50 blownMessage 0x72F130 (0x51C48A: uEmSample acts only on
 // knock kinds 4 / 5 and push shells, so Streak, Calibur, Shuffle change nothing there)
 constexpr int kSlotHitMessage = 48, kSlotInterruptMessage = 49, kSlotBlownMessage = 50;
+constexpr int kSlotBusterMessage = 87, kSlotSnatchMessage = 88;   // Nero's grabs (their thunks name the slots by number)
 
 struct Registered {
     Class cls;
@@ -113,7 +116,7 @@ constexpr uintptr_t kGroupOwner = 0x98, kOwnerActor = 0xD8;
 struct AttackCopy {
     uint8_t status[kAttackStatusSize];
     uintptr_t attacker;
-    int kind;          // 0 hit, 1 interrupt, 2 blown
+    int kind;          // 0 hit, 1 interrupt, 2 blown, 3 the Snatch reached it, 4 a Buster's grab reached it (no damage)
     uint32_t serial;   // counts its hits
     float knock[3];    // the victim's mDamageVec as the message came
 };
@@ -168,6 +171,37 @@ __declspec(naked) void s_blown_message() {
         add esp, 12
         popad
         jmp dword ptr [g_sample + 4 * 50]
+    }
+}
+// Nero's grabs reaching it: uEnemy::grabMessage 0x734EE0 (slot 55) asks, by the attacker's group kind,
+// - 5, the Snatch (the long grab): slot 88 (+0x160; thiscall: the right hand, the attacker's group, the victim's
+//   group; retn 0Ch); uEmSample's (0x72F2A0, grabLongMessage) starts its grabFar state when it may;
+// - 6, the Buster (the short grab), when the player's Buster target is this enemy: slot 87 (+0x15C; thiscall: the
+//   player, the attacker's group, the victim's group); uEmSample's (0x726A00) is a stub returning 0 = not grabbed, so
+//   a Buster only bounces off these classes.
+// Both are recorded (kinds 3 and 4) for the class to act on, then uEmSample's own runs
+__declspec(naked) void s_snatch_message() {
+    __asm {
+        pushad
+        push 3
+        push dword ptr [esp + 0x2C]
+        push ecx
+        call record_hit
+        add esp, 12
+        popad
+        jmp dword ptr [g_sample + 4 * 88]
+    }
+}
+__declspec(naked) void s_buster_message() {
+    __asm {
+        pushad
+        push 4
+        push dword ptr [esp + 0x2C]
+        push ecx
+        call record_hit
+        add esp, 12
+        popad
+        jmp dword ptr [g_sample + 4 * 87]
     }
 }
 
@@ -262,6 +296,8 @@ int add(const Class& cls) {
     entry.table[kSlotHitMessage] = reinterpret_cast<uintptr_t>(&s_hit_message);
     entry.table[kSlotInterruptMessage] = reinterpret_cast<uintptr_t>(&s_interrupt_message);
     entry.table[kSlotBlownMessage] = reinterpret_cast<uintptr_t>(&s_blown_message);
+    entry.table[kSlotSnatchMessage] = reinterpret_cast<uintptr_t>(&s_snatch_message);
+    entry.table[kSlotBusterMessage] = reinterpret_cast<uintptr_t>(&s_buster_message);
     entry.table[kSlotDestructor] = reinterpret_cast<uintptr_t>(&s_destructor);
     spdlog::info("EnemyClasses: enemy class {} registered ({} bytes of its own, {} redirect(s))", cls.name, cls.fields_size,
                  cls.redirects.size());
@@ -340,6 +376,84 @@ bool motion_end(uintptr_t enemy) {
 // the frame its body motion is on: uModel's motion layer 0 (+0x348, what uEmSample::damage keys its push table on)
 constexpr uintptr_t kMotionFrame = 0x348;
 float motion_frame(uintptr_t enemy) { return registered_of(enemy) ? at<float>(enemy, kMotionFrame) : 0.0f; }
+
+// ---- routes: the room's node graph (rRouteNode, e.g. scr\st307\data\st307-ground-00) through uEmSample's own route
+// members. uEmSample::preMain (sub_72F6E0 0x72F6E0) asks sRouteQ for a path from itself to the player whenever its
+// route resource (+0x201C) is set and no request is out (block +8 == -1); the worker fills the block (+0x2020: +0x20 a
+// route was found, +0x24 its node count, +0xC the node he heads for, +0x28.. the node ids). sub_72F390 0x72F390 (eax =
+// the enemy; uEmSample::walkPath runs it every tick) steps along it: the next node's centre goes to +0x20D0, a node
+// within 150 cm counts as reached, and the route is dropped (asked again by preMain) when he strays from it or, every
+// 30 frames, when the way to the goal is blocked. Nothing loads the resource for a class made here: set_route does.
+constexpr uintptr_t kRouteResource = 0x201C, kRouteBlock = 0x2020, kRouteFound = 0x2040, kRouteCount = 0x2044,
+                    kRouteGoal = 0x20D0;
+constexpr uintptr_t kRouteNodeDti = 0xE57A38;        // rRouteNode::DTI
+constexpr uintptr_t kRouteRequestClear = 0x4552A0;   // stdcall (the block): takes its request off sRouteQ, zeroes it
+constexpr uintptr_t kRouteStep = 0x72F390;           // eax = the enemy
+constexpr uintptr_t kResourceManager = 0xE552D0, kResourceCreate = 0x8DF530, kResourceRelease = 0x8DDA00;
+
+bool set_route(uintptr_t enemy, const char* path) {
+    if (!registered_of(enemy)) return false;
+    char room_path[96];
+    if (!path || !*path) {   // the room's ground route
+        const sMediator* mediator = devil4_sdk::get_sMediator();
+        if (!mediator) return false;
+        std::snprintf(room_path, sizeof room_path, "scr\\st%03u\\data\\st%03u-ground-00", mediator->roomID, mediator->roomID);
+        path = room_path;
+    }
+    const uintptr_t block = enemy + kRouteBlock, manager = *reinterpret_cast<const uintptr_t*>(kResourceManager);
+    const uintptr_t old_resource = at<uintptr_t>(enemy, kRouteResource);
+    uintptr_t resource = 0;
+    const uintptr_t release_function = kResourceRelease, create_function = kResourceCreate, dti = kRouteNodeDti;
+    reinterpret_cast<int(__stdcall*)(uintptr_t)>(kRouteRequestClear)(block);
+    if (old_resource) {
+        __asm {
+            pushad
+            mov edi, old_resource
+            mov eax, manager
+            call release_function   // cResource::release: eax = the manager, edi = the resource
+            popad
+        }
+    }
+    __asm {
+        pushad
+        push 1
+        push path
+        push dti
+        mov eax, manager
+        call create_function        // sResource::create: eax = the manager; DTI, path, flags; retn 0Ch
+        mov resource, eax
+        popad
+    }
+    at<uintptr_t>(enemy, kRouteResource) = resource;
+    if (!resource) spdlog::warn("EnemyClasses: no route file {}", path);
+    return resource != 0;
+}
+
+bool path_goal(uintptr_t enemy, float* out3) {
+    if (!out3 || !registered_of(enemy) || !at<uintptr_t>(enemy, kRouteResource)) return false;
+    const uintptr_t function = kRouteStep;
+    __asm {
+        pushad
+        mov eax, enemy
+        call function
+        popad
+    }
+    if (!at<uint32_t>(enemy, kRouteFound) || !at<uint32_t>(enemy, kRouteCount)) return false;
+    for (int axis = 0; axis < 3; ++axis) out3[axis] = at<float>(enemy, kRouteGoal + 4 * axis);
+    return true;
+}
+
+// the ground check of uEmSample::moveEx's uCollisionMgr::checkScr (the collision manager at +0x1710, its
+// mCheckGroundEnable +0x32): off, a held enemy placed every tick goes where it's put (upside down, its shapes met the
+// floor and moveEx's correction held it ~4 m up)
+constexpr uintptr_t kCollisionMgr = 0x1710, kCheckGroundEnable = 0x32;
+int ground_check(uintptr_t enemy, int on) {
+    if (!registered_of(enemy)) return -1;
+    uint8_t& flag = at<uint8_t>(enemy, kCollisionMgr + kCheckGroundEnable);
+    const int was = flag ? 1 : 0;
+    if (on == 0 || on == 1) flag = static_cast<uint8_t>(on);
+    return was;
+}
 
 float yaw(uintptr_t enemy) {
     if (!registered_of(enemy)) return 0.0f;
