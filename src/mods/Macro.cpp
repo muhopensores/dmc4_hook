@@ -4479,7 +4479,7 @@ void clear_player_input_snapshot(uPlayer_old* player) {
     std::fill(std::begin(player->inputRelease), std::end(player->inputRelease), 0);
     player->buttonInputRaw = 0;
     player->stickInputRaw = 0;
-    player->stickDirection = 0.0f;
+    player->lStickDirection = 0.0f;
     player->stickPastThreshold = false;
     player->bufferedJump = 0;
     player->tiltForward = false;

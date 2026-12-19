@@ -1334,7 +1334,7 @@ static bool capture_player(uPlayer_old* player, PlayerState& snap)
     snap.directional_melee_permissions = player->directionalMeleePermissions;
     snap.button_input_raw = player->buttonInputRaw;
     snap.stick_input_raw = player->stickInputRaw;
-    snap.stick_direction = player->stickDirection;
+    snap.stick_direction = player->lStickDirection;
     snap.stick_past_threshold = player->stickPastThreshold;
     snap.buffered_jump = player->bufferedJump;
     snap.tilt_forward = player->tiltForward;
@@ -1447,7 +1447,7 @@ static void apply_player(uPlayer_old* player, const PlayerState& snap)
     player->directionalMeleePermissions = snap.directional_melee_permissions;
     player->buttonInputRaw = snap.button_input_raw;
     player->stickInputRaw = snap.stick_input_raw;
-    player->stickDirection = snap.stick_direction;
+    player->lStickDirection = snap.stick_direction;
     player->stickPastThreshold = snap.stick_past_threshold;
     player->bufferedJump = snap.buffered_jump;
     player->tiltForward = snap.tilt_forward;

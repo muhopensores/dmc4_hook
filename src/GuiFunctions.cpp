@@ -816,6 +816,8 @@ namespace gui {
 
                 pmods->on_draw_ui<AnimationOverlay>(DISPLAY_SYSTEM_A);
 
+                pmods->on_draw_ui<InputDisplay>(DISPLAY_SYSTEM_A);
+
                 ImGui::SeparatorText(_("Camera"));
 
                 pmods->on_draw_ui<CameraSettings>(DISPLAY_SYSTEM_A);
