@@ -3,6 +3,15 @@
 #include "../sdk/BossMoves.hpp"
 #include "MoveTable.hpp"
 #include "sdk/uPlayer.hpp"
+#include "../sdk/Devil4.hpp"
+#include "../sdk/MotionRegistry.hpp"
+#include <cstdio>
+#include <filesystem>
+
+#include "Windows.h"
+#undef WIN32_LEAN_AND_MEAN
+#include <shellapi.h>
+#define WIN32_LEAN_AND_MEAN
 
 #if 1
 bool AerialDrive::mod_enabled = false;
@@ -35,6 +44,71 @@ uintptr_t AerialDrive::jmp_ret8 = NULL;
 uintptr_t AerialDrive::jmp_ret9 = NULL;
     constexpr uintptr_t landing_cancel_call = 0x007AA6A0;
 
+// The spin's motion (2026-12-15): its own LMT through the motion registry, registered only while the mod is on. The old
+// download replaced the whole of Dante's bank 9 (nativePC\motion\pl006\pl006_10.lmt) to put the spin on block 0, which is
+// stock Slash Dimension's motion 0x900: anyone with that file played the spin as Slash Dimension, mod on or off, and
+// desynced online against a player without it. aerial_drive.lmt is that block alone (tracks and events unchanged).
+constexpr const char* kLmtPath = "motion\\pl006\\aerial_drive";   // game path under nativePC, without .lmt
+constexpr int kDriveMotion = 0x23B;            // the stock Drive's motion: the fallback when the spin isn't ready
+constexpr uint32_t kCtnBank = 9, kCtnSlot = 0; // the .ctn script the spin played with as motion 0x900 (Slash Dimension's)
+static motion_registry::Handle g_lmt_set = -1;
+
+static bool lmt_file_exists() {
+    return std::filesystem::exists(std::string(".\\nativePC\\") + kLmtPath + ".lmt");
+}
+
+static void register_lmt(bool enable) {
+    if (enable && g_lmt_set < 0) {
+        motion_registry::SetDesc desc;
+        desc.owner = "AerialDrive";
+        desc.body[motion_registry::DANTE] = kLmtPath;
+        g_lmt_set = motion_registry::add(desc);
+    } else if (!enable && g_lmt_set >= 0) {
+        motion_registry::remove(g_lmt_set);
+        g_lmt_set = -1;
+    }
+}
+
+// The motion the air Drive plays (from the Drive's state function: the Dante's own tick). The spin's word, its .ctn
+// borrowed for that request; the stock Drive motion while the registry hasn't placed the spin (or the file is missing).
+static int __stdcall air_drive_motion(uintptr_t dante) {
+    if (g_lmt_set >= 0 && motion_registry::ready(g_lmt_set, dante)) {
+        const int word = motion_registry::word(g_lmt_set, dante, 0);
+        if (word >= 0) {
+            devil4_sdk::borrow_ctn((void*)dante, kCtnBank, kCtnSlot);
+            return word;
+        }
+    }
+    static bool reported = false;
+    if (!reported) {
+        reported = true;
+        spdlog::warn("AerialDrive: the spin isn't ready ({}), playing the stock Drive motion",
+                     g_lmt_set >= 0 ? motion_registry::describe(g_lmt_set, dante) : std::string("no set registered"));
+    }
+    return kDriveMotion;
+}
+
+// The old download's bank 9 (10 blocks, block 0 the 51-frame spin) still in the game folder.
+static bool g_old_file = false;
+static void look_for_old_file() {
+    g_old_file = false;
+    FILE* file = nullptr;
+    if (fopen_s(&file, ".\\nativePC\\motion\\pl006\\pl006_10.lmt", "rb") != 0 || !file) {
+        return;
+    }
+    uint8_t header[12] = {};
+    uint32_t frames = 0;
+    if (fread(header, 1, sizeof(header), file) == sizeof(header)) {
+        const uint16_t blocks = *reinterpret_cast<uint16_t*>(header + 6);
+        const uint32_t first_block = *reinterpret_cast<uint32_t*>(header + 8);
+        if (blocks == 10 && first_block && fseek(file, (long)first_block + 8, SEEK_SET) == 0 &&
+            fread(&frames, sizeof(frames), 1, file) == 1) {
+            g_old_file = frames == 51;
+        }
+    }
+    fclose(file);
+}
+
 // Drive started in the air: a byte on the Dante (uPlayer padding 0x1498, see sdk/uPlayer.hpp player_mod_bytes), so two
 // Dantes (the player and the boss Dante) keep their own. Every hook below has the Dante in ebp; the projectile one
 // (uPlayerDante vtable slot 0x2FC) in ecx.
@@ -47,6 +121,7 @@ void AerialDrive::toggle(bool enable) {
         install_patch_offset(0x3D0B5D, patch3, "\x90\x90\x90\x90\x90\x90",6);//extendable ground qd
         DriveEntry->atckAs = 3; // air condition
         BackForwardDriveEntry->atckAs = 3;
+        register_lmt(true);
     }
     else {
         // patch1.reset();
@@ -54,6 +129,7 @@ void AerialDrive::toggle(bool enable) {
         patch3.reset();
         DriveEntry->atckAs = 1; // air condition
         BackForwardDriveEntry->atckAs = 1;
+        register_lmt(false);
     }
 }
 //Check
@@ -99,7 +175,12 @@ naked void detour3(void) {
             cmp byte ptr [ebp+0x1498],1
             jne handler
 
-            push 0x900 //custom motion (roulette spin)
+            sub esp, 4 // the pushed motion: the spin's registry word (air_drive_motion)
+            pushad
+            push ebp
+            call air_drive_motion
+            mov [esp+0x20], eax
+            popad
         originalcode:
             jmp [AerialDrive::jmp_ret3]
         handler:
@@ -318,13 +399,26 @@ void AerialDrive::on_gui_frame(int display) {
             toggle(mod_enabled);
         }
         ImGui::SameLine();
-        help_marker(_("Allow Dante to use Drive in the air"));
+        help_marker(_("Allow Dante to use Drive in the air\n"
+                      "Its spin is nativePC\\motion\\pl006\\aerial_drive.lmt (Download Air Drive Files); without it the "
+                      "air Drive plays the ground Drive's motion"));
+        if (mod_enabled && !lmt_file_exists()) {
+            ImGui::TextWrapped(_("aerial_drive.lmt is missing: the air Drive plays the ground Drive's motion."));
+            if (ImGui::Button(_("Download Air Drive Files"))) {
+                ShellExecuteA(NULL, "open", "https://github.com/muhopensores/dmc4_hook/releases", NULL, NULL, SW_SHOWNORMAL);
+            }
+        }
+        if (g_old_file) {
+            ImGui::TextWrapped(_("The old Air Drive file is in the game folder (nativePC\\motion\\pl006\\pl006_10.lmt): it "
+                                 "turns Slash Dimension into the spin even with this off. Remove it; the mod no longer uses it."));
+        }
     }
 }
 
 void AerialDrive::on_config_load(const utility::Config& cfg) {
 	mod_enabled = cfg.get<bool>("aerial_drive").value_or(false);
-	if (mod_enabled) toggle(mod_enabled);
+	look_for_old_file();
+	toggle(mod_enabled);   // also off: a session leaving the host's settings switches it back
 };
 
 void AerialDrive::on_config_save(utility::Config& cfg) {

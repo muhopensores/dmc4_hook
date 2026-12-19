@@ -1,6 +1,7 @@
 #include "DanteJdc.hpp"
 #include "../sdk/PlayerExt.hpp"
 #include "../sdk/BossMoves.hpp"
+#include "../sdk/uCollisionMgr.hpp"
 
 #include "Windows.h"
 #undef WIN32_LEAN_AND_MEAN
@@ -11,6 +12,21 @@
 bool DanteJdc::mod_enabled = false;
 bool DanteJdc::alt_input_enabled = false;
 bool DanteJdc::inertia_enabled  = false;
+bool DanteJdc::hit_stop_enabled = true;
+
+// The cut's own data, used only while the mod is on (2026-12-15). The old files replaced stock ones (Collision\wp002.atk /
+// .col, effect\efl\com\ec002_00v0 / v1), so they changed Slash Dimension for anyone who had them, mod on or off, and two
+// players with different files desynced online. Now:
+//   - the hit (damage, levels, hit stop, the one capsule) is written into each hit group the shell makes (detour14),
+//     from the values the old wp002.atk / wp002.col held: no file, nothing to differ between machines;
+//   - the look is the old ec002_00v0 under its own name: effect list 2 entry 0x8E (the shell's effect, played only by
+//     uPlDanteShl019::setup 0x81F786) points at it while the mod is on and the file is there. The old ec002_00v1 edit
+//     acted only with the mod off (0x8F is stock Slash Dimension's effect at 0x7E183B, which the mod swaps for 0xA2).
+constexpr const char* kEffectFile = ".\\nativePC\\effect\\efl\\com\\ec002_00v0_jdc.efl";
+static char g_effect_path[] = "effect\\efl\\com\\ec002_00v0_jdc";   // the game's path, without the extension
+constexpr uintptr_t kEffectPathTable = 0x00DEB8B8;   // sDevil4Effect's path arrays, one per list (effect_list_table.md)
+constexpr int kEffectList = 2;
+constexpr int kShellEffect = 0x8E;
 
 // Each Dante's Judgement Cut state lives in his DanteExt (sdk/PlayerExt.hpp, its address at [Dante+14DF8h]):
 // the flag and the spawn gate (+0 / +1), the cut's position (+4), and its shell's multi-hit (hits left +14h, next hit's
@@ -43,6 +59,8 @@ uintptr_t DanteJdc::jmp_ret10 = NULL;
     constexpr uintptr_t detour10_call1 = 0x007BA210;
 uintptr_t DanteJdc::jmp_ret11 = NULL;
 uintptr_t DanteJdc::jmp_ret12 = NULL;
+uintptr_t DanteJdc::jmp_ret14 = NULL;
+    constexpr uintptr_t detour14_life = 0x00C0ECF4;   // the original instruction's operand (the group's life, -1)
 uintptr_t DanteJdc::jmp_ret13 = NULL;
     constexpr uintptr_t detour13_jmp = 0x007E191A;
     constexpr uintptr_t detour13_call1 = 0x00821450;
@@ -51,14 +69,38 @@ uintptr_t DanteJdc::jmp_ret13 = NULL;
     constexpr uintptr_t fld_addr = 0x00B9A238;
     float sheatheFrame = 91.0f;
 
+static bool fileExists = false;   // the cut's effect file
+
+#include <filesystem>
+static void SeeIfFileExists() {
+    fileExists = std::filesystem::exists(kEffectFile);
+}
+
+// Files the old Judgement Cut download put under stock names (another mod may ship them too): they change Slash
+// Dimension whether this mod is on or not.
+static bool g_old_files = false;
+static void look_for_old_files() {
+    g_old_files = std::filesystem::exists(".\\nativePC\\Collision\\wp002.atk") ||
+                  std::filesystem::exists(".\\nativePC\\effect\\efl\\com\\ec002_00v0.efl");
+}
+
 void DanteJdc::toggle(bool enable) {
     if (enable) {
         install_patch_offset(0x3E15D1, patch1, "\x90\x90\x90\x90\x90\x90", 6);
         install_patch_offset(0x3E18A7, patch2, "\xBA\x92\x00\x00\x00", 5);
+        SeeIfFileExists();
+        const uintptr_t list = *reinterpret_cast<const uintptr_t*>(kEffectPathTable + 4 * kEffectList);
+        if (fileExists && list) {
+            const char* path = g_effect_path;
+            install_patch_absolute(list + 4 * kShellEffect, patch_effect, reinterpret_cast<const char*>(&path), 4);
+        } else {
+            patch_effect.reset();
+        }
     }
     else {
         patch1.reset();
         patch2.reset();
+        patch_effect.reset();
     }
 }
 
@@ -205,6 +247,54 @@ static void __stdcall jdc_despawn_state(uintptr_t shell) {
 static bool __stdcall jdc_shake(uintptr_t shell) {
     player_ext::DanteExt* e = shell_ext(shell);
     return !e || e->jdc_hits_left == 1;
+}
+
+// The cut's hit, from the old wp002.atk entry "kuukan" and wp002.col (one capsule of radius 300 from the shell to 150 cm
+// ahead, where stock has 9 tall capsules of radius 150 over a wide area). setCollision_1 copied the stock entry into the
+// group (+0xA4) and made its collisions on the stock shapes; the group keeps its own copy, so only this group changes.
+static kCollPrim g_cut_capsule = [] {
+    kCollPrim prim{};
+    prim.mType = PRIM_TYPE_CAPSULE;
+    prim.mBone0 = -1;
+    prim.mBone1 = -1;
+    prim.mRadius = 300.0f;
+    prim.mPos1.z = 150.0f;   // mPos0 stays at the shell
+    prim.mDummy = -1;
+    return prim;
+}();
+
+static void __stdcall jdc_hit_group(cCollisionGroup* group) {
+    kAttackStatus& status = group->mAttackStatus;
+    status.mDamageValue = 25.0f;
+    status.mAttackLvI = 2;
+    status.mAttackLvB = 0;
+    status.mHitStopTimer = DanteJdc::hit_stop_enabled ? 40 : 1;   // the download's "no hit stop" copy had 1
+    status.mDamageTypeB = 4;
+    status.mHitmarkAngle = 31;
+    status.mStylishPoint = 50.0f;
+    status.mDTAdd = 50.0f;
+    for (int index = 0; index < group->mNum; ++index) {
+        if (group->mppCollision && group->mppCollision[index]) {
+            group->mppCollision[index]->mpCollPrim = &g_cut_capsule;
+        }
+    }
+}
+
+// Each hit group the shell makes (uPlDanteShl019::update 0x81F901, eax = the group, past its null check)
+naked void detour14(void) {
+    _asm {
+            cmp byte ptr [DanteJdc::mod_enabled], 0
+            je originalcode
+
+            pushad
+            push eax
+            call jdc_hit_group
+            popad
+        originalcode:
+            mov ecx, [detour14_life]
+            movss xmm0, [ecx] // movss xmm0, ds:flt_C0ECF4 (ecx is set again right after)
+            jmp dword ptr [DanteJdc::jmp_ret14]
+    }
 }
 
 // Reduce JDC hitbox delay
@@ -531,34 +621,39 @@ std::optional<std::string> DanteJdc::on_initialize() {
         spdlog::error("Failed to init DanteJdc mod13\n");
         return "Failed to init DanteJdc mod13";
     }
+    if (!install_hook_offset(0x41F901, hook14, &detour14, &jmp_ret14, 8)) { // the cut's hit values
+        spdlog::error("Failed to init DanteJdc mod14\n");
+        return "Failed to init DanteJdc mod14";
+    }
     return Mod::on_initialize();
-}
-
-static bool fileExists = false;
-
-/*static void SeeIfFileExists() {
-    FILE* file = nullptr;
-    errno_t errorCheck = fopen_s(&file, ".\\nativePC\\Collision\\wp002.col", "r");
-    if (errorCheck == 0 && file != nullptr) {
-        fileExists = true;
-        fclose(file);
-    } else {
-        fileExists = false;
-        DanteJdc::mod_enabled = false;
-    }
-}*/
-
-#include <filesystem>
-static void SeeIfFileExists() {
-    fileExists = std::filesystem::exists(".\\nativePC\\Collision\\wp002.col");
-    if (!fileExists) {
-        DanteJdc::mod_enabled = false;
-    }
 }
 
 void DanteJdc::on_gui_frame(int display) {
     if (display == DISPLAY_DANTE_A) {
         ImGui::BeginGroup();
+        if (ImGui::Checkbox(_("Judgement Cut"), &mod_enabled))
+            toggle(mod_enabled);
+        ImGui::SameLine();
+        help_marker(_("Activate judgement cut when performing Yamato aerial rave with lock-on."
+                      "Perform normal inertia-less Yamato rave on lock-off\n"
+                      "The cut's look needs its effect file (Download Judgement Cut Files) and \"HDD File Priority\" at the top "
+                      "of the Debug page; without it the cut plays with Slash Dimension's effect"));
+        if (mod_enabled) {
+            ImGui::Indent(lineIndent);
+            ImGui::Checkbox(_("Lock-on + back input"), &alt_input_enabled);
+            ImGui::SameLine();
+            help_marker(_("Bind jdc activation to lock-on + back"));
+            ImGui::Checkbox(_("Inertia enable"), &DanteJdc::inertia_enabled);
+            ImGui::Checkbox(_("Hit stop"), &DanteJdc::hit_stop_enabled);
+            ImGui::SameLine();
+            help_marker(_("Each hit of the cut freezes the target for a moment. Off: barely at all"));
+            ImGui::Unindent(lineIndent);
+        }
+        if (g_old_files) {
+            ImGui::TextWrapped(_("Old Judgement Cut files found (nativePC\\Collision\\wp002.atk / .col, "
+                                 "effect\\efl\\com\\ec002_00v0 / v1): they change Slash Dimension even with this off. "
+                                 "Remove them; the cut no longer uses them."));
+        }
         if (!fileExists) {
             if (ImGui::Button(_("Download Judgement Cut Files"))) {
                 ShellExecuteA(NULL, "open", "https://github.com/muhopensores/dmc4_hook/releases", NULL, NULL, SW_SHOWNORMAL);
@@ -569,22 +664,7 @@ void DanteJdc::on_gui_frame(int display) {
                           "dmc4_hook release\n"
                           "Once you've downloadeded and installed these files (I recommend using Fluffy Mod Manager), "
                           "restart the game and tick \"HDD File Priority\" in the Debug tab before you load into a stage\n"
-                          "This mod gives Dante Judgement Cut"));
-        } else {
-            if (ImGui::Checkbox(_("Judgement Cut"), &mod_enabled))
-                toggle(mod_enabled);
-            ImGui::SameLine();
-            help_marker(_("Activate judgement cut when performing Yamato aerial rave with lock-on."
-                          "Perform normal inertia-less Yamato rave on lock-off\n"
-                          "Requires \"HDD File Priority\" at the top of the Debug page"));
-            if (mod_enabled) {
-                ImGui::Indent(lineIndent);
-                ImGui::Checkbox(_("Lock-on + back input"), &alt_input_enabled);
-                ImGui::SameLine();
-                help_marker(_("Bind jdc activation to lock-on + back"));
-                ImGui::Checkbox(_("Inertia enable"), &DanteJdc::inertia_enabled);
-                ImGui::Unindent(lineIndent);
-            }
+                          "This mod gives Dante Judgement Cut; this file is its look (effect\\efl\\com\\ec002_00v0_jdc)"));
         }
         ImGui::EndGroup();
     }
@@ -592,15 +672,18 @@ void DanteJdc::on_gui_frame(int display) {
 
 void DanteJdc::on_config_load(const utility::Config& cfg) {
     mod_enabled = cfg.get<bool>("dante_jdc").value_or(false);
-    SeeIfFileExists();
-    if (mod_enabled) toggle(mod_enabled);
+    SeeIfFileExists();     // the look only: the cut runs without its effect file (same hits on every machine)
+    look_for_old_files();
+    toggle(mod_enabled);   // also off: a session leaving the host's settings switches it back
     alt_input_enabled = cfg.get<bool>("jdc_alt_input").value_or(true);
     DanteJdc::inertia_enabled = cfg.get<bool>("jdc_inertia").value_or(true);
+    DanteJdc::hit_stop_enabled = cfg.get<bool>("jdc_hit_stop").value_or(true);
 }
 
 void DanteJdc::on_config_save(utility::Config& cfg) {
     cfg.set<bool>("dante_jdc", mod_enabled);
     cfg.set<bool>("jdc_alt_input", alt_input_enabled);
     cfg.set<bool>("jdc_inertia", DanteJdc::inertia_enabled);
+    cfg.set<bool>("jdc_hit_stop", DanteJdc::hit_stop_enabled);
 }
 #endif

@@ -9,6 +9,7 @@ public:
     static bool mod_enabled;
     static bool alt_input_enabled;
     static bool inertia_enabled;
+    static bool hit_stop_enabled;
     static uintptr_t jmp_ret1;
     static uintptr_t jmp_ret2;
     static uintptr_t jmp_ret4;
@@ -21,6 +22,7 @@ public:
     static uintptr_t jmp_ret11;
     static uintptr_t jmp_ret12;
     static uintptr_t jmp_ret13;
+    static uintptr_t jmp_ret14;
 
     void toggle(bool enable);
 
@@ -36,7 +38,7 @@ public:
     void on_gui_frame(int display) override;
 
 private:
-    std::unique_ptr<Patch> patch1, patch2;
+    std::unique_ptr<Patch> patch1, patch2, patch_effect;
     std::unique_ptr<FunctionHook> hook1, hook2, hook4, hook5, hook6,
-                                  hook7, hook8, hook9, hook10, hook11, hook12, hook13, hook_ext_setup, hook_ext_dtor;
+                                  hook7, hook8, hook9, hook10, hook11, hook12, hook13, hook14, hook_ext_setup, hook_ext_dtor;
 };
