@@ -142,6 +142,7 @@ Mods::Mods() {
     ADD_MOD(AerialDrive); // after backforwardquickdrive
     ADD_MOD(PinTrick);
     ADD_MOD(LMTSlotFix);
+    ADD_MOD(VibrationFix);
     ADD_MOD(PinProperties);
     ADD_MOD(LuciAirThrow);
     // ADD_MOD(uPlayerParamsEdit);

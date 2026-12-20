@@ -88,6 +88,27 @@ inline glm::vec3 vec_of(const float* f) { return glm::vec3(f[0], f[1], f[2]); }
 // the mouse (and its buttons) belong to the player with the keyboard; mouse_here: this machine's mouse moves this
 // player's camera (online: this machine's player)
 inline bool mouse_of(uintptr_t pl) { return use_mouse && player_info::has_keyboard(pl); }
+
+// A plugin's move asking for the shoulder camera (tps::request_view, API 44 aim_view: NG3 Ryu's bow, 2026-12-19): the
+// player aims while a request is younger than kRequestMs (renewed every tick of the move), whether the mod is on or not,
+// with the shoulder camera, its turn and the crosshair point only: no gun pose, gun button, charge, virtual lock-on,
+// facing hold or spine twist (free_aim is false for him; the move turns him itself)
+constexpr ULONGLONG kRequestMs = 100;
+struct ViewRequest { uintptr_t player = 0; ULONGLONG at = 0; };
+ViewRequest g_view_requests[4];
+bool requested(uintptr_t pl) {
+    if (!pl) return false;
+    const ULONGLONG now = GetTickCount64();
+    for (const ViewRequest& request : g_view_requests)
+        if (request.player == pl && now - request.at < kRequestMs) return true;
+    return false;
+}
+bool any_requested() {
+    const ULONGLONG now = GetTickCount64();
+    for (const ViewRequest& request : g_view_requests)
+        if (request.player && now - request.at < kRequestMs) return true;
+    return false;
+}
 inline bool mouse_here(uintptr_t pl) { return use_mouse && net_input::devices(pl); }
 
 // Strafe speed: the pose walk is the game's slow lock-on walk. Its velocity (mVel +0xEC0 x / +0xEC8 z) is scaled in the
@@ -168,7 +189,7 @@ int test_aim_phase(uintptr_t pl) {   // 0 not aiming, 1 aiming, 2 aiming and fir
 
 // the mouse counts with the game in front, unpaused and the dmc4_hook menu closed
 bool aim_allowed() {
-    if (!mod_enabled || devil4_sdk::is_paused() || g_framework->m_draw_ui) return false;
+    if ((!mod_enabled && !any_requested()) || devil4_sdk::is_paused() || g_framework->m_draw_ui) return false;
     return test_aim().every > 0 || GetForegroundWindow() == g_framework->get_window_handle();
 }
 
@@ -189,8 +210,12 @@ inline float wrap_pi(float a) { while (a > kPi) a -= 2.0f * kPi; while (a < -kPi
 // toggle = each press flips it (kept through a pause / the menu)
 bool aim_button(uintptr_t pl, uint8_t& toggled, uint8_t& button_last) {
     const bool allowed = aim_allowed();
-    const bool down = allowed && (test_aim_phase(pl) != 0 || (mouse_here(pl) && (GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0) ||
-                                  (use_pad && pad_combo_held(pl)));
+    if (requested(pl)) {                        // a plugin's move holds the aim (no toggle)
+        button_last = allowed;
+        return allowed;
+    }
+    const bool down = allowed && (mod_enabled && (test_aim_phase(pl) != 0 || (mouse_here(pl) && (GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0) ||
+                                                  (use_pad && pad_combo_held(pl))));
     const bool pressed = down && !button_last;
     button_last = down;
     if (!toggle_aim) return down;
@@ -246,7 +271,10 @@ void turn_aim(uintptr_t pl, float& yaw, float& pitch, bool read) {
             const float m = clampf((len - pad_deadzone) / (kStickMax - pad_deadzone), 0.0f, 1.0f) * pad_speed_deg * kPi / 180.0f;
             const float h = at<int16_t>(pl, kStickRX) / len, v = -at<int16_t>(pl, kStickRY) / len;   // right +, up +
             pad_yaw   = (pad_invert_x ? h : -h) * m;   // right lowers the game's yaw
-            pad_pitch = (pad_invert_y ? -v : v) * m;
+            // a plugin's aim (the bow) has the controller's Y the other way round (the user, 2026-12-19: "invert Y axis
+            // for controller aim")
+            const bool invert_pitch = pad_invert_y != requested(pl);
+            pad_pitch = (invert_pitch ? -v : v) * m;
         }
     }
     yaw   += (invert_x ? dx : -dx) * sensitivity + pad_yaw;   // the game's yaw grows to the left on screen
@@ -347,7 +375,7 @@ void release(uintptr_t pl, TpsAim& s) {         // letting go: no fake left behi
 constexpr uint32_t BTN_LOCKON = 0x10;
 // (TpsAim::virtual_bit: the lock-on bit in his mBtnOn is ours this tick, the virtual lock-on below)
 bool free_aim(uintptr_t pl, const TpsAim* s) {
-    return s && sim_of(pl, *s).aiming && (!(at<uint32_t>(pl, pl::mBtnOn) & BTN_LOCKON) || s->virtual_bit);
+    return s && !requested(pl) && sim_of(pl, *s).aiming && (!(at<uint32_t>(pl, pl::mBtnOn) & BTN_LOCKON) || s->virtual_bit);
 }
 
 // The virtual lock-on: while free-aiming, the moves see the lock-on button held, with the crosshair point as the target
@@ -492,7 +520,7 @@ void precheck_tick(uintptr_t pl) {
     }
     take_recorded_aim(pl, s);                   // online: his aim from his input
     const Sim a = sim_of(pl, s);
-    if (!a.aiming) { release(pl, s); s.lmb_last = 0; s.charge = 0.0f; return; }
+    if (!a.aiming || requested(pl)) { release(pl, s); s.lmb_last = 0; s.charge = 0.0f; return; }   // a plugin's: camera only
     live_stick(pl, a);
     if (free_aim(pl, sp)) hand_target(pl, s, a);
     else release(pl, s);
@@ -544,6 +572,7 @@ void post_action_tick(uintptr_t pl) {
         at<uint32_t>(pl, pl::mBtnOn) &= ~BTN_LOCKON;   // updateLockOn see the button as it is
         s.virtual_bit = 0;
     }
+    if (requested(pl)) { scale_walk(pl, s, false); return; }   // a plugin's move: it turns him itself
     const Sim a = sim_of(pl, s);
     scale_walk(pl, s, a.aiming && pose_walk(pl));   // the strafe speed (also off again once not aiming / not walking)
     if (!a.aiming) return;
@@ -671,7 +700,7 @@ static uintptr_t s_lent_cam = 0;
 static uint8_t   s_lent_fields[0x30];          // +0x30 .. +0x5F: position, up, target
 static float     s_lent_roll = 0.0f;
 bool __stdcall aim_camera(uintptr_t cam) {         // true = fields lent, give them back on return
-    if (!mod_enabled || !cam || cam != viewport0_camera() || *(uintptr_t*)cam == kCameraCtrlVtbl) return false;
+    if ((!mod_enabled && !any_requested()) || !cam || cam != viewport0_camera() || *(uintptr_t*)cam == kCameraCtrlVtbl) return false;
     uint8_t saved[0x30];
     std::memcpy(saved, (void*)(cam + kCamPos), sizeof saved);
     const float roll = at<float>(cam, kCamRoll);
@@ -700,11 +729,11 @@ void __stdcall give_back_camera() {
 // the gameplay controllers' Main, then the shoulder camera over their output
 void __fastcall camera_player(uintptr_t ctl, uintptr_t) {
     ((void(__thiscall*)(uintptr_t))kCamMain)(ctl);
-    if (mod_enabled) aim_apply(ctl, kCtlPos, kCtlTarget, kCtlUp);
+    if (mod_enabled || any_requested()) aim_apply(ctl, kCtlPos, kCtlTarget, kCtlUp);
 }
 void __fastcall camera_rail(uintptr_t ctl, uintptr_t) {
     ((void(__thiscall*)(uintptr_t))kRailMain)(ctl);
-    if (mod_enabled) aim_apply(ctl, kCtlPos, kCtlTarget, kCtlUp);
+    if (mod_enabled || any_requested()) aim_apply(ctl, kCtlPos, kCtlTarget, kCtlUp);
 }
 
 // uDevilCamera::sync 0x52EAC0 (this@ecx, no stack arguments, plain ret): the shoulder camera first. When aim_camera lent
@@ -922,9 +951,30 @@ std::optional<std::string> ThirdPersonAim::on_initialize() {
     return Mod::on_initialize();
 }
 
+// API 44 aim_view: the request (renewed every tick of the move) and the crosshair point once the camera aims
+void tps::request_view(uintptr_t pl) {
+    if (!pl) return;
+    const ULONGLONG now = GetTickCount64();
+    ViewRequest* slot = nullptr;
+    for (ViewRequest& request : g_view_requests)
+        if (request.player == pl) { slot = &request; break; }
+    if (!slot)
+        for (ViewRequest& request : g_view_requests)
+            if (!request.player || now - request.at >= kRequestMs) { slot = &request; break; }
+    if (!slot) return;
+    slot->player = pl;
+    slot->at = now;
+}
+bool tps::view_point(uintptr_t pl, float out[3]) {
+    const TpsAim* s = aim_of(pl);
+    if (!s || !requested(pl) || !aiming(s)) return false;
+    out[0] = s->aim[0]; out[1] = s->aim[1]; out[2] = s->aim[2];
+    return true;
+}
+
 void ThirdPersonAim::on_frame(fmilliseconds& dt) {
     ++g_frame;
-    if (!mod_enabled || !crosshair) return;
+    if ((!mod_enabled && !any_requested()) || !crosshair) return;
     // each aiming player's crosshair in the middle of his view (the whole screen without a split; a view in
     // ViewportWindow's window, or none on screen, gets none)
     const ImVec2 size = ImGui::GetIO().DisplaySize;

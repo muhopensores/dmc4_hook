@@ -328,6 +328,8 @@ set(MODS_SRC
   mods/PinTrick.cpp
   mods/LMTSlotFix.hpp
   mods/LMTSlotFix.cpp
+  mods/VibrationFix.hpp
+  mods/VibrationFix.cpp
   mods/MoveTable.hpp
   mods/MoveTable.cpp
   mods/WallRun.hpp

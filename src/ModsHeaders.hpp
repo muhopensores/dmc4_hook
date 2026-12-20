@@ -113,6 +113,7 @@
 #include "mods/AerialDrive.hpp"
 #include "mods/PinTrick.hpp"
 #include "mods/LMTSlotFix.hpp"
+#include "mods/VibrationFix.hpp"
 #include "mods/MoveTable.hpp"
 #include "mods/PinProperties.hpp"
 #include "mods/LuciAirThrow.hpp"

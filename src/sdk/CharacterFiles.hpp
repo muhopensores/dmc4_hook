@@ -96,13 +96,22 @@ struct Files {
     // <buttons unused="8 9 10 11">: the binding slots (pad and keyboard index, sdk/Bindings) the character has no use
     // for, cleared in the defaults it takes from its base's set (SE Vergil: the style switches)
     std::vector<int> buttons_unused;
+    // <buttons><slot index= label=/>: a stock row of the key-config pages renamed for the character (the same slot numbers
+    // as unused=), drawn as text instead of the game's label art (Ryu: Melee = "Light Attack", Devil Trigger = "Guard")
+    struct SlotLabel {
+        int slot = -1;
+        std::string label;
+    };
+    std::vector<SlotLabel> button_labels;
     // <buttons><action id= label= pad= key= with=/>: the character's own actions, bindable like the game's (sdk/Bindings
     // R2): pad = a pad button mask (sSave mActBtn's bits), key = a Windows key code or one character ("1"), with = the
     // game actions that must be held too (melee gun jump taunt lockon target dt change_melee change_gun style grab,
-    // joined by +), so a chord follows those actions' own bindings
+    // joined by +), so a chord follows those actions' own bindings; bind="false" = fixed on its defaults and left off the
+    // key-config pages (Ryu's bow aim view on R3, shared with change target)
     struct ButtonAction {
         std::string id, label, with;
         uint32_t pad = 0, key = 0;
+        bool bindable = true;
     };
     std::vector<ButtonAction> button_actions;
     // <cockpit hide="hp dt style pandora guard weapons goldorb"><unit layout= anm= texture=/>...</cockpit>: the character's

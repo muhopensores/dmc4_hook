@@ -3,8 +3,11 @@
 //
 // Nero's and Dante's pages are the game's own code. A page of another registered character (SE Vergil) is built as its
 // base's screen with a row table of ours: the base's rows without the slots its character file marks unused, then its
-// actions (sdk/Bindings R2), as many as the screen holds (keyboard 25 rows, pad 15). Our frame table in the screen's
-// +0x6C marks such a page. Its rows are read from / written to sdk/Bindings (the character's own set, saved to
+// actions (sdk/Bindings R2). Our frame table in the screen's +0x6C marks such a page. A page longer than the screen's
+// arrays (keyboard 25 rows, pad 15) scrolls through them as a window: the page keeps every row's value, the screen holds
+// rows [base, base + window), re-centred on the visible rows before each moveCursor (whose one-row scroll then always
+// has room), and the scroll bar is set from the whole page. A stock row the character file renames (<slot index
+// label>) is drawn as text like an action row. Its rows are read from / written to sdk/Bindings (the character's own set, saved to
 // dmc4_hook_bindings.ini), with our duplicate rule, Default and capture (chords for actions: a button pressed while
 // buttons of the page's game actions are held binds "those actions + it"; a modifier pressed alone binds itself on its
 // release); its action rows are labelled in the label font, and the character row reads its name. The hub's character
@@ -21,6 +24,7 @@
 #include <spdlog/spdlog.h>
 #include <cstring>
 #include <memory>
+#include <string>
 #include <vector>
 
 #undef naked
@@ -73,12 +77,16 @@ struct Row {
     int frame;    // label frame (kActionFrame for an action)
     int slot;     // stock: the binding slot; action: its index
     bool action;
+    std::string label;   // a stock row the character file renames (else the game's art); actions: unused
 };
 struct Page {
     int character = -1;
     std::vector<Row> rows;
-    std::vector<uint32_t> with;   // per row (actions): the held game actions
-    int frames[25] = {};
+    std::vector<uint32_t> with;     // per row (actions): the held game actions
+    std::vector<uint32_t> values;   // per row: its binding (pad mask / VK code); the screen holds a window of them
+    int base = 0;                   // the page row in the screen's array slot 0
+    int window = 0;                 // rows in the screen's arrays (its count): at most its capacity
+    int frames[25] = {};            // the window's label frames (the marker in +0x6C)
 };
 Page g_key_page, g_pad_page;   // our pages (one screen of each kind at a time); frames = the marker in +0x6C
 int g_page = player_types::kNero;   // the page the hub opens next / shows
@@ -89,6 +97,8 @@ Page* page_of(uintptr_t screen, bool keys) {
     Page& p = keys ? g_key_page : g_pad_page;
     return screen && at<int*>(screen, kFrameTbl) == p.frames ? &p : nullptr;
 }
+
+const Screen& screen_kind(bool keys) { return keys ? kKey : kPadScreen; }
 
 void build(Page& p, int character, bool keys) {
     p = Page{};
@@ -104,22 +114,21 @@ void build(Page& p, int character, bool keys) {
         const int slot = keys ? key_slot(frames[i]) : pad_slot(frames[i]);
         bool unused = false;
         for (const int u : f.buttons_unused) unused = unused || u == slot;
-        if (!unused) p.rows.push_back({frames[i], slot, false});
+        if (unused) continue;
+        std::string label;
+        for (const character_files::Files::SlotLabel& l : f.button_labels)
+            if (l.slot == slot) label = l.label;
+        p.rows.push_back({frames[i], slot, false, label});
     }
     const int actions = bindings::action_count(character);
-    for (int i = 0; i < actions; ++i) {
-        if ((int)p.rows.size() >= capacity) {
-            spdlog::warn("KeyConfig: {}'s {} page is full; action {} left off", player_types::name(character),
-                         keys ? "keyboard" : "pad", bindings::action(character, i)->id);
-            continue;
-        }
-        p.rows.push_back({kActionFrame, i, true});
-    }
+    for (int i = 0; i < actions; ++i)
+        if (bindings::action(character, i)->bindable) p.rows.push_back({kActionFrame, i, true, {}});
     p.with.assign(p.rows.size(), 0);
-    for (size_t r = 0; r < p.rows.size(); ++r) {
-        p.frames[r] = p.rows[r].frame;
+    p.values.assign(p.rows.size(), 0);
+    for (size_t r = 0; r < p.rows.size(); ++r)
         if (p.rows[r].action) p.with[r] = bindings::action(character, p.rows[r].slot)->with;
-    }
+    p.window = (int)p.rows.size() < capacity ? (int)p.rows.size() : capacity;
+    for (int i = 0; i < p.window; ++i) p.frames[i] = p.rows[i].frame;
 }
 
 uint32_t key_glyph(uint32_t vk) {   // getKeyFontId 0x793DB0: ecx = VK -> eax (clobbers edx)
@@ -144,13 +153,29 @@ uint32_t pad_glyph(uint32_t mask) {   // getButtonSprId 0x796350: ecx = mask -> 
     return r;
 }
 
+// ---- the window: the screen's arrays <-> the page's rows ----
+uint32_t glyph_of(bool keys, uint32_t v) { return keys ? key_glyph(v) : pad_glyph(v); }
+void pull(Page& p, uintptr_t screen, bool keys) {   // the screen's values (the game's capture writes them) into the page
+    const Screen& s = screen_kind(keys);
+    for (int i = 0; i < p.window; ++i) p.values[p.base + i] = at<uint32_t>(screen, s.values + 4 * i);
+}
+void push(Page& p, uintptr_t screen, bool keys) {   // the page's rows from base into the screen's arrays
+    const Screen& s = screen_kind(keys);
+    for (int i = 0; i < p.window; ++i) {
+        const uint32_t v = p.values[p.base + i];
+        at<uint32_t>(screen, s.values + 4 * i) = v;
+        at<uint32_t>(screen, s.glyphs + 4 * i) = glyph_of(keys, v);
+        p.frames[i] = p.rows[p.base + i].frame;
+    }
+}
+
 // ---- ctor: the row table and count of our page ----
 void __stdcall after_ctor(uintptr_t screen, int keys) {
     if (!own_page(g_page)) return;
     Page& p = keys ? g_key_page : g_pad_page;
     build(p, g_page, keys != 0);
     const Screen& s = keys ? kKey : kPadScreen;
-    at<uint32_t>(screen, s.count) = (uint32_t)p.rows.size();
+    at<uint32_t>(screen, s.count) = (uint32_t)p.window;
     at<int*>(screen, kFrameTbl) = p.frames;
     for (int i = 0; i < s.capacity; ++i) at<int32_t>(screen, s.values + 4 * i) = -1;
 }
@@ -185,7 +210,6 @@ naked void ctor_pad() {
 bool __stdcall fill(uintptr_t screen, int keys) {
     Page* p = page_of(screen, keys != 0);
     if (!p) return false;
-    const Screen& s = keys ? kKey : kPadScreen;
     const bindings::Set* set = bindings::of_character(p->character);
     for (size_t r = 0; r < p->rows.size(); ++r) {
         const Row& row = p->rows[r];
@@ -197,9 +221,9 @@ bool __stdcall fill(uintptr_t screen, int keys) {
         } else if (set) {
             v = keys ? set->keys[row.slot] : set->pad[row.slot];
         }
-        at<uint32_t>(screen, s.values + 4 * r) = v;
-        at<uint32_t>(screen, s.glyphs + 4 * r) = keys ? key_glyph(v) : pad_glyph(v);
+        p->values[r] = v;
     }
+    push(*p, screen, keys != 0);
     return true;
 }
 uintptr_t g_setup_key_nero = 0x7936C0, g_setup_key_dante = 0x7939D0, g_setup_pad_nero = 0x795F00,
@@ -259,11 +283,11 @@ WriteFn g_write_key = nullptr, g_write_pad = nullptr;
 bool write(uintptr_t screen, bool keys) {
     Page* p = page_of(screen, keys);
     if (!p) return false;
-    const Screen& s = keys ? kKey : kPadScreen;
+    pull(*p, screen, keys);
     bindings::Set* set = bindings::of_character(p->character);
     for (size_t r = 0; r < p->rows.size(); ++r) {
         const Row& row = p->rows[r];
-        const uint32_t v = at<uint32_t>(screen, s.values + 4 * r);
+        const uint32_t v = p->values[r];
         if (row.action) {
             const bindings::Action* a = bindings::action(p->character, row.slot);
             if (a) bindings::set_action(p->character, row.slot, keys ? a->pad : v, keys ? v : a->key, p->with[r]);
@@ -284,15 +308,15 @@ void __stdcall write_pad(uintptr_t screen) {
 // ---- duplicates (checkButtonConflict, ecx = this -> al) ----
 using ConflictFn = bool(__fastcall*)(uintptr_t, void*);
 ConflictFn g_conflict_key = nullptr, g_conflict_pad = nullptr;
-bool conflict(const Page& p, uintptr_t screen, bool keys) {
-    const Screen& s = keys ? kKey : kPadScreen;
+bool conflict(Page& p, uintptr_t screen, bool keys) {
+    pull(p, screen, keys);
     // two rows clash when they'd fire together: equal values, both plain or both the same chord (a chord on a game
     // action's button is meant to share it); unbound rows never clash
     for (size_t i = 0; i < p.rows.size(); ++i) {
-        const uint32_t a = at<uint32_t>(screen, s.values + 4 * i);
+        const uint32_t a = p.values[i];
         if (!a) continue;
         for (size_t j = i + 1; j < p.rows.size(); ++j) {
-            if (at<uint32_t>(screen, s.values + 4 * j) != a) continue;
+            if (p.values[j] != a) continue;
             const uint32_t wa = p.rows[i].action ? p.with[i] : 0, wb = p.rows[j].action ? p.with[j] : 0;
             if (wa == wb) return true;
         }
@@ -300,11 +324,11 @@ bool conflict(const Page& p, uintptr_t screen, bool keys) {
     return false;
 }
 bool __fastcall conflict_key(uintptr_t screen, void*) {
-    const Page* p = page_of(screen, true);
+    Page* p = page_of(screen, true);
     return p ? conflict(*p, screen, true) : g_conflict_key(screen, nullptr);
 }
 bool __fastcall conflict_pad(uintptr_t screen, void*) {
-    const Page* p = page_of(screen, false);
+    Page* p = page_of(screen, false);
     return p ? conflict(*p, screen, false) : g_conflict_pad(screen, nullptr);
 }
 
@@ -385,33 +409,35 @@ struct Capture {
 Capture g_capture;
 
 // the page's game-action rows: value -> interface bit (a held one makes a chord)
-uint32_t held_with(const Page& p, uintptr_t screen, bool keys, const uint32_t* on, uint32_t pad_on, uint32_t except) {
-    const Screen& s = keys ? kKey : kPadScreen;
+uint32_t held_with(const Page& p, uintptr_t, bool keys, const uint32_t* on, uint32_t pad_on, uint32_t except) {
     uint32_t with = 0;
     for (size_t r = 0; r < p.rows.size(); ++r) {
         if (p.rows[r].action) continue;
         const uint32_t bit = keys ? key_slot_bit(p.rows[r].slot) : pad_slot_bit(p.rows[r].slot);
-        const uint32_t v = at<uint32_t>(screen, s.values + 4 * r);
+        const uint32_t v = p.values[r];
         if (!bit || !v || v == except) continue;
         const bool down = keys ? (v < 256 && ((on[v >> 5] >> (v & 31)) & 1)) : (pad_on & v) == v;
         if (down) with |= bit;
     }
     return with;
 }
-bool is_modifier(const Page& p, uintptr_t screen, bool keys, uint32_t v) {
-    const Screen& s = keys ? kKey : kPadScreen;
+bool is_modifier(const Page& p, uintptr_t, bool keys, uint32_t v) {
     for (size_t r = 0; r < p.rows.size(); ++r) {
         if (p.rows[r].action) continue;
         const uint32_t bit = keys ? key_slot_bit(p.rows[r].slot) : pad_slot_bit(p.rows[r].slot);
-        if (bit && at<uint32_t>(screen, s.values + 4 * r) == v) return true;
+        if (bit && p.values[r] == v) return true;
     }
     return false;
 }
 
-void commit(Page& p, uintptr_t screen, bool keys, int row, uint32_t v, uint32_t with) {
+void commit(Page& p, uintptr_t screen, bool keys, int row, uint32_t v, uint32_t with) {   // row: the page's
     const Screen& s = keys ? kKey : kPadScreen;
-    at<uint32_t>(screen, s.values + 4 * row) = v;
-    at<uint32_t>(screen, s.glyphs + 4 * row) = keys ? key_glyph(v) : pad_glyph(v);
+    const int slot = row - p.base;   // its place in the screen's arrays
+    if (slot >= 0 && slot < p.window) {
+        at<uint32_t>(screen, s.values + 4 * slot) = v;
+        at<uint32_t>(screen, s.glyphs + 4 * slot) = keys ? key_glyph(v) : pad_glyph(v);
+    }
+    p.values[row] = v;
     p.with[row] = with;
     g_capture = Capture{};
 }
@@ -420,8 +446,9 @@ void commit(Page& p, uintptr_t screen, bool keys, int row, uint32_t v, uint32_t 
 int __stdcall capture(uintptr_t screen, int keys) {
     Page* p = page_of(screen, keys != 0);
     if (!p) return 2;
-    const int row = at<int>(screen, kCursor) + at<int>(screen, kTopId);
+    const int row = p->base + at<int>(screen, kCursor) + at<int>(screen, kTopId);   // the page's row
     if (row < 0 || row >= (int)p->rows.size() || !p->rows[row].action) return 2;
+    pull(*p, screen, keys != 0);
     uint32_t on[8] = {}, trg[8] = {};
     uint32_t pad_on = 0, pad_trg = 0;
     if (keys) {
@@ -580,8 +607,55 @@ naked void hub_pad_back() {
     }
 }
 
+// ---- moveCursor (thiscall, ecx = the screen): a long page's window re-centred on the visible rows first ----
+using MoveFn = void(__fastcall*)(uintptr_t, void*);
+MoveFn g_move_key = nullptr, g_move_pad = nullptr;
+void recentre(uintptr_t screen, bool keys) {
+    Page* p = page_of(screen, keys);
+    if (!p || (int)p->rows.size() <= p->window) return;
+    const int seen = p->base + at<int>(screen, kTopId);   // the page's first visible row
+    const int slack = (p->window - kVisible) / 2;          // rows kept above and below the visible ones
+    int base = seen - slack;
+    const int last = (int)p->rows.size() - p->window;
+    base = base < 0 ? 0 : base > last ? last : base;
+    if (base == p->base) return;
+    pull(*p, screen, keys);
+    p->base = base;
+    at<int>(screen, kTopId) = seen - base;
+    push(*p, screen, keys);
+}
+void __fastcall move_key(uintptr_t screen, void*) {
+    recentre(screen, true);
+    g_move_key(screen, nullptr);
+}
+void __fastcall move_pad(uintptr_t screen, void*) {
+    recentre(screen, false);
+    g_move_pad(screen, nullptr);
+}
+
+// the scroll bar for the whole page: the screen's own bar function (eax = the screen; keyboard 0x793F80 / pad
+// 0x796410: y = top / (count - 7) x range, its sprite placed) run once more with the page's top and count, and the
+// range as init sets it from a count (200 - 7 / count x 200)
+void scroll_bar(Page& p, uintptr_t screen, bool keys) {
+    const int rows = (int)p.rows.size();
+    if (rows <= p.window) return;
+    const Screen& s = screen_kind(keys);
+    const uintptr_t range_at = keys ? 0x150 : 0x100, bar_fn = keys ? 0x793F80 : 0x796410;
+    const int top = at<int>(screen, kTopId);
+    const uint32_t count = at<uint32_t>(screen, s.count);
+    at<int>(screen, range_at) = 200 - (int)(7.0f / (float)rows * 200.0f);
+    at<int>(screen, kTopId) = p.base + top;
+    at<uint32_t>(screen, s.count) = (uint32_t)rows;
+    __asm {
+        mov eax, screen
+        call bar_fn
+    }
+    at<int>(screen, kTopId) = top;
+    at<uint32_t>(screen, s.count) = count;
+}
+
 // ---- after main (vtable slot 17): labels, glyphs, descriptions, the character row ----
-constexpr const char* kFont = "dmc4_hook\\label_font";   // nativePC\dmc4_hook\label_font.msg / .tex (the Vergil package ships them)
+constexpr const char* kFont = "dmc4_hook\\label_font";   // nativePC\dmc4_hook\label_font.msg / .tex: dmc4_hook's own data (data\nativePC)
 constexpr int kPrio = 100;
 constexpr float kScale = 0.75f;                 // the option screens' lettering against the label font (screenshot)
 constexpr int kLabelLeft = 145, kSwitchLeft = 126;   // the stock lettering's left edge from the sprites' anchors
@@ -652,14 +726,16 @@ void after_main(uintptr_t screen, bool keys) {
     const bool font_ok = label_font();
     const int top = at<int>(screen, kTopId), cursor = at<int>(screen, kCursor);
     const MtColor bright{0xFF, 0xFF, 0xFF, 0xFF}, dim{0x68, 0x68, 0x68, 0xFF};
-    bool action_selected = false;
+    bool text_selected = false;
     for (int r = 0; r < kVisible; ++r) {
-        const int i = top + r;
+        const int slot = top + r;          // in the screen's arrays
+        const int i = p->base + slot;      // the page's row
         sprMap* label = sprite(screen, s.label_sprite + r);
-        if (i >= (int)p->rows.size() || !label) continue;
+        if (slot >= p->window || i >= (int)p->rows.size() || !label) continue;
         const Row& row = p->rows[i];
-        label->color.a = row.action ? 0 : 0xFF;
-        const uint32_t v = at<uint32_t>(screen, s.values + 4 * i);
+        const bool as_text = row.action || !row.label.empty();
+        label->color.a = as_text ? 0 : 0xFF;
+        const uint32_t v = at<uint32_t>(screen, s.values + 4 * slot);
         if (keys) {
             if (fontMap* g = font(screen, 30 + r)) {
                 if (!v) g->isDisp = false;
@@ -667,9 +743,10 @@ void after_main(uintptr_t screen, bool keys) {
         } else if (sprMap* g = sprite(screen, s.glyph_sprite + r)) {
             g->color.a = v ? 0xFF : 0;
         }
-        if (row.action) {
-            const bindings::Action* a = bindings::action(p->character, row.slot);
-            if (font_ok && a) {
+        if (as_text) {
+            const bindings::Action* a = row.action ? bindings::action(p->character, row.slot) : nullptr;
+            const char* text = row.action ? (a ? &a->label[0] : nullptr) : row.label.c_str();
+            if (font_ok && text) {
                 // the stock labels' letters start 145 px left of the sprite's anchor, at about 0.75 of the font; a
                 // chord's game action goes just left of the button, smaller, and a label too long for what's left
                 // shrinks to fit
@@ -681,17 +758,20 @@ void after_main(uintptr_t screen, bool keys) {
                     right -= ww + 8;
                     menus::print_label_scaled(right, y, kModScale, col, kPrio, w);
                 }
-                const int lw = menus::label_width(a->label);
+                const int lw = menus::label_width(text);
                 const float room = (float)(right - 12 - x);
                 const float scale = lw > 0 && lw * kScale > room ? (room / lw > 0.45f ? room / lw : 0.45f) : kScale;
-                menus::print_label_scaled(x, y, scale, col, kPrio, a->label);
+                menus::print_label_scaled(x, y, scale, col, kPrio, text);
             }
-            if (r == cursor) action_selected = true;
+            if (r == cursor) text_selected = true;
         }
     }
-    if (action_selected) {   // the description switch shows Melee's for a frame it doesn't know
+    // the description switch shows Melee's for a frame it doesn't know, and a renamed row's would describe the game's
+    // action
+    if (text_selected) {
         if (fontMap* d = font(screen, 0)) d->isDisp = false;
     }
+    scroll_bar(*p, screen, keys);
     switch_row(screen, s, p->character, font_ok);
 }
 void __fastcall main_key(uintptr_t screen, void*) {
@@ -774,6 +854,9 @@ bool install() {
     ok = hook_fn(0x795B20, (void*)&write_pad, g_write_pad) && ok;
     ok = hook_fn(0x793390, (void*)&conflict_key, g_conflict_key) && ok;
     ok = hook_fn(0x795CA0, (void*)&conflict_pad, g_conflict_pad) && ok;
+    // moveCursor (vtable slot 23): long pages scroll
+    ok = hook_fn(0x7924A0, (void*)&move_key, g_move_key) && ok;
+    ok = hook_fn(0x794F20, (void*)&move_pad, g_move_pad) && ok;
     // main (vtable slot 17)
     swap_slot(0xBE17FC, (void*)&main_key, g_main_key);
     swap_slot(0xBE198C, (void*)&main_pad, g_main_pad);

@@ -45,6 +45,11 @@
 
 namespace tps {
 
+// API 44 aim_view (a plugin's move): the shoulder camera and crosshair for `pl` while renewed every tick (whether the
+// mod is on or not; the camera only, no gun features); view_point = the crosshair point once his camera aims
+void request_view(uintptr_t pl);
+bool view_point(uintptr_t pl, float out[3]);
+
 extern bool  mod_enabled;
 extern float sensitivity;     // radians per mouse count
 extern bool  invert_x, invert_y;

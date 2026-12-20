@@ -27,11 +27,50 @@ constexpr uint32_t  ATTR_DRAW = 0x800, ATTR_VISIBLE = 0x4000;
 constexpr uintptr_t kOwner = 0xEA0, kMode = 0xEA4, kCount = 0xEA8, kTag = 0xEAC, kActor = 0xEB0, kCns = 0xEC0, kCnsSize = 0x70;
 constexpr uintptr_t kBlur = 0xEB4, kBlurOn = 0xEB8;   // its sword blur (sdk/SwordBlur) and whether it's drawing
 constexpr uint32_t  kTagValue = 0x5458454D;           // "MEXT"
+// RIGID: a joint's slot holds a follow block (follow_joint) instead: our vtable (cCnsMatrix's, adjust replaced), the
+// offset, the blend, the owner's joint number, a tag; +0x60 the source (the owner joint's mWmat), re-bound each frame
+constexpr uintptr_t kFollowPos = 0x20, kFollowBlend = 0x2C, kFollowOwnerJoint = 0x30, kFollowTag = 0x34, kFollowSource = 0x60;
+constexpr uint32_t  kFollowTagValue = 0x574C4F46;     // "FOLW"
+constexpr int       kSlotAdjust = 5, kCnsVtblSlots = 18;
 
 template <class T> T& at(uintptr_t base, uintptr_t off) { return *reinterpret_cast<T*>(base + off); }
 
 uintptr_t g_vtbl[32];
 bool g_vtbl_ready = false;
+uintptr_t g_follow_vtbl[kCnsVtblSlots];
+bool g_follow_vtbl_ready = false;
+
+// adjust (thiscall(joint, model), retn 8; __fastcall with a dummy edx): the joint's FK position moved toward the source
+// joint's point, its rotation kept
+void __fastcall follow_adjust(uintptr_t self, int, uintptr_t joint, uintptr_t) {
+    const float* source = at<const float*>(self, kFollowSource);
+    const float blend = at<float>(self, kFollowBlend);
+    if (!source || blend <= 0.0f) return;
+    const float* offset = &at<float>(self, kFollowPos);
+    float* world = &at<float>(joint, kJWmat);
+    for (int axis = 0; axis < 3; ++axis) {
+        const float target = offset[0] * source[axis] + offset[1] * source[4 + axis] + offset[2] * source[8 + axis] + source[12 + axis];
+        world[12 + axis] += (target - world[12 + axis]) * (blend > 1.0f ? 1.0f : blend);
+    }
+}
+
+void bind_follow_joints(uintptr_t self, uintptr_t owner) {   // RIGID: the follow blocks onto their joints, sources re-bound
+    const uint32_t count = at<uint32_t>(self, kJointNum), owner_count = at<uint32_t>(owner, kJointNum);
+    const uintptr_t joints = at<uintptr_t>(self, kpJoint), owner_joints = at<uintptr_t>(owner, kpJoint);
+    const uint8_t* owner_table = at<const uint8_t*>(owner, kJointTable);
+    if (!joints) return;
+    for (uint32_t index = 0; index < count && index < at<uint32_t>(self, kCount); ++index) {
+        const uintptr_t block = self + kCns + index * kCnsSize;
+        if (at<uint32_t>(block, kFollowTag) != kFollowTagValue) continue;
+        uintptr_t& slot = at<uintptr_t>(joints + index * kJointSize, kJCns);
+        if (slot && slot != block) continue;                  // a chain (or another constraint) holds it
+        const int owner_joint = at<int>(block, kFollowOwnerJoint);
+        const uint8_t owner_index = (owner_table && owner_joint >= 0 && owner_joint < 256) ? owner_table[owner_joint] : 0xFF;
+        at<uintptr_t>(block, kFollowSource) =
+            (owner_joints && owner_index != 0xFF && owner_index < owner_count) ? owner_joints + owner_index * kJointSize + kJWmat : 0;
+        slot = block;
+    }
+}
 
 void detach_joints(uintptr_t self) {                    // our constraints off the model's joints (others' left alone)
     const uint32_t n = at<uint32_t>(self, kJointNum);
@@ -95,6 +134,7 @@ void __fastcall move_after(uintptr_t self, uintptr_t) {
             }
         }
     }
+    else bind_follow_joints(self, owner);
     ((void(__fastcall*)(uintptr_t, int))fn_move)(self, 0);
     if (const uintptr_t blur = at<uintptr_t>(self, kBlur)) sword_blur::update(blur, owner, at<uint32_t>(self, kBlurOn));
 }
@@ -177,6 +217,31 @@ void set_parent(uintptr_t model, uintptr_t parent, int joint) {
     if (!is_attachment(model) || at<int>(model, kMode) != RIGID || !parent) return;
     at<uintptr_t>(model, kParent) = parent;
     at<int>(model, kParentNo) = joint;
+}
+
+bool follow_joint(uintptr_t model, int joint_no, int owner_joint, const float* pos, float blend) {
+    if (!is_attachment(model) || at<int>(model, kMode) != RIGID || joint_no < 0 || joint_no > 255) return false;
+    const uint8_t* table = at<const uint8_t*>(model, kJointTable);
+    const uint32_t count = at<uint32_t>(model, kJointNum);
+    if (!table || !at<uintptr_t>(model, kpJoint)) return false;
+    const uint8_t index = table[joint_no];
+    if (index == 0xFF || index >= count || index >= at<uint32_t>(model, kCount)) return false;
+    if (!g_follow_vtbl_ready) {
+        std::memcpy(g_follow_vtbl, (const void*)kCnsMatrixVtbl, sizeof(g_follow_vtbl));
+        g_follow_vtbl[kSlotAdjust] = (uintptr_t)&follow_adjust;
+        g_follow_vtbl_ready = true;
+    }
+    const uintptr_t block = model + kCns + index * kCnsSize;
+    if (at<uint32_t>(block, kFollowTag) != kFollowTagValue) {
+        init_cns(block);
+        at<uintptr_t>(block, 0x00) = (uintptr_t)g_follow_vtbl;
+        at<uint32_t>(block, kFollowTag) = kFollowTagValue;
+    }
+    float* offset = &at<float>(block, kFollowPos);
+    for (int axis = 0; axis < 3; ++axis) offset[axis] = pos ? pos[axis] : 0.0f;
+    at<float>(block, kFollowBlend) = blend;
+    at<int>(block, kFollowOwnerJoint) = owner_joint;
+    return true;
 }
 
 bool is_skin_constraint(uintptr_t model, uintptr_t constraint) {

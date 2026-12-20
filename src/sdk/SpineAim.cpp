@@ -34,6 +34,12 @@ constexpr float kShare[3]      = { 0.30f, 0.45f, 0.25f };      // how a twist sp
 constexpr float kJointMax[3]   = { 20.0f, 25.0f, 40.0f };      // the spine constraint: no joint turns past its own limit
 constexpr float kUnwindDeg     = 120.0f;                       // further round than this the aim goes back to neutral
 constexpr float kReturnSlewDeg = 24.0f;                        // the spine's return twist (the game turns an actor at 24)
+// the aim pitch (aim_pitch, 2026-12-19, NG3's bow: in NG3 the arm chains follow the aim pitch about 1:1, the spine bends
+// a little; Vibed/NG3/bow.md): a share of it on joints 1 / 2 within their limits, the rest on both clavicles
+constexpr float kPitchShare[2] = { 0.15f, 0.20f };
+constexpr float kPitchMax[2]   = { 12.0f, 18.0f };
+constexpr float kPitchClavicleMax = 75.0f;
+constexpr float kPitchSlewDeg  = 10.0f;                         // degrees per frame the pitch may change
 
 // uModel (the player is one): the joint array and the joint-number -> index table
 constexpr uintptr_t kJointNum   = 0x02E0;
@@ -110,16 +116,19 @@ struct State {
     float lean = 0.0f;
     float hips = 0.0f;             // joint 0's counter-yaw (exact while provided, 0 otherwise)
     float ret = 0.0f;              // the spine's return twist (slewed)
+    float pitch = 0.0f;            // the aim pitch (slewed), degrees about pitch_axis
+    glm::vec3 pitch_axis{ 1.0f, 0.0f, 0.0f };   // kept while it slews back to 0 after the request ends
     // The pokes are deltas on what the motion blend wrote this tick. A joint no playing motion has a track for is NOT
     // rewritten by updateLocalMatrix, so last tick's poke would still be in it and the deltas would pile up (Dante's
     // pelvis spun about the run axis under the lean). So the value last written is remembered: a joint still holding
     // it gets its pre-poke value back first. unpoke does the same at the next tick's moveMotion entry, so the motion
     // snapshot and the interpolation (updateLocalMatrix) never start from a poked value.
-    float base[4][4]  = {};        // joints 0..3: the local quaternion before this tick's pokes
-    float poked[4][4] = {};        // what the pokes left in it
-    bool  has_poked[4] = {};
+    float base[6][4]  = {};        // the joints of kPoked: the local quaternion before this tick's pokes
+    float poked[6][4] = {};        // what the pokes left in it
+    bool  has_poked[6] = {};
 };
-constexpr int kPoked[4] = { 0, 1, 2, 3 };
+constexpr int kPokedCount = 6;
+constexpr int kPoked[kPokedCount] = { 0, 1, 2, 3, 5, 9 };   // root, spine, neck, both clavicles (the aim pitch)
 State g_states[16];
 uint32_t g_tick = 0;
 
@@ -368,15 +377,16 @@ void __stdcall tick(uintptr_t pl) {
         if (r.hips_set) { req.hips_set = true; req.hips_deg = r.hips_deg; req.return_deg = r.return_deg; }
         if (r.lean_deg != 0.0f) { req.lean_deg = r.lean_deg; req.lean_axis = r.lean_axis; }
         if (r.tilt_set) { req.tilt_set = true; req.tilt_deg = r.tilt_deg; req.tilt_axis = r.tilt_axis; }
+        if (r.pitch_set) { req.pitch_set = true; req.pitch_deg = r.pitch_deg; req.pitch_axis = r.pitch_axis; }
     }
     const int upper = at<int>(pl, kBdyUpperNo);
 
     State* sp = find_state(pl);
-    const bool wants = req.aim || req.wanted_set || req.hips_set || req.lean_deg != 0.0f || req.tilt_set;
+    const bool wants = req.aim || req.wanted_set || req.hips_set || req.lean_deg != 0.0f || req.tilt_set || req.pitch_set;
     if (!sp && !wants) return;                      // a visitor that twists nothing (a shell, a bystander): no slot
     State& s = sp ? *sp : state_for(pl);
     s.last_seen = g_tick;
-    for (int k = 0; k < 4; ++k) {                   // undo a poke the engine didn't overwrite, remember the fresh value
+    for (int k = 0; k < kPokedCount; ++k) {         // undo a poke the engine didn't overwrite, remember the fresh value
         const uintptr_t jp = joint(pl, kPoked[k]);
         if (!jp) continue;
         float* q = &at<float>(jp, kJQuat);
@@ -439,6 +449,16 @@ void __stdcall tick(uintptr_t pl) {
     slew(s.lean, req.lean_deg, step);
     s.hips = req.hips_set ? req.hips_deg : 0.0f;   // exact: the legs must face their way every frame
     slew(s.ret, req.return_deg, kReturnSlewDeg * (dt > 0.0f ? dt : 1.0f));
+    if (req.pitch_set) s.pitch_axis = req.pitch_axis;
+    slew(s.pitch, req.pitch_set ? req.pitch_deg : 0.0f, kPitchSlewDeg * (dt > 0.0f ? dt : 1.0f));
+    // the pitch per joint: shares on joints 1 / 2 within their limits, the rest on the clavicles
+    float pitch_k[2] = { 0.0f, 0.0f };
+    float pitch_clavicles = 0.0f;
+    if (std::fabs(s.pitch) >= 0.01f) {
+        float left = s.pitch;
+        for (int k = 0; k < 2; ++k) { pitch_k[k] = clampf(s.pitch * kPitchShare[k], -kPitchMax[k], kPitchMax[k]); left -= pitch_k[k]; }
+        pitch_clavicles = clampf(left, -kPitchClavicleMax, kPitchClavicleMax);
+    }
     g_dbg.err = err_deg; g_dbg.want = want; g_dbg.now = s.aim; g_dbg.lean = s.lean; g_dbg.upper = upper;
     g_dbg.target = target != 0; g_dbg.asked = req.aim || req.wanted_set; g_dbg.from_provider = req.wanted_set; g_dbg.joints = 0;
     g_dbg.hips = s.hips; g_dbg.ret = s.ret;
@@ -512,18 +532,30 @@ void __stdcall tick(uintptr_t pl) {
             rotate_local(jp, glm::normalize(glm::inverse(Rj) * up), total);
             Rj = R * mt_quat(&at<float>(jp, kJQuat));
         }
+        if (k < 2 && std::fabs(pitch_k[k]) >= 0.01f) {                    // the aim pitch's share, about its world axis
+            rotate_local(jp, glm::normalize(glm::inverse(Rj) * s.pitch_axis), pitch_k[k]);
+            Rj = R * mt_quat(&at<float>(jp, kJQuat));
+        }
+        if (k == 1 && std::fabs(pitch_clavicles) >= 0.01f) {             // the rest on both clavicles (children of joint 2)
+            for (const int clavicle : { 5, 9 }) {
+                const uintptr_t cp = joint(pl, clavicle);
+                if (!cp) continue;
+                const glm::quat Rc = Rj * mt_quat(&at<float>(cp, kJQuat));
+                rotate_local(cp, glm::normalize(glm::inverse(Rc) * s.pitch_axis), pitch_clavicles);
+            }
+        }
         R = Rj;
     }
 
-    for (int k = 0; k < 4; ++k) {                   // what the pokes left behind, for next tick's undo
+    for (int k = 0; k < kPokedCount; ++k) {         // what the pokes left behind, for next tick's undo
         const uintptr_t jp = joint(pl, kPoked[k]);
         if (!jp) { s.has_poked[k] = false; continue; }
         std::memcpy(s.poked[k], &at<float>(jp, kJQuat), sizeof s.poked[k]);
         s.has_poked[k] = true;
     }
-    if (!wants && std::fabs(s.aim) < 0.01f && std::fabs(s.lean) < 0.01f && std::fabs(s.ret) < 0.01f) {
+    if (!wants && std::fabs(s.aim) < 0.01f && std::fabs(s.lean) < 0.01f && std::fabs(s.ret) < 0.01f && std::fabs(s.pitch) < 0.01f) {
         // settled back to nothing: put the joints back once more (a poke nobody overwrites would stay) and free the slot
-        for (int k = 0; k < 4; ++k) if (const uintptr_t jp = joint(pl, kPoked[k])) std::memcpy(&at<float>(jp, kJQuat), s.base[k], sizeof s.base[k]);
+        for (int k = 0; k < kPokedCount; ++k) if (const uintptr_t jp = joint(pl, kPoked[k])) std::memcpy(&at<float>(jp, kJQuat), s.base[k], sizeof s.base[k]);
         if (State* own = find_state(pl)) *own = State{};
     }
 }
@@ -546,7 +578,7 @@ void __fastcall local_pass(uintptr_t model, uintptr_t) {
 void __stdcall unpoke(uintptr_t pl) {
     if (!pl) return;
     if (State* s = find_state(pl)) {
-        for (int k = 0; k < 4; ++k) {
+        for (int k = 0; k < kPokedCount; ++k) {
             if (!s->has_poked[k]) continue;
             s->has_poked[k] = false;
             const uintptr_t jp = joint(pl, kPoked[k]);

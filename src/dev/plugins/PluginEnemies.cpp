@@ -132,6 +132,8 @@ int __cdecl set_route(void* enemy, const char* path) { return enemy_classes::set
 int __cdecl path_goal(void* enemy, float* out3) { return enemy_classes::path_goal((uintptr_t)enemy, out3) ? 1 : 0; }
 // version 42
 int __cdecl ground_check(void* enemy, int on) { return enemy_classes::ground_check((uintptr_t)enemy, on); }
+// version 43
+int __cdecl wall_check(void* enemy, int on) { return enemy_classes::wall_check((uintptr_t)enemy, on); }
 
 const dmc4_enemies_api g_enemies = {
     sizeof(dmc4_enemies_api),
@@ -156,6 +158,7 @@ const dmc4_enemies_api g_enemies = {
     set_route,
     path_goal,
     ground_check,
+    wall_check,
 };
 
 } // namespace

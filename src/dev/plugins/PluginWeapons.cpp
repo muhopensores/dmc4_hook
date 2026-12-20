@@ -74,6 +74,14 @@ void* __cdecl attach_model(void* player, const char* path, int joint) {
     if (!is_player(player) || !path || !*path) return nullptr;
     return (void*)model_attach::spawn((uintptr_t)player, path, model_attach::RIGID, joint);
 }
+// version 44: with an offset in the joint's frame (ModelExtension's rigid <attach pos= rot=>, sdk/ModelAttach Offset)
+void* __cdecl attach_model_at(void* player, const char* path, int joint, const float* pos3, const float* quat4) {
+    if (!is_player(player) || !path || !*path) return nullptr;
+    model_attach::Offset offset;
+    if (pos3) for (int axis = 0; axis < 3; ++axis) offset.pos[axis] = pos3[axis];
+    if (quat4) for (int part = 0; part < 4; ++part) offset.quat[part] = quat4[part];
+    return (void*)model_attach::spawn((uintptr_t)player, path, model_attach::RIGID, joint, &offset);
+}
 void __cdecl model_parent(void* model, void* parent, int joint) {
     if (model && parent && model_attach::owner_of((uintptr_t)model)) model_attach::set_parent((uintptr_t)model, (uintptr_t)parent, joint);
 }
@@ -86,6 +94,12 @@ void __cdecl set_model_parts(void* model, uint32_t parts) {
 }
 void __cdecl remove_model(void* model) {
     if (model && model_attach::owner_of((uintptr_t)model)) model_attach::despawn((uintptr_t)model);
+}
+
+// version 45: a joint of an attachment at a point on its owner's joint, its own rotation kept (sdk/ModelAttach follow_joint)
+int __cdecl model_joint_follow(void* model, int joint, int owner_joint, const float* pos3, float blend) {
+    if (!model || !model_attach::owner_of((uintptr_t)model)) return 0;
+    return model_attach::follow_joint((uintptr_t)model, joint, owner_joint, pos3, blend) ? 1 : 0;
 }
 
 int __cdecl sword_blur(void* model, const char* efl_path, const dmc4_sword_blur* levels, int level_count) {
@@ -112,6 +126,8 @@ const dmc4_weapons_api g_weapons = {
     set_model_parts,
     remove_model,
     sword_blur,
+    attach_model_at,
+    model_joint_follow,
 };
 
 } // namespace

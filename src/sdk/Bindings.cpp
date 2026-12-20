@@ -281,9 +281,10 @@ void ensure_actions(int character, Stored& st) {
         act.pad = a.pad;
         act.key = a.key;
         act.with = with_bits(a.with.c_str());
+        act.bindable = a.bindable;
         st.defaults.push_back(act);
         const auto o = st.overrides.find(a.id);
-        if (o != st.overrides.end()) {
+        if (a.bindable && o != st.overrides.end()) {
             act.pad = o->second.pad;
             act.key = o->second.key;
             act.with = o->second.with;
@@ -383,7 +384,7 @@ int action_index(int character, const char* id) {
 
 bool set_action(int character, int index, uint32_t pad, uint32_t key, uint32_t with) {
     std::vector<Action>* a = actions_of(character);
-    if (!a || index < 0 || index >= (int)a->size()) return false;
+    if (!a || index < 0 || index >= (int)a->size() || !(*a)[index].bindable) return false;
     (*a)[index].pad = pad;
     (*a)[index].key = key;
     (*a)[index].with = with;

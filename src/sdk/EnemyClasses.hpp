@@ -67,6 +67,7 @@ bool set_route(uintptr_t enemy, const char* path);
 bool path_goal(uintptr_t enemy, float* out3);
 // its uCollisionMgr's ground check (mCheckGroundEnable): on 0 / 1, -1 = unchanged; returns the old value, -1 = not ours
 int ground_check(uintptr_t enemy, int on);
+int wall_check(uintptr_t enemy, int on);   // mCheckWallEnable, the same way
 float yaw(uintptr_t enemy);                       // its facing, radians about +Y (from uCoord::mQuat +0x40)
 void set_yaw(uintptr_t enemy, float yaw);
 void velocity(uintptr_t enemy, float* out3);             // uActor::mVel +0xEC0

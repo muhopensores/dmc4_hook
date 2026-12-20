@@ -289,11 +289,22 @@ bool load(const char* name, int base, Files& out)
         std::istringstream in(b.attribute("unused").as_string());
         int i = 0;
         while (in >> i) out.buttons_unused.push_back(i);
+        for (const pugi::xml_node s : b.children("slot")) {
+            Files::SlotLabel label;
+            label.slot = s.attribute("index").as_int(-1);
+            label.label = s.attribute("label").as_string();
+            if (label.slot < 0 || label.label.empty()) {
+                spdlog::warn("CharacterFiles: {}: <slot> needs index= and label=; ignored", path);
+                continue;
+            }
+            out.button_labels.push_back(label);
+        }
         for (const pugi::xml_node a : b.children("action")) {
             Files::ButtonAction act;
             act.id = a.attribute("id").as_string();
             act.label = a.attribute("label").as_string();
             act.with = a.attribute("with").as_string();
+            act.bindable = a.attribute("bind").as_bool(true);
             act.pad = (uint32_t)std::strtoul(a.attribute("pad").as_string("0"), nullptr, 0);
             const std::string key = a.attribute("key").as_string();
             act.key = key.size() == 1 ? (uint32_t)std::toupper((unsigned char)key[0]) : (uint32_t)std::strtoul(key.c_str(), nullptr, 0);

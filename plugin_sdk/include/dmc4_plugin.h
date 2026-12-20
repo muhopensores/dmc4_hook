@@ -43,7 +43,7 @@ extern "C" {
 #endif
 
 #define DMC4_PLUGIN_ABI 1          /* breaking changes: a plugin built for another ABI isn't loaded */
-#define DMC4_PLUGIN_API_VERSION 42 /* additions: functions appended to dmc4_api (and to the tables it points to) */
+#define DMC4_PLUGIN_API_VERSION 46 /* additions: functions appended to dmc4_api (and to the tables it points to) */
 
 #define DMC4_PLUGIN_EXPORT DMC4_EXTERN_C __declspec(dllexport)
 #define DMC4_PLUGIN_ABI_EXPORT() DMC4_PLUGIN_EXPORT uint32_t dmc4_plugin_abi(void) { return DMC4_PLUGIN_ABI; }
@@ -637,6 +637,26 @@ typedef struct dmc4_players_api {
     /* the player's pad rumbles with one of the game's rumble kinds (uPlayer::setPadVibration: `kind` indexes his
      * chartbl\pl_vibration table, mPadVibParam; Nero's Blue Rose shot 0x11, its charge shots 4 / 6 / 8 by level) */
     void (*pad_vibration)(void* player, int kind);
+    /* ---- version 44 ---- */
+    /* the upper body pitched toward an aim (dmc4_hook sdk/SpineAim, after the pose): `degrees` up (+) or down about the
+     * horizontal axis across dir3 (the aim's direction in game axes; only its horizontal part counts), a share on the
+     * spine (joints 1 / 2, at most 12 / 18 deg) and the rest on both clavicles (5 / 9), so the arms swing with the aim
+     * as NG3's bow does. Slews at 10 deg a frame; lasts the next `frames` game frames: renew it every tick of the aim.
+     * frames 0 ends it (it eases back). 1 = set */
+    int (*aim_pitch)(void* player, const float* dir3, float degrees, int frames);
+    /* dmc4_hook's third-person aim (mods/ThirdPersonAim) for a move: call it every tick the move wants it; the player's
+     * camera becomes the shoulder camera, turned by his right stick (and the mouse for the keyboard's player), with the
+     * crosshair, whether the mod is switched on or not. Only the camera: none of the mod's gun features (gun pose, fire
+     * button, charge, virtual lock-on, facing hold, spine twist): the move turns him. Returns 1 with the crosshair's
+     * point (the ray's hit, game cm, else its far end) in point3 once his camera aims, 0 meanwhile / without it. Not
+     * renewed for 100 ms, it lets go (the camera glides back) */
+    int (*aim_view)(void* player, float* point3);
+    /* ---- version 46 ---- */
+    /* a sound from a sound-request file (.srq = rSoundRequest; its game path without extension) loaded by path, its
+     * packages with it, then kept for the session (16 files at most): request `id`, from `owner` (a unit: following its
+     * position, or at pos3 in game cm when pos3 isn't NULL). For a sound whose character isn't loaded (a small bank of
+     * the plugin's own). 1 = requested, 0 = no such file / no owner */
+    int (*sound_file)(const char* request_path, int id, void* owner, const float* pos3);
 } dmc4_players_api;
 
 /* ---- rooms (api->rooms, version 4): new room classes, derived from the game's ----
@@ -1016,6 +1036,17 @@ typedef struct dmc4_weapons_api {
      * Sound table), fades out when it goes off, and goes with the model; meanwhile the owner's own Rebellion / Red
      * Queen / Caliburn blurs stay hidden. One per model. 1 = made */
     int (*sword_blur)(void* model, const char* efl_path, const struct dmc4_sword_blur* levels, int level_count);
+    /* ---- version 44 ---- */
+    /* attach_model with an offset in the joint's frame: pos3 cm, quat4 x y z w (NULL = none), the model's world =
+     * joint . T(pos) . R as ModelExtension's rigid <attach pos= rot=> (sdk/ModelAttach). model_parent keeps it */
+    void* (*attach_model_at)(void* player, const char* mod_path, int joint, const float* pos3, const float* quat4);
+    /* ---- version 45 ---- */
+    /* joint `joint` (a joint NUMBER) of a model attach_model / attach_model_at made, placed at its owner's joint
+     * `owner_joint` (a joint NUMBER) offset by pos3 (cm, in that joint's frame), keeping the joint's own rotation
+     * (translation only: a bow string's nock on the drawing hand). blend 0 = where its motion puts it, 1 = there. It
+     * holds until set again; the owner's joint is read in the model's own update, after the owner's, so it never lags.
+     * 1 = set, 0 = not an attachment / no such joint */
+    int (*model_joint_follow)(void* model, int joint, int owner_joint, const float* pos3, float blend);
 } dmc4_weapons_api;
 
 /* ---- the HUD (api->hud, version 20) ----
@@ -1208,6 +1239,12 @@ typedef struct dmc4_enemies_api {
      * the check measures from its collision shapes, which turn with it, and an enemy held upside down was stopped about
      * 4 m over the floor on the way down (Nero's Izuna Drop on the claw ninja). Turn it back on when it is let go */
     int (*ground_check)(void* enemy, int on);
+    /* ---- version 43 ---- */
+    /* its stage wall check (uCollisionMgr::mCheckWallEnable), as ground_check: 0 = off, 1 = on, -1 = leave it; returns
+     * what it was (-1 = not a class enemy). The check keeps a class enemy about 1.2 m off a wall (the claw ninja:
+     * 124 cm), so a class that puts its enemy against a wall itself (a wall slam) turns it off meanwhile, and back on
+     * after: off, nothing stops it going through walls */
+    int (*wall_check)(void* enemy, int on);
 } dmc4_enemies_api;
 
 typedef struct dmc4_api {

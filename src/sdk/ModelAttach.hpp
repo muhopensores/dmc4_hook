@@ -45,6 +45,12 @@ void set_parent(uintptr_t model, uintptr_t parent, int joint);
 // killed with the model; the owner's own weapon blurs are kept hidden meanwhile). One per model; false = not made
 bool add_sword_blur(uintptr_t model, const char* efl, const sword_blur::Level* levels, int level_count);
 
+// RIGID: joint `joint_no` of the model (a joint NUMBER) placed at its owner's joint `owner_joint` (a joint NUMBER),
+// `pos` cm in that joint's frame, keeping its own FK rotation (translation only: a bow string's nock on the drawing hand).
+// blend 0 = its FK place, 1 = there, between = mixed. It holds until changed; re-bound to the owner's joint every frame,
+// run in the model's world pass (moveAfter: after the owner's matrices, so no lag). false = no such joint / not RIGID
+bool follow_joint(uintptr_t model, int joint_no, int owner_joint, const float* pos, float blend);
+
 bool      is_attachment(uintptr_t model);   // one of ours (a tag in the block after the model)
 uintptr_t owner_of(uintptr_t model);        // 0 once let go
 bool      is_skin_constraint(uintptr_t model, uintptr_t constraint);   // `constraint` is one of this SKIN attachment's own

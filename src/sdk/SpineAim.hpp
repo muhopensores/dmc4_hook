@@ -57,6 +57,10 @@ struct Request {
     bool  tilt_set = false;                      // the whole body turned about tilt_axis by tilt_deg (joint 0, after the
     float tilt_deg = 0.0f;                       // hips' turn; exact every tick): a plugin's body_tilt (NG3's warp slashes
     glm::vec3 tilt_axis{ 1.0f, 0.0f, 0.0f };     // lean Ryu along their dash). World, unit
+    bool  pitch_set = false;                     // the upper body's aim pitch (a plugin's aim_pitch: NG3's bow): pitch_deg
+    float pitch_deg = 0.0f;                      // about pitch_axis (world, unit; aim direction x up, so + raises the
+    glm::vec3 pitch_axis{ 1.0f, 0.0f, 0.0f };    // aim), split over joints 1 / 2 (kPitchShare, kPitchMax) and the rest on
+                                                 // both clavicles (5, 9: the arms swing with it, as NG3's bow aim), slewed
 };
 typedef bool (*Provider)(uintptr_t player, Request& out);   // true = `out` filled
 bool add_provider(Provider fn);   // register from on_initialize (installs the hooks); at most 8. false = full, or a hook failed (logged)

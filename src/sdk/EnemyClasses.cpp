@@ -446,10 +446,20 @@ bool path_goal(uintptr_t enemy, float* out3) {
 // the ground check of uEmSample::moveEx's uCollisionMgr::checkScr (the collision manager at +0x1710, its
 // mCheckGroundEnable +0x32): off, a held enemy placed every tick goes where it's put (upside down, its shapes met the
 // floor and moveEx's correction held it ~4 m up)
-constexpr uintptr_t kCollisionMgr = 0x1710, kCheckGroundEnable = 0x32;
+constexpr uintptr_t kCollisionMgr = 0x1710, kCheckGroundEnable = 0x32, kCheckWallEnable = 0x31;
 int ground_check(uintptr_t enemy, int on) {
     if (!registered_of(enemy)) return -1;
     uint8_t& flag = at<uint8_t>(enemy, kCollisionMgr + kCheckGroundEnable);
+    const int was = flag ? 1 : 0;
+    if (on == 0 || on == 1) flag = static_cast<uint8_t>(on);
+    return was;
+}
+
+// its wall check (mCheckWallEnable +0x31): on, the stage keeps it ~1.2 m off a wall (the claw ninja stopped 124 cm
+// from one, test instance 2026-12-19)
+int wall_check(uintptr_t enemy, int on) {
+    if (!registered_of(enemy)) return -1;
+    uint8_t& flag = at<uint8_t>(enemy, kCollisionMgr + kCheckWallEnable);
     const int was = flag ? 1 : 0;
     if (on == 0 || on == 1) flag = static_cast<uint8_t>(on);
     return was;

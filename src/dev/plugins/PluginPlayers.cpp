@@ -25,6 +25,7 @@
 #include "../../sdk/Rollback.hpp"
 #include "../../sdk/MotionRegistry.hpp"
 #include "../../mods/AfterImage.hpp"
+#include "../../mods/ThirdPersonAim.hpp"   // aim_view
 #include "../../sdk/GripLockOn.hpp"
 #include "../../sdk/NoPush.hpp"
 #include "../../sdk/SpineAim.hpp"
@@ -472,6 +473,61 @@ int __cdecl body_tilt(void* player, const float* axis3, float degrees, int frame
     return 1;
 }
 
+// aim_pitch (version 44): per player, the pitch axis / angle and the game frame it lasts to; SpineAim asks through the
+// provider (its own: a player may tilt and pitch at once)
+struct AimPitch { uintptr_t player; float axis[3]; float degrees; uint64_t until; };
+AimPitch g_pitches[8];
+bool g_pitch_provider = false;
+bool pitch_provider(uintptr_t player, spine_aim::Request& out) {
+    const uint64_t now = frame_number();
+    for (const AimPitch& pitch : g_pitches) {
+        if (pitch.player != player || pitch.until < now) continue;
+        out.pitch_set = true;
+        out.pitch_deg = pitch.degrees;
+        out.pitch_axis = glm::vec3(pitch.axis[0], pitch.axis[1], pitch.axis[2]);
+        return true;
+    }
+    return false;
+}
+int __cdecl aim_pitch(void* player, const float* dir3, float degrees, int frames) {
+    if (!player) return 0;
+    if (!g_pitch_provider) {
+        if (!spine_aim::add_provider(&pitch_provider)) return 0;
+        g_pitch_provider = true;
+    }
+    const uint64_t now = frame_number();
+    AimPitch* slot = nullptr;
+    for (AimPitch& pitch : g_pitches)
+        if (pitch.player == (uintptr_t)player) { slot = &pitch; break; }
+    if (!slot)
+        for (AimPitch& pitch : g_pitches)
+            if (!pitch.player || pitch.until < now) { slot = &pitch; break; }
+    if (!slot) return 0;
+    // the axis: the horizontal aim direction x up, so a positive angle raises the aim
+    const float across = dir3 ? std::sqrt(dir3[0] * dir3[0] + dir3[2] * dir3[2]) : 0.0f;
+    if (frames <= 0 || across < 1e-6f) {
+        slot->player = 0;
+        return 1;
+    }
+    slot->player = (uintptr_t)player;
+    slot->axis[0] = -dir3[2] / across;
+    slot->axis[1] = 0.0f;
+    slot->axis[2] = dir3[0] / across;
+    slot->degrees = degrees;
+    slot->until = now + (uint64_t)frames;
+    return 1;
+}
+
+// aim_view (version 44): ThirdPersonAim's shoulder camera and crosshair for a move (mods/ThirdPersonAim, tps::request_view)
+int __cdecl aim_view(void* player, float* point3) {
+    if (!player) return 0;
+    tps::request_view((uintptr_t)player);
+    float point[3];
+    if (!tps::view_point((uintptr_t)player, point)) return 0;
+    if (point3) { point3[0] = point[0]; point3[1] = point[1]; point3[2] = point[2]; }
+    return 1;
+}
+
 int __cdecl camera_hold(void* player, int frames, float follow) {
     return camera_focus::hold((uintptr_t)player, frames, follow) ? 1 : 0;
 }
@@ -869,6 +925,44 @@ void __cdecl sound(void* player, int bank, int id, void* owner, int joint, const
     }
 }
 
+// version 46: a request of a sound-request file loaded by its path (rSoundRequest::setup 0x9129A0 loads its packages
+// with it), kept for the session: a character's sound played where its own bank isn't loaded (boss Dante's Buster slam
+// for Nero's Izuna Drop on the NG3 enemies, from a small bank of its own)
+constexpr uintptr_t kSoundRequestDti = 0x00EAD7E0;   // rSoundRequest::DTI
+struct LoadedSoundFile { char path[128]; void* resource; };
+LoadedSoundFile g_sound_files[16] = {};
+
+void* sound_file_bank(const char* path) {
+    for (const LoadedSoundFile& file : g_sound_files)
+        if (file.resource && _stricmp(file.path, path) == 0) return file.resource;
+    char buffer[128];
+    strncpy_s(buffer, path, _TRUNCATE);
+    void* resource = devil4_sdk::get_stuff_from_files(reinterpret_cast<MtDTI*>(kSoundRequestDti), buffer, 1);
+    if (!resource) return nullptr;
+    for (LoadedSoundFile& file : g_sound_files) {
+        if (file.resource) continue;
+        strncpy_s(file.path, path, _TRUNCATE);
+        file.resource = resource;   // its reference kept: never unloaded under a queued request
+        break;
+    }
+    return resource;
+}
+
+int __cdecl sound_file(const char* path, int id, void* owner, const float* pos3) {
+    if (!path || !*path || std::strlen(path) >= sizeof(LoadedSoundFile::path) || id < 0 || !owner) return 0;
+    void* bank = sound_file_bank(path);
+    if (!bank) return 0;
+    if (pos3) {
+        const float position[4] = {pos3[0], pos3[1], pos3[2], 0.0f};
+        request_se(bank, id, reinterpret_cast<uintptr_t>(owner), position, 1, 0, 0);
+    } else {
+        float position[4] = {};
+        std::memcpy(position, reinterpret_cast<const float*>(reinterpret_cast<uintptr_t>(owner) + 0x30), 12);   // uCoord::mPos
+        request_se(bank, id, reinterpret_cast<uintptr_t>(owner), position, 1, 1, kSoundPositionCallback);
+    }
+    return 1;
+}
+
 void __cdecl sound_stop(void* player, int bank, int id) {
     const float position[4] = {};
     request_se(player_bank(player, bank), id, static_cast<uintptr_t>(-1), position, 2, 0, 0);
@@ -1134,6 +1228,9 @@ const dmc4_players_api g_players = {
     camera_hold,
     camera_shake,
     pad_vibration,
+    aim_pitch,
+    aim_view,
+    sound_file,
 };
 
 } // namespace

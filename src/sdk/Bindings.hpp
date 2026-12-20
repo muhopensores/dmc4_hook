@@ -55,6 +55,7 @@ struct Action {
     uint32_t pad;    // pad button mask (sSave mActBtn bits), 0 = none
     uint32_t key;    // Windows key code, 0 = none
     uint32_t with;   // interface bits (uPlayer +0x140C) that must be held, 0 = none
+    bool bindable;   // false: bind="false" in the character file, fixed on its defaults, not on the key-config pages
 };
 
 int action_count(int character);
