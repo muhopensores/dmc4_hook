@@ -24,7 +24,8 @@ constexpr int kMaxUnits = 8;
 // The pieces of Dante's cockpit a character file can hide (bits of a mask)
 enum Piece : uint32_t {
     kHp = 1u << 0, kDt = 1u << 1, kStyle = 1u << 2, kPandora = 1u << 3, kGuard = 1u << 4, kWeapons = 1u << 5,
-    kGoldOrb = 1u << 6,
+    kGoldOrb = 1u << 6, kRank = 1u << 7,   // kRank: the style rank meter (D .. SSS, slot 37)
+    kReticle = 1u << 8,                    // the lock-on reticle (uLockOnDante, drawn on its own: Dante-based characters)
 };
 
 // Called after the cockpit's move, each frame: shown = the HUD is up (Dante's own pieces run only then), alpha = its

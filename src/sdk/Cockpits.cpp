@@ -21,6 +21,12 @@ namespace {
 constexpr uintptr_t kCockpitVtable = 0x00BC7448;
 constexpr int kSlotDelete = 0, kSlotMove = 6, kSlotDraw = 19, kSlotHp = 25, kSlotDt = 27, kSlotStyle = 45,
               kSlotPandora = 46, kSlotGuard = 47, kSlotWeapons = 48, kSlotGoldOrb = 49;
+constexpr int kSlotRank = 37;
+// the lock-on reticle (uLockOnDante: a uDevilCock of its own, made by uCockpitMgr 0x507473; it has no player, it shows
+// the game's player's target): its own vtable's draw slot wrapped, so `reticle` hides it while the game's player is a
+// character that hides it (Nero-based characters' uLockOnCock 0xBDE4D0 isn't wrapped yet)
+constexpr uintptr_t kReticleVtable = 0x00BDE470;
+constexpr int kReticleSlotDraw = 9;   // uDevilCock::draw 0x532F50 (thiscall, cDraw*; retn 4)   // sub_5017E0: the style rank meter (D .. SSS) from sStylishCount, thiscall, no arguments
 
 // the cockpit's show state (sub_4FEF60): +0x1D0 float frames left shown (120 on a change), +0x1D4 u8 shown, +0xEA u8
 // alpha, +0x88 float fade frames (255 - 17 a frame after the hold)
@@ -63,6 +69,7 @@ std::vector<uintptr_t> g_plain;      // cockpits looked at and left alone, with 
 std::vector<uintptr_t> g_plain_player;
 std::vector<Tick> g_ticks;
 uintptr_t g_original[54] = {};
+uintptr_t g_reticle_draw = 0;
 uintptr_t g_unit_vtable[kUnitVtableSlots] = {};
 std::vector<Patch::Ptr> g_patches;
 int g_state = 0;   // 0 not yet, 1 in, -1 failed
@@ -89,6 +96,8 @@ uint32_t piece_of(const std::string& name) {
     if (name == "guard") return kGuard;
     if (name == "weapons") return kWeapons;
     if (name == "goldorb") return kGoldOrb;
+    if (name == "rank") return kRank;
+    if (name == "reticle") return kReticle;
     return 0;
 }
 
@@ -207,7 +216,7 @@ void refresh(uintptr_t cockpit) {
     instance.character = player_types::of(player);
     for (const std::string& name : files->cockpit.hide) {
         const uint32_t piece = piece_of(name);
-        if (!piece) spdlog::warn("Cockpits: unknown piece \"{}\" in hide= (hp dt style pandora guard weapons goldorb)", name);
+        if (!piece) spdlog::warn("Cockpits: unknown piece \"{}\" in hide= (hp dt style pandora guard weapons goldorb rank reticle)", name);
         instance.hidden |= piece;
     }
     for (const auto& unit_files : files->cockpit.units) {
@@ -284,6 +293,16 @@ void __fastcall cockpit_guard(uintptr_t cockpit, void*, int alpha) {
 void __fastcall cockpit_weapons(uintptr_t cockpit, void*) {
     if (!hidden(cockpit, kWeapons)) reinterpret_cast<MoveFn>(g_original[kSlotWeapons])(cockpit, nullptr);
 }
+int __fastcall reticle_draw(uintptr_t reticle, void*, uintptr_t draw) {
+    const uintptr_t player = reinterpret_cast<uintptr_t>(devil4_sdk::get_local_player());
+    for (const Instance& instance : g_instances) {
+        if (player && instance.player == player && (instance.hidden & kReticle)) return 0;
+    }
+    return reinterpret_cast<DrawFn>(g_reticle_draw)(reticle, nullptr, draw);
+}
+void __fastcall cockpit_rank(uintptr_t cockpit, void*) {
+    if (!hidden(cockpit, kRank)) reinterpret_cast<MoveFn>(g_original[kSlotRank])(cockpit, nullptr);
+}
 void __fastcall cockpit_gold_orb(uintptr_t cockpit, void*, int alpha) {
     if (!hidden(cockpit, kGoldOrb)) reinterpret_cast<AlphaFn>(g_original[kSlotGoldOrb])(cockpit, nullptr, alpha);
 }
@@ -313,12 +332,16 @@ bool install() {
         {kSlotDt, (uintptr_t)&cockpit_dt},         {kSlotStyle, (uintptr_t)&cockpit_style},
         {kSlotPandora, (uintptr_t)&cockpit_pandora}, {kSlotGuard, (uintptr_t)&cockpit_guard},
         {kSlotWeapons, (uintptr_t)&cockpit_weapons}, {kSlotGoldOrb, (uintptr_t)&cockpit_gold_orb},
+        {kSlotRank, (uintptr_t)&cockpit_rank},
     };
     for (const auto& wrap : wraps) {
         const uintptr_t slot_address = kCockpitVtable + wrap.slot * 4;
         g_original[wrap.slot] = *reinterpret_cast<const uintptr_t*>(slot_address);   // OwnObject's guards on 46-48 chain
         g_patches.push_back(slot_patch(slot_address, wrap.function));
     }
+    const uintptr_t reticle_slot = kReticleVtable + kReticleSlotDraw * 4;
+    g_reticle_draw = *reinterpret_cast<const uintptr_t*>(reticle_slot);
+    g_patches.push_back(slot_patch(reticle_slot, (uintptr_t)&reticle_draw));
     spdlog::info("Cockpits: Dante's cockpit slots wrapped (characters with a <cockpit> get their own HUD)");
     g_state = 1;
     return true;

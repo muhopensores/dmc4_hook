@@ -18,6 +18,7 @@
 #include "../../sdk/HitSlots.hpp"
 #include "../../sdk/PlayerCalls.hpp"
 #include "../../sdk/CommandOverrides.hpp"
+#include "../../mods/EnemyTracker.hpp"
 #include "../../sdk/PerfectDodge.hpp"
 #include "../../sdk/CameraFocus.hpp"
 #include "../../sdk/SlowTime.hpp"
@@ -879,6 +880,21 @@ float __cdecl hit_points(void* player, float* max) {
     return typed_player->mDamage.mgr.mHitPoint;
 }
 
+// version 49: any unit's life: a player's, or an enemy's uDamage at its kind's offset (EnemyTracker's table)
+float __cdecl unit_hit_points(void* unit, float* max) {
+    if (max) *max = 0.0f;
+    if (!unit) return -1.0f;
+    if (actor(unit)) return hit_points(unit, max);
+    constexpr int kEnemyLine = 15;
+    constexpr uintptr_t kEnemyId = 0x1410, kHitPoint = 0x18, kMaxHitPoint = 0x1C;
+    if (!devil4_sdk::check_exists_in_moveline(unit, kEnemyLine)) return -1.0f;
+    const uintptr_t enemy = reinterpret_cast<uintptr_t>(unit);
+    const int offset = EnemyTracker::get_enemy_specific_damage_offset(*reinterpret_cast<const int*>(enemy + kEnemyId));
+    if (offset == 0) return -1.0f;
+    if (max) *max = *reinterpret_cast<const float*>(enemy + offset + kMaxHitPoint);
+    return *reinterpret_cast<const float*>(enemy + offset + kHitPoint);
+}
+
 float __cdecl dt_gauge(void* player, float* max) {
     if (!actor(player)) return 0.0f;
     const uPlayer* typed_player = static_cast<const uPlayer*>(player);
@@ -1271,6 +1287,7 @@ const dmc4_players_api g_players = {
     sound_file,
     incoming_hit,
     start_slow_freeze,
+    unit_hit_points,
 };
 
 } // namespace

@@ -43,7 +43,7 @@ extern "C" {
 #endif
 
 #define DMC4_PLUGIN_ABI 1          /* breaking changes: a plugin built for another ABI isn't loaded */
-#define DMC4_PLUGIN_API_VERSION 48 /* additions: functions appended to dmc4_api (and to the tables it points to) */
+#define DMC4_PLUGIN_API_VERSION 49 /* additions: functions appended to dmc4_api (and to the tables it points to) */
 
 #define DMC4_PLUGIN_EXPORT DMC4_EXTERN_C __declspec(dllexport)
 #define DMC4_PLUGIN_ABI_EXPORT() DMC4_PLUGIN_EXPORT uint32_t dmc4_plugin_abi(void) { return DMC4_PLUGIN_ABI; }
@@ -675,6 +675,11 @@ typedef struct dmc4_players_api {
      * dodge, the user 2026-12-21). Follows the freeze's own setting ("Slow time: everything"). 1 = started, 0 = that
      * setting off or netplay */
     int (*slow_freeze)(void* player);
+    /* ---- version 49 ---- */
+    /* any unit's hit points and maximum (into *max, may be NULL): a player's (hit_points), or an enemy's on the enemy
+     * line (its uDamage at the kind's own offset, EnemyTracker's table: mHitPoint +0x18, mMaxHitPoint +0x1C). -1 = not
+     * known (another unit, an enemy kind without an entry): for a HUD showing the lock-on target's life (Ryu's) */
+    float (*unit_hit_points)(void* unit, float* max);
 } dmc4_players_api;
 
 /* ---- rooms (api->rooms, version 4): new room classes, derived from the game's ----
@@ -1069,7 +1074,7 @@ typedef struct dmc4_weapons_api {
 
 /* ---- the HUD (api->hud, version 20) ----
  * A character whose character file has <cockpit hide="..."><unit layout= anm= texture=/></cockpit> gets Dante's cockpit
- * with the hidden pieces off (hp dt style pandora guard weapons goldorb) and its own sprite layouts (units 1..: a .sprmap,
+ * with the hidden pieces off (hp dt style pandora guard weapons goldorb rank reticle) and its own sprite layouts (units 1..: a .sprmap,
  * its .anm frames and texture each, drawn with the cockpit, 1280 x 720 HUD pixels). Unit 0 is the cockpit's own layout.
  * The plugin animates the units from its tick by writing their sprites (frame, position, scale, colour, ...); the game
  * draws whatever they hold. The game shows the HUD for 120 frames after something changes (HP, DT, orbs...), then fades
