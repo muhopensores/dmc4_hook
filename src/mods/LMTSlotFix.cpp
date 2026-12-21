@@ -8,6 +8,8 @@
 // bool LMTSlotFix::mod_enabled = false;
 
 uintptr_t LMTSlotFix::jmp_ret1 = NULL;
+uintptr_t LMTSlotFix::jmp_ret2 = NULL;
+constexpr uintptr_t script_done = 0x42B945;   // cCharTblMgr::update: mIsDone = 1; pop ebx; retn
 constexpr uintptr_t detour1_default_jmp = 0x42B945;
 constexpr uintptr_t detour1_jmp         = 0x42B945;
 
@@ -92,11 +94,54 @@ naked void detour1() {
     }
 }
 
+// The cancel-script cursor checked at every command (Vibed\RE\chartbl_ctn_hang.md, fix 3): cCharTblMgr::update's loop
+// head 0x42B8F0 reads the cursor (mov edx,[ecx+10h]; movzx eax,byte [edx]). A motion of a runtime-filled bank (the
+// motion registry: plugin characters' LMTs) whose slot is past its .ctn table's marker gets a garbage cursor, and the
+// game read outside the buffer and crashed there (Ryu's charged Windmill, then his damage motions, 2026-12-21: dumps
+// at 0x42B8F3 movzx [edx]). A cursor outside the rCharTbl's buffer (mpRsrcTop +0x60, mSize +0x50; 8 bytes kept for
+// the longest command), an unknown opcode or a wait mode / contact index over 1 ends the script as FF does: that
+// motion gets no more contact changes (no cancel windows from it), instead of a crash or a hang.
+naked void detour2() {
+    _asm {
+            mov   edx, [ecx+0x10]        // the cursor (the replaced instruction)
+            push  esi
+            mov   esi, [ecx+0x04]        // mpRsrc (rCharTbl)
+            test  esi, esi
+            jz    bad
+            mov   eax, [esi+0x60]        // the file as loaded
+            cmp   edx, eax
+            jb    bad
+            add   eax, [esi+0x50]        // its end
+            sub   eax, 8
+            cmp   edx, eax
+            ja    bad
+            movzx eax, byte ptr [edx]
+            cmp   al, 0xFF
+            je    ok
+            cmp   al, 3
+            ja    bad
+            je    ok                     // a jump: its target is checked here on the next command
+            cmp   byte ptr [edx+1], 1    // wait mode / contact index: 0 or 1
+            ja    bad
+        ok:
+            pop   esi
+            movzx eax, byte ptr [edx]    // the replaced instruction
+            jmp   [LMTSlotFix::jmp_ret2]
+        bad:
+            pop   esi
+            jmp   script_done
+    }
+}
+
 std::optional<std::string> LMTSlotFix::on_initialize() {
     if (!install_hook_offset(0x2B8FF, hook1, &detour1, &jmp_ret1, 5))
     {
         spdlog::error("Failed to init LMTSlotFix mod1\n");
         return "Failed to init LMTSlotFix mod1";
+    }
+    if (!install_hook_offset(0x2B8F0, hook2, &detour2, &jmp_ret2, 6)) {
+        spdlog::error("Failed to init LMTSlotFix mod2\n");
+        return "Failed to init LMTSlotFix mod2";
     }
     return Mod::on_initialize();
 }
