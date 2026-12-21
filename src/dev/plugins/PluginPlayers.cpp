@@ -963,6 +963,42 @@ int __cdecl sound_file(const char* path, int id, void* owner, const float* pos3)
     return 1;
 }
 
+// version 47: the hit coming at a player (a class's slot 83, procBeforeDamageCalc, gets the attacker's collision group)
+static_assert(offsetof(cCollisionGroup, mAttackStatus) == 0xA4);   // damageMessage 0x7AD9C7 reads mAttackID at +0xB4
+constexpr uintptr_t kGroupManager = 0x98;    // cCollisionGroup::mpCollisionMgr
+constexpr uintptr_t kReportActor = 0xD8;     // uCollisionMgr::mpReportActor (sdk/PerfectDodge reads it the same way)
+
+int __cdecl incoming_hit(void* player, void* attacker_group, dmc4_enemy_hit* out) {
+    if (!attacker_group || !out) return 0;
+    std::memset(out, 0, sizeof *out);
+    const auto* group = static_cast<const cCollisionGroup*>(attacker_group);
+    const kAttackStatus& status = group->mAttackStatus;
+    std::memcpy(out->name, status.mAsName, sizeof out->name);
+    out->name[sizeof out->name - 1] = 0;
+    out->damage = status.mDamageValue;
+    out->attack_level = status.mAttackLv;
+    out->attack_level_interrupt = status.mAttackLvI;
+    out->attack_level_blown = status.mAttackLvB;
+    out->damage_type = status.mDamageType;
+    out->damage_type_interrupt = status.mDamageTypeI;
+    out->damage_type_blown = status.mDamageTypeB;
+    out->blown_angle_type = status.mBlownAngleType;
+    const uintptr_t manager = *reinterpret_cast<const uintptr_t*>(reinterpret_cast<uintptr_t>(attacker_group) + kGroupManager);
+    const uintptr_t attacker = manager ? *reinterpret_cast<const uintptr_t*>(manager + kReportActor) : 0;
+    out->attacker = reinterpret_cast<void*>(attacker);
+    if (attacker && player) {
+        const float* from = reinterpret_cast<const float*>(attacker + 0x30);   // uCoord::mPos
+        const float* to = reinterpret_cast<const float*>(reinterpret_cast<uintptr_t>(player) + 0x30);
+        const float across_x = to[0] - from[0], across_z = to[2] - from[2];
+        const float length = std::sqrt(across_x * across_x + across_z * across_z);
+        if (length > 1e-3f) {
+            out->knock_direction[0] = across_x / length;
+            out->knock_direction[2] = across_z / length;
+        }
+    }
+    return 1;
+}
+
 void __cdecl sound_stop(void* player, int bank, int id) {
     const float position[4] = {};
     request_se(player_bank(player, bank), id, static_cast<uintptr_t>(-1), position, 2, 0, 0);
@@ -1098,6 +1134,8 @@ int __cdecl dodge_sensor(void* player) {
     return actor(player) && perfect_dodge::spawn_sensor((uintptr_t)player) ? 1 : 0;
 }
 int __cdecl start_slow_time(void* player) { return actor(player) && slow_time::start((uintptr_t)player) ? 1 : 0; }
+// version 48: the freeze alone
+int __cdecl start_slow_freeze(void* player) { return actor(player) && slow_time::start_freeze((uintptr_t)player) ? 1 : 0; }
 
 // version 27: player 1's pick, rollback ranges
 const char* __cdecl player1_pick() { return character_select::player1(); }
@@ -1231,6 +1269,8 @@ const dmc4_players_api g_players = {
     aim_pitch,
     aim_view,
     sound_file,
+    incoming_hit,
+    start_slow_freeze,
 };
 
 } // namespace

@@ -41,6 +41,7 @@ extern bool universal_enabled;   // the universal phase (default on)
 extern bool world_enabled;       // the world phase (default on)
 
 bool start(uintptr_t player);    // false when both phases are off, netplay runs or no frame hook
+bool start_freeze(uintptr_t player);   // the universal phase alone (no world phase after it); false when it's off
 void stop();                     // ends it now (rates back)
 void install_test();             // DMC4_TEST_SLOW=<ticks>[:<player>] (dev builds): a start every <ticks> session ticks
 bool active();

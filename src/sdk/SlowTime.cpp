@@ -37,6 +37,7 @@ struct State {
     uintptr_t room = 0;
     float elapsed = 0.0f;
     float saved_player = 1.0f, saved_enemy = 1.0f, saved_room = 1.0f;
+    bool freeze_only = false;   // start_freeze: the universal phase, then off (no world phase)
 } g_state;
 int g_frame_hook = 0;
 bool slowing() { return g_state.phase != kOff; }   // slow time runs
@@ -253,7 +254,7 @@ void tick() {
     }
     g_state.elapsed += 1.0f;
     if (g_state.phase == kUniversal && g_state.elapsed >= kUniversalFrames) {
-        if (!world_enabled) {
+        if (!world_enabled || g_state.freeze_only) {
             finish();
             return;
         }
@@ -350,8 +351,8 @@ bool install_hooks() {
 
 // the start is game state (a perfect dodge in the collision pass, the same on every machine): the phase and the rates
 // begin here, the grade and after-images follow at the next shown frame
-bool start(uintptr_t player) {
-    if (!player || (!universal_enabled && !world_enabled)) return false;
+bool start_phases(uintptr_t player, bool freeze_only) {
+    if (!player || (!universal_enabled && (freeze_only || !world_enabled))) return false;
     install_effect_gates();
     if (!install_hooks()) return false;
     sWorkRate* rates = work_rates();
@@ -366,6 +367,7 @@ bool start(uintptr_t player) {
     g_state.owner = player;
     g_state.room = current_room();
     g_state.elapsed = 0.0f;
+    g_state.freeze_only = freeze_only;
     if (universal_enabled) {
         g_state.phase = kUniversal;
     } else {
@@ -376,6 +378,9 @@ bool start(uintptr_t player) {
     g_trail_timer = 0.0f;
     return true;
 }
+
+bool start(uintptr_t player) { return start_phases(player, false); }
+bool start_freeze(uintptr_t player) { return start_phases(player, true); }
 
 void install_test() {
     const char* value = test_switch("DMC4_TEST_SLOW");

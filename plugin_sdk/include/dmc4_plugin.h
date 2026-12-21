@@ -43,7 +43,7 @@ extern "C" {
 #endif
 
 #define DMC4_PLUGIN_ABI 1          /* breaking changes: a plugin built for another ABI isn't loaded */
-#define DMC4_PLUGIN_API_VERSION 46 /* additions: functions appended to dmc4_api (and to the tables it points to) */
+#define DMC4_PLUGIN_API_VERSION 48 /* additions: functions appended to dmc4_api (and to the tables it points to) */
 
 #define DMC4_PLUGIN_EXPORT DMC4_EXTERN_C __declspec(dllexport)
 #define DMC4_PLUGIN_ABI_EXPORT() DMC4_PLUGIN_EXPORT uint32_t dmc4_plugin_abi(void) { return DMC4_PLUGIN_ABI; }
@@ -320,6 +320,7 @@ typedef struct dmc4_player_class {
 #define DMC4_CLASS_NO_LOCKON_ROLL 0x8u
 
 /* ---- the players (api->players, version 3): which player is which, with and without co-op ---- */
+struct dmc4_enemy_hit;   /* (version 47) players->incoming_hit fills one; defined with the enemies' API below */
 typedef struct dmc4_players_api {
     uint32_t size;   /* sizeof(dmc4_players_api) in the hook: functions are only appended */
 
@@ -657,6 +658,23 @@ typedef struct dmc4_players_api {
      * position, or at pos3 in game cm when pos3 isn't NULL). For a sound whose character isn't loaded (a small bank of
      * the plugin's own). 1 = requested, 0 = no such file / no owner */
     int (*sound_file)(const char* request_path, int id, void* owner, const float* pos3);
+    /* ---- version 47 ---- */
+    /* the hit coming at a player, for a class's slot 83 (procBeforeDamageCalc: uPlayer::damageMessage 0x7AD950 calls
+     * it as (player, attacker_group, own_group) before any damage, past the invincibility checks; answering 1 skips the
+     * whole hit: damage, the DT gain from it, the hit reaction, blood, the style rank drop; 0 lets it through, so
+     * call the base's slot 83 then: Dante's holds Royalguard Release). attacker_group is that slot's first argument (a
+     * cCollisionGroup); fills `out` with its attack entry (the attacker's .atk kAttackStatus as the group carries it),
+     * the attacker (the group's collision manager's report actor: an enemy, a shell, another player; its position is
+     * uCoord's) and, in knock_direction, the unit direction from the attacker to the player across the floor (y 0;
+     * 0 0 0 when they share a spot). kind and serial are 0. Enemy grabs don't come this way (their own grab messages),
+     * nor do the attacks checkPressureDamage takes. 1 = filled, 0 = no group */
+    int (*incoming_hit)(void* player, void* attacker_group, struct dmc4_enemy_hit* out);
+    /* ---- version 48 ---- */
+    /* slow time's freeze alone (slow_time's first phase: everything, the player included, slowed for a moment, with its
+     * grade), without the world phase after it: for a character whose dodge shouldn't give a witch time (Ryu's just
+     * dodge, the user 2026-12-21). Follows the freeze's own setting ("Slow time: everything"). 1 = started, 0 = that
+     * setting off or netplay */
+    int (*slow_freeze)(void* player);
 } dmc4_players_api;
 
 /* ---- rooms (api->rooms, version 4): new room classes, derived from the game's ----
