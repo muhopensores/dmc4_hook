@@ -4,8 +4,8 @@ class sMouse {
 public:
     char pad_0000[144];       // 0x0000
     bool m_show_mouse_cursor; // 0x0090
-    bool N00000272;           // 0x0091
-    bool N00000276;           // 0x0092
+    bool m_should_clip;       // 0x0091
+    bool m_active;            // 0x0092
     char pad_0093[2029];      // 0x0093
 }; // Size: 0x0880
 static_assert(sizeof(sMouse) == 0x880);
