@@ -1,4 +1,5 @@
 #include "PluginHost.hpp"
+#include <intrin.h>
 #include "PluginGame.hpp"
 #include "PluginPlayers.hpp"
 #include "PluginRooms.hpp"
@@ -118,11 +119,42 @@ void stop(dmc4_plugin& p, State state, const std::string& message) {
 struct Crash {
     DWORD code = 0;
     void* address = nullptr;
+    // return addresses found on the stack above the fault (a call instruction before each, inside a loaded module):
+    // the way into the crash, so a plugin crash in game code names the plugin function that called it (2026-12-23: Ryu's
+    // input tick crashed in the game's memcpy and the report said only that)
+    void* callers[8] = {};
+    int caller_count = 0;
 };
+
+// a value on the stack that is a return address: inside a loaded module, after a call (E8 rel32, FF /2 with a register,
+// [reg], [reg+disp8] or [disp32 / reg+disp32])
+bool looks_like_return(uintptr_t value) {
+    HMODULE module = nullptr;
+    if (value < 0x10000 || !GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                                (LPCSTR)value, &module))
+        return false;
+    if (value - (uintptr_t)module < 0x1000 + 6) return false;
+    const uint8_t* code = (const uint8_t*)value;
+    if (code[-5] == 0xE8) return true;
+    if (code[-2] == 0xFF && (code[-1] & 0x38) == 0x10) return true;
+    if (code[-3] == 0xFF && (code[-2] & 0x38) == 0x10) return true;
+    if (code[-6] == 0xFF && (code[-5] & 0x38) == 0x10) return true;
+    return false;
+}
 
 int seh_filter(EXCEPTION_POINTERS* e, Crash* c) {
     c->code = e->ExceptionRecord->ExceptionCode;
     c->address = e->ExceptionRecord->ExceptionAddress;
+    c->caller_count = 0;
+    if (c->code != EXCEPTION_STACK_OVERFLOW) {
+        const uintptr_t stack_base = __readfsdword(4);   // the thread's stack top (TEB StackBase)
+        uintptr_t slot = e->ContextRecord->Esp;
+        const uintptr_t end = slot + 0x8000 < stack_base ? slot + 0x8000 : stack_base;
+        for (; slot + 4 <= end && c->caller_count < 8; slot += 4) {
+            const uintptr_t value = *(const uintptr_t*)slot;
+            if (looks_like_return(value)) c->callers[c->caller_count++] = (void*)value;
+        }
+    }
     return EXCEPTION_EXECUTE_HANDLER;
 }
 
@@ -175,7 +207,21 @@ std::string describe(const Crash& c) {
         char line[MAX_PATH + 128];
         snprintf(line, sizeof line, "%s at %s+0x%X", head, fs::path(name).filename().string().c_str(),
                  unsigned((uintptr_t)c.address - (uintptr_t)mod));
-        return line;
+        std::string text = line;
+        if (c.caller_count > 0) text += ", from";
+        for (int index = 0; index < c.caller_count; ++index) {
+            HMODULE caller_module = nullptr;
+            char caller_name[MAX_PATH] = "";
+            if (!GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                    (LPCSTR)c.callers[index], &caller_module) ||
+                !GetModuleFileNameA(caller_module, caller_name, MAX_PATH))
+                continue;
+            char part[MAX_PATH + 32];
+            snprintf(part, sizeof part, " %s+0x%X", fs::path(caller_name).filename().string().c_str(),
+                     unsigned((uintptr_t)c.callers[index] - (uintptr_t)caller_module));
+            text += part;
+        }
+        return text;
     }
     char line[128];
     snprintf(line, sizeof line, "%s at 0x%p", head, c.address);

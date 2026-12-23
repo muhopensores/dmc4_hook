@@ -68,7 +68,9 @@ struct TpsAim {
     uint8_t  lmb_last = 0;         // +0x90 the left mouse button was down last tick
     uint8_t  virtual_bit = 0;      // +0x91 the lock-on bit in his mBtnOn is ThirdPersonAim's this tick
     uint8_t  legs_scaled = 0;      // +0x92 his legs' motion speed is the strafe factor
-    uint8_t  pad_93[0x0D] = {};
+    uint8_t  pad_93 = 0;
+    float    enter = 1.0f;         // +0x94 a move's view (request_view) easing in from the game's camera: 0 .. 1
+    uint8_t  pad_98[0x08] = {};
 };
 static_assert(sizeof(TpsAim) == 0xA0, "TpsAim: 0xA0 bytes of UPlayerExt");
 

@@ -85,6 +85,9 @@ void __cdecl look_along(dmc4_shell s, const float* d) { player_shells::look_alon
 void __cdecl set_velocity(dmc4_shell s, const float* v, int wall) { player_shells::set_velocity(s, v, wall != 0); }
 int __cdecl set_model(dmc4_shell s, const char* path) { return player_shells::set_model(s, path) ? 1 : 0; }
 void __cdecl show(dmc4_shell s, int visible) { player_shells::show(s, visible != 0); }
+int __cdecl play_motion(dmc4_shell s, const char* lmt, int block, float speed) {
+    return player_shells::play_motion(s, lmt, block, speed) ? 1 : 0;
+}
 int __cdecl set_collision(dmc4_shell s, int g, int e, float life, int through) {
     return player_shells::set_collision(s, g, e, life, through != 0) ? 1 : 0;
 }
@@ -121,6 +124,7 @@ const dmc4_shells_api g_shells = {
     list,
     effect,
     spawn_with,
+    play_motion,
 };
 
 } // namespace

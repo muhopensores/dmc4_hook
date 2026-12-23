@@ -457,6 +457,9 @@ namespace devil4_sdk {
 	MtObject* __stdcall effect_generator(char* efl_path, void* uPlayer_old, uint8_t op, uint32_t Group, uint32_t Material, bool isStationary,
             float* PosBuffer, float* RotBuffer) {
 		MtObject* eflObject = read_efl_file(efl_path);
+        // a missing file: no effect (the init below releases the list, and a null one crashed: a plugin's UT aura
+        // spawned before its files were installed, 2026-12-22)
+        if (!eflObject) return nullptr;
         MtObject* uDevil4Effect = uDevil4Effect_constructor(mt_allocate_heap(0x200, 0x10));
         spawn_or_something((void*)0x00E552CC, uDevil4Effect, op);
         if (!isStationary)

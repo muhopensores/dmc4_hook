@@ -56,6 +56,8 @@ bool spawn(uintptr_t player);         // one copy of this player now (his tick o
 // one copy in a colour of its own (whatever the settings): the glowing edges in rgb, at strength alpha before it fades;
 // the glow's reach / power and the hold / fade times are the settings'
 bool spawn_tinted(uintptr_t player, const float rgb[3], float alpha);
+// spawn_tinted whose glow reach / brightness go from shape[0] / shape[2] to shape[1] / shape[3] over the copy's life
+bool spawn_shaped(uintptr_t player, const float rgb[3], float alpha, const float shape[4]);
 void trail_request(uintptr_t player); // a mod's move wants the trail: call it on every tick it does (the next tick reads it)
 
 } // namespace after_image

@@ -43,7 +43,7 @@ extern "C" {
 #endif
 
 #define DMC4_PLUGIN_ABI 1          /* breaking changes: a plugin built for another ABI isn't loaded */
-#define DMC4_PLUGIN_API_VERSION 49 /* additions: functions appended to dmc4_api (and to the tables it points to) */
+#define DMC4_PLUGIN_API_VERSION 54 /* additions: functions appended to dmc4_api (and to the tables it points to) */
 
 #define DMC4_PLUGIN_EXPORT DMC4_EXTERN_C __declspec(dllexport)
 #define DMC4_PLUGIN_ABI_EXPORT() DMC4_PLUGIN_EXPORT uint32_t dmc4_plugin_abi(void) { return DMC4_PLUGIN_ABI; }
@@ -233,6 +233,10 @@ typedef struct dmc4_game_api {
      * <hide>): set3 isn't NULL = *set becomes it. Returns the value (after any set), -1 = not a uDevil4Model. The game
      * rarely writes it for a player's sub-models (a camera fade of a model on a move line can): write it every frame */
     float (*model_transparency)(void* model, const float* set);
+    /* ---- version 50 ---- */
+    /* the next unit on the same line after `unit` (cUnit::mp_next_unit), NULL at the end: with line_top, a walk over a
+     * line's units (Ryu's plugin: new enemies on the enemy line) */
+    void* (*line_next)(void* unit);
 } dmc4_game_api;
 
 /* ---- player classes (api->players, version 10): new characters made from the game's ----
@@ -680,6 +684,23 @@ typedef struct dmc4_players_api {
      * line (its uDamage at the kind's own offset, EnemyTracker's table: mHitPoint +0x18, mMaxHitPoint +0x1C). -1 = not
      * known (another unit, an enemy kind without an entry): for a HUD showing the lock-on target's life (Ryu's) */
     float (*unit_hit_points)(void* unit, float* max);
+    /* ---- version 51 ---- */
+    /* the player's defend entry in use (uPlayer +0x166C) = entry `index` of his own .dfd (rDefendStatusData; Dante's:
+     * 0 d-normal, 1 no-deffend, 2 d-majin = DT): kDefendStatus mResist[3] scale the damage he takes by the attack's
+     * kind (uDamage::calc 0x51BE10), mMaxInterrupt[5] / mMaxBlown[5] are the attack levels he flinches / is knocked
+     * from (-1 = never). Kept until the game sets it again: DT on / off (reqDante / reqMajin: 0 / 2), a room change
+     * (setAreaTransfer), setup (0). For armor states (Ryu's Flame Phoenix). 1 = set, 0 = no such entry / not a player */
+    int (*defend_entry)(void* player, int index);
+    /* ---- version 53 ---- */
+    /* aim_view without the crosshair drawn (the shoulder camera, its right-stick turn and the crosshair's point in point3
+     * as aim_view): for aims that mark their targets themselves */
+    int (*aim_view_plain)(void* player, float* point3);
+    /* ---- version 54 ---- */
+    /* afterimage_tinted whose glow changes over the copy's life (hold + fade): shape4 = {reach at the start, reach at the
+     * end, brightness at the start, brightness at the end}, eased out from the first to the second (reach 0.02-1: how
+     * far the glow reaches in from the outline, 1 fills the copy; brightness 0-4, the AfterImage setting's 1 = normal).
+     * Call from the player's tick. 1 = made */
+    int (*afterimage_shaped)(void* player, const float* rgb3, float alpha, const float* shape4);
 } dmc4_players_api;
 
 /* ---- rooms (api->rooms, version 4): new room classes, derived from the game's ----
@@ -986,6 +1007,11 @@ typedef struct dmc4_shells_api {
      * <shells>, and any live unit as its owner (an enemy: its projectile; the .col group's kind says whom it hits, as
      * for the enemy's own groups). The shell ends with its owner. 0 = failed */
     dmc4_shell (*spawn_with)(int cls, void* owner, const float* pos3, float yaw, const char* col_path, const char* atk_path);
+    /* ---- version 52 ---- */
+    /* its model (set_model first) plays block `block` of an .lmt (path without extension; loaded into the model's motion
+     * bank 0) at `speed`, from frame 0, advancing each tick (looping as the block's loop frame says; the joints skin the
+     * model). Call again for another block or file. 1 = playing */
+    int (*play_motion)(dmc4_shell shell, const char* lmt_path, int block, float speed);
 } dmc4_shells_api;
 
 /* ---- weapons (api->weapons, version 16): a character's weapons as real game weapons ----

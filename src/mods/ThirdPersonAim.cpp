@@ -1,3 +1,4 @@
+#include "../dev/plugins/PluginHost.hpp"
 #include "ThirdPersonAim.hpp"
 #include "WallRun.hpp"               // wallrun::at and the player offsets; shares no state with WallRun
 #include "../sdk/Collision.hpp"      // the crosshair ray, camera collision
@@ -94,7 +95,7 @@ inline bool mouse_of(uintptr_t pl) { return use_mouse && player_info::has_keyboa
 // with the shoulder camera, its turn and the crosshair point only: no gun pose, gun button, charge, virtual lock-on,
 // facing hold or spine twist (free_aim is false for him; the move turns him itself)
 constexpr ULONGLONG kRequestMs = 100;
-struct ViewRequest { uintptr_t player = 0; ULONGLONG at = 0; };
+struct ViewRequest { uintptr_t player = 0; ULONGLONG at = 0; bool crosshair = true; };
 ViewRequest g_view_requests[4];
 bool requested(uintptr_t pl) {
     if (!pl) return false;
@@ -102,6 +103,13 @@ bool requested(uintptr_t pl) {
     for (const ViewRequest& request : g_view_requests)
         if (request.player == pl && now - request.at < kRequestMs) return true;
     return false;
+}
+// a move's view without the crosshair (API 53 aim_view_plain: NG3 Ryu's Ninpo aim, the user 2026-12-22)
+bool crosshair_wanted(uintptr_t pl) {
+    const ULONGLONG now = GetTickCount64();
+    for (const ViewRequest& request : g_view_requests)
+        if (request.player == pl && now - request.at < kRequestMs) return request.crosshair;
+    return true;
 }
 bool any_requested() {
     const ULONGLONG now = GetTickCount64();
@@ -629,6 +637,27 @@ static uintptr_t viewport0_camera() {
     return cam ? (uintptr_t)cam->viewports[0].mpCamera : 0;
 }
 
+// a move's view's entry (aim_apply): the game's view when it began, as an offset from him and a direction, per player
+struct EnterFrom { uintptr_t player = 0; glm::vec3 offset{0.0f}; glm::vec3 dir{0.0f, 0.0f, 1.0f}; uint64_t start_frame = 0; float yaw = 0.0f; };
+static EnterFrom g_enter_from[4];
+static const EnterFrom& enter_from(uintptr_t pl, uintptr_t cam, uintptr_t off_pos, uintptr_t off_target, bool record) {
+    EnterFrom* slot = &g_enter_from[0];
+    for (EnterFrom& entry : g_enter_from) {
+        if (entry.player == pl) { slot = &entry; break; }
+        if (!entry.player) slot = &entry;
+    }
+    if (record || slot->player != pl) {
+        const glm::vec3 eye = glm::vec3(at<MtVector3>(cam, off_pos));
+        const glm::vec3 look = glm::vec3(at<MtVector3>(cam, off_target)) - eye;
+        slot->player = pl;
+        slot->offset = eye - glm::vec3(at<MtVector3>(pl, pl::mPos));
+        slot->dir = glm::length(look) > 1e-3f ? glm::normalize(look) : glm::vec3(0.0f, 0.0f, 1.0f);
+        slot->start_frame = plugins::frame_number();
+        slot->yaw = std::atan2(slot->dir.x, slot->dir.z);
+    }
+    return *slot;
+}
+
 // The shoulder camera written at `cam`'s position / target / up fields; the aim point from it. A camera runs with its
 // own player as mpPlayer (co-op's context: players 2-4's cameras update in theirs), so each aiming player's own camera
 // becomes his shoulder camera, turned by his right stick (and the mouse for the keyboard's player).
@@ -654,12 +683,36 @@ static void aim_apply(uintptr_t cam, uintptr_t off_pos, uintptr_t off_target, ui
         const glm::vec3 d = glm::vec3(at<MtVector3>(cam, off_target)) - glm::vec3(at<MtVector3>(cam, off_pos));
         s.yaw   = std::atan2(d.x, d.z);
         s.pitch = 0.0f;
+        s.enter = requested(pl) ? 0.0f : 1.0f;
+        enter_from(pl, cam, off_pos, off_target, true);
     }
     const bool read = g_frame != s.delta_frame;  // once per rendered frame: some boss cameras run sync several times a frame
     s.delta_frame = g_frame;
     turn_aim(pl, s.yaw, s.pitch, read);
+    // a move's view (request_view: NG3 Ryu's Ninpo aim) swings round behind him and eases in from the game's camera over
+    // kEnterFrames, as letting go glides back (it snapped in: the user, 2026-12-22)
+    // timed in game frames (plugins::frame_number; g_frame here only moves with on_frame, which a window in the
+    // background skips)
+    constexpr float kEnterFrames = 14.0f;
+    if (s.enter < 1.0f) {
+        const EnterFrom& from = enter_from(pl, cam, off_pos, off_target, false);
+        s.enter = std::min(1.0f, (float)(plugins::frame_number() - from.start_frame) / kEnterFrames);
+        const float t = s.enter, eased = t * t * (3.0f - 2.0f * t);
+        s.yaw = from.yaw + std::remainder(at<float>(pl, pl::mRotateNow) - from.yaw, 6.2831853f) * eased;   // round to his back
+    }
     const Shoulder sh = shoulder_of(pl, s.yaw, s.pitch);
     write_camera(cam, off_pos, off_target, off_up, s, sh, !s.was_aiming, true);
+    if (s.enter < 1.0f) {
+        // from the game's view as it was at the entry, held relative to him (the controller's own output each frame
+        // already starts from the last blended view, so blending from it compounded: the swing took ~6 frames, not 14)
+        const EnterFrom& from = enter_from(pl, cam, off_pos, off_target, false);
+        const glm::vec3 game_eye = glm::vec3(at<MtVector3>(pl, pl::mPos)) + from.offset;
+        const float t = s.enter, eased = t * t * (3.0f - 2.0f * t);
+        const glm::vec3 eye = glm::mix(game_eye, glm::vec3(at<MtVector3>(cam, off_pos)), eased);
+        const glm::vec3 dir = glm::normalize(glm::mix(from.dir, sh.fwd, eased));
+        at<MtVector3>(cam, off_pos) = eye;
+        at<MtVector3>(cam, off_target) = eye + dir * 1000.0f;
+    }
     aim_point(s, sh);
     s.was_aiming = 1;
     s.cam_ms = GetTickCount64();
@@ -952,7 +1005,7 @@ std::optional<std::string> ThirdPersonAim::on_initialize() {
 }
 
 // API 44 aim_view: the request (renewed every tick of the move) and the crosshair point once the camera aims
-void tps::request_view(uintptr_t pl) {
+void tps::request_view(uintptr_t pl, bool crosshair) {
     if (!pl) return;
     const ULONGLONG now = GetTickCount64();
     ViewRequest* slot = nullptr;
@@ -964,6 +1017,7 @@ void tps::request_view(uintptr_t pl) {
     if (!slot) return;
     slot->player = pl;
     slot->at = now;
+    slot->crosshair = crosshair;
 }
 bool tps::view_point(uintptr_t pl, float out[3]) {
     const TpsAim* s = aim_of(pl);
@@ -985,7 +1039,7 @@ void ThirdPersonAim::on_frame(fmilliseconds& dt) {
     for (int i = 0; i < player_info::count(); ++i) {
         const TpsAim* s = aim_of(player_info::player(i));
         float r[4];
-        if (!aiming(s) || !player_info::view_rect(i, r)) continue;
+        if (!aiming(s) || !player_info::view_rect(i, r) || !crosshair_wanted(player_info::player(i))) continue;
         const ImVec2 c(size.x * (r[0] + r[2]) * 0.5f, size.y * (r[1] + r[3]) * 0.5f);
         for (const ImVec2& d : dirs) {
             const ImVec2 a(c.x + d.x * gap, c.y + d.y * gap), b(c.x + d.x * (gap + len), c.y + d.y * (gap + len));

@@ -60,7 +60,7 @@ char  model_paths[2][4][128] = {
 };
 
 namespace {
-struct Tint { float rgb[3]; float alpha; };
+struct Tint { float rgb[3]; float alpha; bool shaped = false; float shape[4] = {}; };   // shape: reach from / to, brightness from / to
 bool spawn_copy(uintptr_t pl, bool warm, const Tint* tint = nullptr);   // (below)
 
 template <class T> inline T& at(uintptr_t base, uintptr_t off) { return *reinterpret_cast<T*>(base + off); }
@@ -176,6 +176,8 @@ struct Clone : CustomUnit<Clone> {
     bool tinted = false;            // a mod's own copy (spawn_tinted): the glow in its own colour, at its own strength
     float tint[3] = { 1.0f, 1.0f, 1.0f };
     float tint_alpha = 1.0f;
+    bool shaped = false;            // spawn_shaped: the glow's reach / brightness change over its life
+    float shape[4] = {};
     int warming = 0;                // frames left of a warm-up: drawn at strength 0, then hidden
 
     explicit Clone(int index) : pool_index(index) {
@@ -346,12 +348,20 @@ struct Clone : CustomUnit<Clone> {
     void apply(float strength) {
         this->strength = strength;
         const float a = std::clamp((tinted ? tint_alpha : opacity) * strength, 0.0f, 1.0f);
+        float reach = rim_reach, power = rim_power;
+        if (shaped) {   // eased out over its life: most of the change early
+            const float life = std::max(hold_frames, 0.0f) + std::max(fade_frames, 0.0f);
+            const float t = life > 0.0f ? std::clamp(age / life, 0.0f, 1.0f) : 1.0f;
+            const float eased = 1.0f - (1.0f - t) * (1.0f - t);
+            reach = std::clamp(shape[0] + (shape[1] - shape[0]) * eased, 0.02f, 1.0f);
+            power = std::clamp(shape[2] + (shape[3] - shape[2]) * eased, 0.0f, 4.0f);
+        }
         for (int k = 0; k < slot_num; ++k) {
             const ModelSlot& s = slots[k];
             if (!s.on) continue;
             const bool lit = s.look == LOOK_GLOW;
             s.m->mTransparency = lit ? 1.0f : a;     // the glow keeps mAlpha at 1 (uDevil4Model::updateMaterial copies this)
-            for (uint32_t i = 0; i < s.saved_num; ++i) rim_glow::set_strength(s.saved[i].mat, lit, a, rim_power, rim_reach);
+            for (uint32_t i = 0; i < s.saved_num; ++i) rim_glow::set_strength(s.saved[i].mat, lit, a, power, reach);
         }
     }
 
@@ -573,6 +583,14 @@ bool spawn_tinted(uintptr_t pl, const float rgb[3], float alpha) {
     return spawn_copy(pl, false, &tint);
 }
 
+bool spawn_shaped(uintptr_t pl, const float rgb[3], float alpha, const float shape[4]) {
+    if (!rgb || !shape) return false;
+    Tint tint{ { rgb[0], rgb[1], rgb[2] }, std::clamp(alpha, 0.0f, 1.0f) };
+    tint.shaped = true;
+    for (int i = 0; i < 4; ++i) tint.shape[i] = shape[i];
+    return spawn_copy(pl, false, &tint);
+}
+
 namespace {
 // warm: made, posed and drawn at strength 0 for a few frames, then hidden. A room's first copy built its models and drew
 // its glow material for the first time mid-dash: a ~30 ms GPU hitch (2560 x 1440), now paid as the room starts.
@@ -607,9 +625,11 @@ bool spawn_copy(uintptr_t pl, bool warm, const Tint* tint) {
     static const float still[3] = {};
     if (hitch_log()) spdlog::info("f{} copy {} {}", g_frame_no, pick->pool_index, warm ? "warms up" : "left");
     pick->tinted = tint != nullptr;
+    pick->shaped = tint && tint->shaped;
     if (tint) {
         for (int i = 0; i < 3; ++i) pick->tint[i] = tint->rgb[i];
         pick->tint_alpha = tint->alpha;
+        for (int i = 0; i < 4; ++i) pick->shape[i] = tint->shape[i];
     }
     pick->activate(pl, (idx >= 0 && idx < kPlayers && g_trails[idx].player == pl) ? g_trails[idx].vel : still);
     if (warm) {

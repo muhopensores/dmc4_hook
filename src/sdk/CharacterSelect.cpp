@@ -13,6 +13,7 @@ namespace {
 std::string g_saved;      // the player's pick (saved)
 std::string g_session;    // a pick for this run only (env, netplay), over the saved one; "" = none
 bool g_session_set = false;
+bool g_env_pick = false;   // DMC4_PLAYER1 / DMC4_VERGIL_PLAYER1 set: a test run's pick, which nothing replaces
 bool g_installed = false;
 
 const std::string& in_force() { return g_session_set ? g_session : g_saved; }
@@ -50,9 +51,11 @@ void install() {
     if (const char* name = std::getenv("DMC4_PLAYER1"); name && *name) {
         g_session = name;
         g_session_set = true;
+        g_env_pick = true;
     } else if (const char* vergil = std::getenv("DMC4_VERGIL_PLAYER1"); vergil && std::strcmp(vergil, "1") == 0) {
         g_session = "Vergil";
         g_session_set = true;
+        g_env_pick = true;
     }
     player_types::on_added(&on_registered);
     if (frame_hooks::install()) frame_hooks::add(frame_hooks::FRAME_END, &on_frame, nullptr, "CharacterSelect");
@@ -60,6 +63,9 @@ void install() {
 }
 
 void set_player1(const char* name, bool keep) {
+    // (a test run's pick stays: the drivers tap A through the mission menu's character prompt, whose decide set the
+    // entry under its cursor and once started a Ryu run as Vergil, 2026-12-23)
+    if (g_env_pick) return;
     const std::string pick = name ? name : "";
     if (keep) {
         g_saved = pick;

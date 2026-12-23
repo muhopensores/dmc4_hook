@@ -21,6 +21,10 @@ constexpr uintptr_t kActionData = 0x1DD0;   // mpActDataTbl: kActionData* {air h
 constexpr uintptr_t kActionDataDevil = 0xC41678, kActionDataHuman = 0xC3FE9C;   // Dante's: 2 air hikes in DT
 // the .dfd (rDefendStatus): its entry table, an entry's data; the entry in use (2 = DT's super armour, 0 = human)
 constexpr uintptr_t kDefendData = 0x1684, kDefendEntries = 0x64, kDefendEntryData = 0xC, kDefendNow = 0x166C;
+// rDefendStatusData: +0x6C the file's buffer (u16 entry count at +6), +0x64 the cDefendStatus* per entry (loader
+// 0x4693D0); the player's entry in use (+0x166C) is written only by setup (entry 0), reqDante / reqMajin (0 / 2),
+// setAreaTransfer and the boss's setDefendStatus
+constexpr uintptr_t kDefendFile = 0x6C, kDefendFileCount = 6;
 // mProcSpdCtrl: mParam[0] (move flag, now, target), mParam[1].mNow, mpWorkRate (cWorkRate*, +4 its rate)
 constexpr uintptr_t kSpeedMove = 0x1460, kSpeedNow = 0x1464, kSpeedTarget = 0x1468, kSpeedOtherNow = 0x1474;
 constexpr uintptr_t kSpeedWorkRate = 0x145C, kWorkRateRate = 4;
@@ -134,6 +138,18 @@ void devil_stats(uintptr_t player, bool devil) {
     if (const uintptr_t work_rate = at<uintptr_t>(player, kSpeedWorkRate)) {
         at<float>(work_rate, kWorkRateRate) = rate * at<float>(player, kSpeedOtherNow);
     }
+}
+
+bool defend_entry(uintptr_t player, int index) {
+    const uintptr_t defend = at<uintptr_t>(player, kDefendData);
+    if (!defend || index < 0) return false;
+    const uintptr_t file = at<uintptr_t>(defend, kDefendFile);
+    const uintptr_t* entries = at<const uintptr_t*>(defend, kDefendEntries);
+    if (!file || !entries || index >= (int)at<uint16_t>(file, kDefendFileCount)) return false;
+    const uintptr_t entry = entries[index];
+    if (!entry || !at<uintptr_t>(entry, kDefendEntryData)) return false;
+    at<uintptr_t>(player, kDefendNow) = at<uintptr_t>(entry, kDefendEntryData);
+    return true;
 }
 
 void set_damage_scale(uintptr_t player, float scale) {

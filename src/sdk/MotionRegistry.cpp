@@ -290,7 +290,11 @@ namespace {
     // each. A rewind (rollback netplay, dev/netplay/HeapSnapshot) puts a model's banks back to an earlier list, or to none,
     // while the records above stay as they were: ensure() then adopts what the banks hold, or puts the list it made before
     // back on, instead of making a new one (a new 1 MB list per rewind ran the Resource heap out).
-    struct Made { std::shared_ptr<Layout> layout; uintptr_t model; int bank; };
+    // Keyed by the model's kind (body / coat), not the model: every player object of a character takes the same lists, as
+    // the game shares a loaded LMT (until 2026-12-23 one list per model, kept for good: each Ultimate Technique clone of
+    // NG3's Ryu, a new object each time, added several MB, and after a few the Resource heap ran out: rMotionList::load
+    // wrote through a failed allocation, 0xB608D7 in a clone's spawn)
+    struct Made { std::shared_ptr<Layout> layout; int kind; int bank; };
     std::unordered_map<uintptr_t, Made> g_made;
 
     PlayerBanks& state_for(uintptr_t pl) {
@@ -353,7 +357,7 @@ namespace {
                 if (!img.has[kind]) continue;
                 const uintptr_t cur = devil4_sdk::get_motion_bank((void*)model, img.bank);
                 auto it = g_made.find(cur);
-                if (it == g_made.end() || it->second.layout != L || it->second.model != model || it->second.bank != img.bank)
+                if (it == g_made.end() || it->second.layout != L || it->second.kind != kind || it->second.bank != img.bank)
                     return false;
                 found.push_back({ model, img.bank, cur });
             }
@@ -397,11 +401,11 @@ namespace {
                 if (!img.has[kind]) continue;
                 uintptr_t list = 0;
                 for (const auto& [made, m] : g_made)
-                    if (m.layout == want && m.model == model && m.bank == img.bank) list = made;
+                    if (m.layout == want && m.kind == kind && m.bank == img.bank) list = made;
                 if (!list) {
                     list = make_list(img.bytes[kind], img.bank);                    // its reference stays the registry's
                     if (!list) { spdlog::error("motion_registry: {} bank {}: the merged LMT did not load", kCharName[c], img.bank); continue; }
-                    g_made[list] = { want, model, img.bank };
+                    g_made[list] = { want, kind, img.bank };
                 }
                 set_motion_list(model, list, img.bank);                             // the model's reference
                 ps.lists[t].push_back({ model, img.bank, list });

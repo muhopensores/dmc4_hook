@@ -26,7 +26,8 @@ namespace move_registry {
     // the state function MoveTable calls every tick while the move is the current attack: (player, atckId)
     typedef void (__stdcall *StateFn)(uintptr_t player, uint32_t atck_id);
 
-    constexpr int kMaxMoves = 256;   // a ported character brings its whole move list (SE Vergil: 67 rows)
+    constexpr int kMaxMoves = 1024;  // a ported character brings its whole move list (SE Vergil: 67 rows; Ryu's NG3 /
+                                     // NG4 actions ~170: 256 filled up on 2026-12-21 and Vergil's moves failed to register)
 
     // A per-player gate (optional): false keeps the id locked for that player. `character` here is the BASE whose table
     // holds the row (sdk/PlayerTypes.hpp); characters built on that base share its rows and ids, so a move of one of

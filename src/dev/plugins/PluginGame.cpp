@@ -44,6 +44,7 @@ float __cdecl style_rank() { return *reinterpret_cast<void**>(kStylishCount) ? d
 int __cdecl key_down(uint32_t vk) { return vk < 256 && devil4_sdk::internal_kb_check(vk); }
 
 void* __cdecl line_top(int line) { return line >= 0 && line < kLines ? devil4_sdk::get_moveline_top(line) : nullptr; }
+void* __cdecl line_next(void* unit) { return unit ? static_cast<cUnit*>(unit)->mp_next_unit : nullptr; }
 int __cdecl in_moveline(void* unit, int line) {
     return unit && line >= 0 && line < kLines && devil4_sdk::check_exists_in_moveline(unit, line);
 }
@@ -297,6 +298,7 @@ const dmc4_game_api g_game = {
     enemy_hold,
     enemy_release,
     model_transparency,
+    line_next,
 };
 
 } // namespace

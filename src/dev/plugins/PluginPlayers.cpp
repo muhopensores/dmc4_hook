@@ -529,6 +529,21 @@ int __cdecl aim_view(void* player, float* point3) {
     return 1;
 }
 
+// aim_view_plain (version 53): the same without the crosshair drawn (NG3 Ryu's Ninpo aim)
+int __cdecl aim_view_plain(void* player, float* point3) {
+    if (!player) return 0;
+    tps::request_view((uintptr_t)player, false);
+    float point[3];
+    if (!tps::view_point((uintptr_t)player, point)) return 0;
+    if (point3) { point3[0] = point[0]; point3[1] = point[1]; point3[2] = point[2]; }
+    return 1;
+}
+
+// afterimage_shaped (version 54): a tinted copy whose glow reach / brightness change over its life (NG3 Ryu's NG4 look)
+int __cdecl afterimage_shaped(void* player, const float* rgb3, float alpha, const float* shape4) {
+    return player && rgb3 && shape4 && after_image::spawn_shaped((uintptr_t)player, rgb3, alpha, shape4) ? 1 : 0;
+}
+
 int __cdecl camera_hold(void* player, int frames, float follow) {
     return camera_focus::hold((uintptr_t)player, frames, follow) ? 1 : 0;
 }
@@ -1095,6 +1110,9 @@ void __cdecl devil_stats(void* player, int devil) {
 void __cdecl set_damage_scale(void* player, float scale) {
     if (actor(player)) player_calls::set_damage_scale((uintptr_t)player, scale);
 }
+int __cdecl defend_entry(void* player, int index) {
+    return actor(player) && player_calls::defend_entry((uintptr_t)player, index) ? 1 : 0;
+}
 // getLockOnTarget (vtable slot 170, thiscall (bool, bool, uActor*), retn 0Ch): a cLockOnTarget, +0x8 the unit, +0x10 the
 // lock-on point, +0x24 mPlLength (its distance to the player)
 void* __cdecl lockon_pick(void* player, int lock, int soft, float* pos3, float* distance) {
@@ -1288,6 +1306,9 @@ const dmc4_players_api g_players = {
     incoming_hit,
     start_slow_freeze,
     unit_hit_points,
+    defend_entry,
+    aim_view_plain,
+    afterimage_shaped,
 };
 
 } // namespace

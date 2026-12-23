@@ -127,6 +127,7 @@ struct Shell : CustomUnit<Shell> {
     const Data* data = nullptr;                // its .col / .atk (the owner character's <shells>, or spawn_with's)
     uintptr_t model_res = 0;
     bool coll_ready = false, dead = false, destroyed = false, moving = false, wall_test = false;
+    bool animated = false;                     // play_motion: its model's motion runs each tick (uModel::moveMotion)
     float vel[3] = {};
     uintptr_t stuck = 0;
     int stuck_joint = -1;
@@ -196,6 +197,7 @@ struct Shell : CustomUnit<Shell> {
         reinterpret_cast<void(__thiscall*)(cWorkRate*)>(kWorkRateUpdate)(&this->mWorkRate);
         if (linger >= 0.0f) {                  // ended: its effects fade, then it goes
             linger -= this->m_delta_time;
+            if (animated) move_motion();
             custom_utils::updateLmat(this);
             custom_utils::updateWmat(this);
             if (linger < 0.0f || !alive(owner)) die();
@@ -208,9 +210,16 @@ struct Shell : CustomUnit<Shell> {
         if (dead) return;
         if (stuck) follow();
         else if (moving) move(dt);
+        if (animated) move_motion();
         custom_utils::updateLmat(this);
         custom_utils::updateWmat(this);
         if (coll_ready) custom_utils::collide(&coll);
+    }
+    // uModel::moveMotion 0x9F89D0 (__stdcall, the model): the frame advances and the joints take the motion's pose, as
+    // uDevil4Model::move 0x522D81 does before the matrices (a shell's tick replaces that move)
+    void move_motion() {
+        constexpr uintptr_t kMoveMotion = 0x009F89D0;
+        reinterpret_cast<void(__stdcall*)(void*)>(kMoveMotion)(this);
     }
     void move(float dt) {
         float from[3] = {this->mPos.x, this->mPos.y, this->mPos.z};
@@ -427,6 +436,33 @@ bool set_model(uint32_t h, const char* path) {
     s->model_res = r;
     return true;
 }
+// uModel::setMotionEx 0x9F9FD0 (eax motion, edx layer, xmm1 interp, xmm3 speed; stack this, start, attr), as
+// EnemyClasses::play: block `block` of the LMT just put in bank 0 (motion number = bank << 8 | block), layer 0
+bool play_motion(uint32_t h, const char* lmt_path, int block, float speed) {
+    Shell* s = get(h);
+    if (!s || !s->model_res || !lmt_path || !*lmt_path || block < 0 || block > 0xFF) return false;
+    if (!devil4_sdk::load_motion_bank(s, lmt_path, 0)) return false;
+    constexpr uintptr_t kSetMotionEx = 0x009F9FD0;
+    const uintptr_t function = kSetMotionEx;
+    const int motion = block;
+    const float interp = 0.0f;
+    void* model = s;
+    __asm {
+        pushad
+        push 0              // attr
+        push 0              // start frame
+        push model          // this
+        movss xmm1, interp
+        movss xmm3, speed
+        mov eax, motion
+        xor edx, edx        // layer 0
+        call function
+        popad
+    }
+    s->animated = true;
+    return true;
+}
+
 void show(uint32_t h, bool visible) {
     Shell* s = get(h);
     if (!s) return;

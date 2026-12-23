@@ -30,5 +30,8 @@ void devil_stats(uintptr_t player, bool devil);
 
 // the body collision manager's mDamageValueCorrect (+0x44): the damage his attacks deal, x scale
 void set_damage_scale(uintptr_t player, float scale);
+// the player's defend entry in use = entry `index` of his own .dfd (flinch limits by attack level, damage resists);
+// false = no such entry
+bool defend_entry(uintptr_t player, int index);
 
 } // namespace player_calls

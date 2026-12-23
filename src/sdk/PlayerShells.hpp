@@ -51,6 +51,9 @@ void set_rot(uint32_t shell, const float* quat4);   // x y z w, game axes
 void look_along(uint32_t shell, const float* dir3); // its +Z along dir3, +Y up (SE sMath::setOrientationZY)
 void set_velocity(uint32_t shell, const float* vel3, bool wall_test);   // cm per frame; the mover runs each tick
 bool set_model(uint32_t shell, const char* mod_path);   // drawn with it from now on (lit as its owner)
+// its model (set_model first) plays block `block` of an .lmt (path without extension, loaded into the model's bank 0) at
+// `speed` from frame 0, its frames advancing each tick; looping as the block's loop frame says. False = no model / no LMT
+bool play_motion(uint32_t shell, const char* lmt_path, int block, float speed);
 void show(uint32_t shell, bool visible);
 // A hit group: .col group `col_group` with .atk entry `atk_entry` (the owner's <shells> files), lasting `life` frames,
 // following the shell; `through` = it passes on after a hit (else it stops at the first, mNoThrough). Each call is a new
