@@ -5,6 +5,7 @@
 #include "LuciAirThrow.hpp"
 #include "..\sdk\cResource.hpp"
 #include "..\sdk\uActor.hpp"
+#include "..\sdk\Devil4.hpp"
 // bool LMTSlotFix::mod_enabled = false;
 
 uintptr_t LMTSlotFix::jmp_ret1 = NULL;
@@ -98,37 +99,46 @@ naked void detour1() {
 // head 0x42B8F0 reads the cursor (mov edx,[ecx+10h]; movzx eax,byte [edx]). A motion of a runtime-filled bank (the
 // motion registry: plugin characters' LMTs) whose slot is past its .ctn table's marker gets a garbage cursor, and the
 // game read outside the buffer and crashed there (Ryu's charged Windmill, then his damage motions, 2026-12-21: dumps
-// at 0x42B8F3 movzx [edx]). A cursor outside the rCharTbl's buffer (mpRsrcTop +0x60, mSize +0x50; 8 bytes kept for
-// the longest command), an unknown opcode or a wait mode / contact index over 1 ends the script as FF does: that
-// motion gets no more contact changes (no cancel windows from it), instead of a crash or a hang.
+// at 0x42B8F3 movzx [edx]). A cursor outside its script, an unknown opcode or a wait mode / contact index over 1 ends
+// the script as FF does: that motion gets no more contact changes (no cancel windows from it), instead of a crash or a
+// hang. Its script = the trusted in-memory one its top points at (devil4_sdk::install_ctn_script, MoveDef's merged
+// scripts: up to kInMemoryReach bytes), else the rCharTbl's buffer (mpRsrcTop +0x60, mSize +0x50; 8 bytes kept for the
+// longest command). Until 2026-12-24 only the buffer counted, which ended every in-memory script on its first command:
+// MoveDef's own moves (SE Vergil's whole move set) and the mods' scripts lost their cancel windows.
+constexpr uintptr_t kInMemoryReach = 0x10000;
+
+static bool __stdcall cursor_ok(uintptr_t manager) {
+    const uint8_t* cursor = *reinterpret_cast<const uint8_t* const*>(manager + 0x10);
+    const uint8_t* top = *reinterpret_cast<const uint8_t* const*>(manager + 0x0C);
+    const uintptr_t resource = *reinterpret_cast<const uintptr_t*>(manager + 0x04);
+    bool inside = false;
+    if (top && devil4_sdk::ctn_script_trusted(top)) {
+        inside = cursor >= top && cursor < top + kInMemoryReach;
+    } else if (resource) {
+        const uintptr_t file = *reinterpret_cast<const uintptr_t*>(resource + 0x60);
+        const uint32_t size = *reinterpret_cast<const uint32_t*>(resource + 0x50);
+        const uintptr_t at = reinterpret_cast<uintptr_t>(cursor);
+        inside = file && size >= 8 && at >= file && at <= file + size - 8;
+    }
+    if (!inside) return false;
+    const uint8_t opcode = cursor[0];
+    if (opcode == 0xFF || opcode == 3) return true;   // the end; a jump (its target is checked on the next command)
+    if (opcode > 3) return false;
+    return cursor[1] <= 1;                            // wait mode / contact index: 0 or 1
+}
+
 naked void detour2() {
     _asm {
-            mov   edx, [ecx+0x10]        // the cursor (the replaced instruction)
-            push  esi
-            mov   esi, [ecx+0x04]        // mpRsrc (rCharTbl)
-            test  esi, esi
+            pushad
+            push  ecx                    // the cCharTblMgr
+            call  cursor_ok
+            test  al, al
+            popad
             jz    bad
-            mov   eax, [esi+0x60]        // the file as loaded
-            cmp   edx, eax
-            jb    bad
-            add   eax, [esi+0x50]        // its end
-            sub   eax, 8
-            cmp   edx, eax
-            ja    bad
+            mov   edx, [ecx+0x10]        // the replaced instructions
             movzx eax, byte ptr [edx]
-            cmp   al, 0xFF
-            je    ok
-            cmp   al, 3
-            ja    bad
-            je    ok                     // a jump: its target is checked here on the next command
-            cmp   byte ptr [edx+1], 1    // wait mode / contact index: 0 or 1
-            ja    bad
-        ok:
-            pop   esi
-            movzx eax, byte ptr [edx]    // the replaced instruction
             jmp   [LMTSlotFix::jmp_ret2]
         bad:
-            pop   esi
             jmp   script_done
     }
 }

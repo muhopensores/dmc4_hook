@@ -1786,6 +1786,7 @@ void __stdcall after_update_motion(uintptr_t pl) {
             note("%s: script of %04X kept (%s)", m.def.name.c_str(), motion, why);
             return;
         }
+        devil4_sdk::trust_ctn_script(s.script.data());                        // LMTSlotFix's cursor guard
         at<const uint8_t*>(mgr, 0x0C) = s.script.data();
         at<const uint8_t*>(mgr, 0x10) = s.script.data();
         ++m.scripts;

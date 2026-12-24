@@ -117,6 +117,11 @@ namespace devil4_sdk {
 	void __stdcall install_cancel_script(void* player, CancelScript& script, float frame);
 	// The same for any in-memory .ctn script (sdk/CtnScript.hpp builds them); `script` must outlive the motion.
 	void __stdcall install_ctn_script(void* player, const void* script);
+	// The in-memory scripts installed (install_ctn_script; MoveDef's merged overlay scripts call trust_ctn_script
+	// themselves): LMTSlotFix's cursor guard lets a cursor run anywhere in a trusted script, and checks every other
+	// cursor against the loaded .ctn file
+	void __stdcall trust_ctn_script(const void* script);
+	bool __stdcall ctn_script_trusted(const void* script);
 	uintptr_t __stdcall get_motion_bank(void* model, int bank);   // the rMotionList* in that slot, 0 = empty
 };
 

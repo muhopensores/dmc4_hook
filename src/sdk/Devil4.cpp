@@ -1,5 +1,6 @@
 #include "sdk/Devil4.hpp"
 #include <spdlog/spdlog.h>
+#include <unordered_set>
 #include "sdk/StringData.hpp"
 #include "sdk/aGame.hpp"
 #include "sdk/sArea.hpp"
@@ -803,7 +804,19 @@ namespace devil4_sdk {
 		}
 	}
 
+	static std::unordered_set<const void*>& trusted_ctn_scripts() {
+		static std::unordered_set<const void*> scripts;
+		return scripts;
+	}
+	void __stdcall trust_ctn_script(const void* script) {
+		if (script) trusted_ctn_scripts().insert(script);
+	}
+	bool __stdcall ctn_script_trusted(const void* script) {
+		return script && trusted_ctn_scripts().count(script) != 0;
+	}
+
 	void __stdcall install_ctn_script(void* player, const void* script) {
+		trust_ctn_script(script);
 		for (int half = 0; half < 2; ++half) {
 			const uintptr_t mgr = (uintptr_t)player + 0x1DD4 + 0x24 * half;   // cCharTblMgr[half]
 			*(const uint8_t**)(mgr + 0x0C) = (const uint8_t*)script;   // mpDataTop
