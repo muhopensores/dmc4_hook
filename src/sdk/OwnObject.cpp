@@ -627,7 +627,9 @@ void __fastcall s_local_pass(uintptr_t model, uintptr_t edx) {
     else ((void(__thiscall*)(uintptr_t))0x9E87E0)(model);
 }
 
-// slot 164, moveActFlipped (actions 28 / 29: an attack flipped back off a shield or a guard): uPlayer's is an empty
+// slot 164, moveActFlipped (actions 28 / 29: an attack flipped back off a shield or a guard), and slot 166, moveActFlip
+// (action 31: his attack broke the guard, reverseMessage's GT_DEFEND_FAIL; Dante's and Nero's are the same steps with
+// another motion; Ryu froze in it, the user, 2026-12-25): uPlayer's is an empty
 // function, so an own object stood frozen in it for good (Ryu on a Bianco Angelo's shield, 2026-12-17). Dante's stops
 // him, plays a repel motion by his grip and goes back to footwork when it ends; this one stops him on its first tick
 // (a plugin plays its own motion from its tick: Ryu's attack bounce) and, when the motion ends, footwork on the
@@ -744,6 +746,7 @@ void fill_vtable(uintptr_t* t, bool dante) {
     t[13] = (uintptr_t)&s_local_pass;
     t[164] = (uintptr_t)&s_flipped;
     t[165] = (uintptr_t)&s_flipped_air;
+    t[166] = (uintptr_t)&s_flipped;                      // moveActFlip (action 31: his hit broke a guard): empty too
     t[8] = (uintptr_t)&s_sync;
     t[9] = (uintptr_t)&s_draw;
     t[12] = (uintptr_t)&s_kill;

@@ -10,6 +10,10 @@
 // counted at FRAME_END), then back; a hit whose record has timer 0 ends a running slow (SE's setDeltaTimeRate). The hit is
 // taken in uActor::damagePreMessage where SE calls hitSlowMessage (after the duplicate check and the hit stops, before
 // calcDamageVec: 0x4A80C8).
+//
+// Ours: a negative timer (no game file has one) is a slow of that many frames that later hits don't end. In SE every hit
+// whose record has timer 0 ends a running slow, so a slowed enemy is back to full speed at the first follow-up; Ryu's
+// parry riposte (the NG3 plugin) slows the enemy for the combo after it. Another slowing hit still replaces it.
 namespace hit_slow {
 
 bool install();   // once; true when the hook is in

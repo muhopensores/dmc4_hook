@@ -645,6 +645,8 @@ set(SDK_SRC
     sdk/Bindings.cpp
     sdk/PlayerShells.hpp
     sdk/PlayerShells.cpp
+    sdk/ShellOwner.hpp
+    sdk/ShellOwner.cpp
     sdk/PlayerWeapons.hpp
     sdk/PlayerWeapons.cpp
     sdk/Cockpits.hpp

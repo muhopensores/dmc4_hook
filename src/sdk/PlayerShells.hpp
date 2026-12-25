@@ -44,6 +44,7 @@ uintptr_t unit(uint32_t shell);                // the game unit, 0 when gone
 void set_speed(uint32_t shell, float rate);    // its cWorkRate multiplier (1 = normal)
 void* fields(uint32_t shell);                  // the class's state, nullptr when gone
 uintptr_t owner(uint32_t shell);
+uintptr_t owner_of_unit(uintptr_t unit);       // by the game unit: 0 when it isn't one of these shells
 int class_of(uint32_t shell);                  // -1 when gone
 bool get_pos(uint32_t shell, float* pos3);
 void set_pos(uint32_t shell, const float* pos3);

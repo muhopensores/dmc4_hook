@@ -43,7 +43,7 @@ extern "C" {
 #endif
 
 #define DMC4_PLUGIN_ABI 1          /* breaking changes: a plugin built for another ABI isn't loaded */
-#define DMC4_PLUGIN_API_VERSION 54 /* additions: functions appended to dmc4_api (and to the tables it points to) */
+#define DMC4_PLUGIN_API_VERSION 55 /* additions: functions appended to dmc4_api (and to the tables it points to) */
 
 #define DMC4_PLUGIN_EXPORT DMC4_EXTERN_C __declspec(dllexport)
 #define DMC4_PLUGIN_ABI_EXPORT() DMC4_PLUGIN_EXPORT uint32_t dmc4_plugin_abi(void) { return DMC4_PLUGIN_ABI; }
@@ -701,6 +701,12 @@ typedef struct dmc4_players_api {
      * far the glow reaches in from the outline, 1 fills the copy; brightness 0-4, the AfterImage setting's 1 = normal).
      * Call from the player's tick. 1 = made */
     int (*afterimage_shaped)(void* player, const float* rgb3, float alpha, const float* shape4);
+    /* ---- version 55 ---- */
+    /* who is behind an attack: `attacker` as incoming_hit fills it. An enemy or a player = itself; a shell (a projectile,
+     * or a manager, whose own position means nothing) = the actor that made it, through other shells if need be; a shell
+     * that keeps no owner = the enemy of its own kind nearest `near_pos3` (NULL = nearest the shell). NULL = nobody
+     * known: a trap, the stage, a shooter already gone */
+    void* (*attack_owner)(void* attacker, const float* near_pos3);
 } dmc4_players_api;
 
 /* ---- rooms (api->rooms, version 4): new room classes, derived from the game's ----

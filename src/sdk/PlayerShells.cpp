@@ -379,6 +379,14 @@ void set_speed(uint32_t h, float rate) {
 }
 void* fields(uint32_t h) { Shell* s = get(h); return s ? s->fields() : nullptr; }
 uintptr_t owner(uint32_t h) { Shell* s = get(h); return s ? s->owner : 0; }
+uintptr_t owner_of_unit(uintptr_t unit) {
+    if (unit <= 1) return 0;
+    init_lock();
+    Lock lock;
+    for (const Slot& slot : g_slots)
+        if (slot.unit == unit) return reinterpret_cast<const Shell*>(unit)->owner;
+    return 0;
+}
 int class_of(uint32_t h) { Shell* s = get(h); return s ? s->cls : -1; }
 
 bool get_pos(uint32_t h, float* p) {

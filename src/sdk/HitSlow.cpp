@@ -19,6 +19,7 @@ struct Slot {
     float rate;
     float timer;   // game frames left
     float saved;   // its own mWorkRate before the slow
+    uint32_t held; // later hits without a slow don't end it (a negative timer in the .atk)
 };
 constexpr int kSlots = 32;
 Slot g_slots[kSlots];          // a rollback range: the slows go back with the frames
@@ -44,8 +45,10 @@ void __stdcall on_hit(uintptr_t group, uintptr_t victim) {
     for (Slot& x : g_slots) {
         if (x.actor == victim) s = &x;
     }
-    if (timer <= 0 || rate == 1.0f) {   // setDeltaTimeRate(rate, timer <= 0): back to 1.0
-        if (s) restore(*s);
+    const bool held = timer < 0;
+    if (held) timer = -timer;
+    if (timer == 0 || rate == 1.0f) {   // setDeltaTimeRate(rate, timer <= 0): back to 1.0
+        if (s && !s->held) restore(*s);
         return;
     }
     if (!s) {
@@ -61,6 +64,7 @@ void __stdcall on_hit(uintptr_t group, uintptr_t victim) {
     }
     s->rate = rate;
     s->timer = (float)timer;
+    s->held = held ? 1u : 0u;
     at<float>(victim, kWorkRate) = s->saved * rate;
 }
 

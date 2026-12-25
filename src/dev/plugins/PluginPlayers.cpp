@@ -22,6 +22,7 @@
 #include "../../sdk/PerfectDodge.hpp"
 #include "../../sdk/CameraFocus.hpp"
 #include "../../sdk/SlowTime.hpp"
+#include "../../sdk/ShellOwner.hpp"
 #include "../../sdk/CharacterSelect.hpp"
 #include "../../sdk/Rollback.hpp"
 #include "../../sdk/MotionRegistry.hpp"
@@ -1029,6 +1030,10 @@ int __cdecl incoming_hit(void* player, void* attacker_group, dmc4_enemy_hit* out
     }
     return 1;
 }
+// version 55: the actor behind it (a shell's owner)
+void* __cdecl attack_owner(void* attacker, const float* near_pos3) {
+    return reinterpret_cast<void*>(shell_owner::of(reinterpret_cast<uintptr_t>(attacker), near_pos3));
+}
 
 void __cdecl sound_stop(void* player, int bank, int id) {
     const float position[4] = {};
@@ -1309,6 +1314,7 @@ const dmc4_players_api g_players = {
     defend_entry,
     aim_view_plain,
     afterimage_shaped,
+    attack_owner,
 };
 
 } // namespace
