@@ -107,10 +107,12 @@ struct Files {
     // R2): pad = a pad button mask (sSave mActBtn's bits), key = a Windows key code or one character ("1"), with = the
     // game actions that must be held too (melee gun jump taunt lockon target dt change_melee change_gun style grab,
     // joined by +), so a chord follows those actions' own bindings; bind="false" = fixed on its defaults and left off the
-    // key-config pages (Ryu's bow aim view on R3, shared with change target)
+    // key-config pages (Ryu's bow aim view on R3, shared with change target); pad_else / key_else = what to default to
+    // instead, in order, when the character's own set already has pad / key on another action ("0x800 0x400", "E Q")
     struct ButtonAction {
         std::string id, label, with;
         uint32_t pad = 0, key = 0;
+        std::vector<uint32_t> pad_else, key_else;
         bool bindable = true;
     };
     std::vector<ButtonAction> button_actions;

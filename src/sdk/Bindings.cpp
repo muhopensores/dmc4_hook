@@ -47,7 +47,9 @@ struct Stored {
     // R2: the character's actions (its character file's, read once), the file's defaults beside them (save() writes only
     // what differs), and the ini's overrides by id (kept for actions the character file doesn't have, to rewrite them)
     std::vector<Action> actions, defaults;
+    std::vector<std::vector<uint32_t>> pad_else, key_else;   // per action: its other defaults, in order
     bool actions_made = false;
+    bool settled = false;   // the actions' defaults checked against the set (settle_actions)
     std::map<std::string, Binding> overrides;
 };
 std::map<std::string, Stored> g_store;   // by lower-case character name (sections of characters not registered kept)
@@ -283,6 +285,8 @@ void ensure_actions(int character, Stored& st) {
         act.with = with_bits(a.with.c_str());
         act.bindable = a.bindable;
         st.defaults.push_back(act);
+        st.pad_else.push_back(a.pad_else);
+        st.key_else.push_back(a.key_else);
         const auto o = st.overrides.find(a.id);
         if (a.bindable && o != st.overrides.end()) {
             act.pad = o->second.pad;
@@ -293,10 +297,63 @@ void ensure_actions(int character, Stored& st) {
     }
 }
 
+// Is `value` on the character's set or on an action but `self`, so that both would fire together (the key-config pages'
+// rule: equal, and the same chord)? fixed: count the actions off the pages too.
+bool taken(const Stored& st, size_t self, bool keys, uint32_t value, bool fixed) {
+    const uint32_t with = st.actions[self].with;
+    if (!with) {
+        for (int i = 0; i < (keys ? kKeys : kPad); ++i) {
+            if (keys ? st.set.keys[i] == value : (st.set.pad[i] & value) != 0) return true;
+        }
+    }
+    for (size_t i = 0; i < st.actions.size(); ++i) {
+        const Action& other = st.actions[i];
+        if (i == self || other.with != with || (!other.bindable && !fixed)) continue;
+        if (keys ? other.key == value : (other.pad & value) != 0) return true;
+    }
+    return false;
+}
+
+// The actions' defaults are fixed in the character file, the set is the player's own Dante / Nero layout: where a default
+// is on a button that layout uses (Ryu's bow and the stock lock-on, both R1), the action takes its first free pad_else /
+// key_else, else any free button, else none. Actions the player bound stay. save() keeps what was picked.
+void settle_actions(Stored& st) {
+    if (st.settled || !st.made || !st.actions_made) return;
+    st.settled = true;
+    constexpr uint32_t kSparePad[] = {0x800, 0x400, 0x200, 0x100, 0x2000, 0x80, 0x20, 0x10, 0x40,
+                                      0x1000, 0x8000, 0x4000, 0x1};
+    const char* const kSpareKeys = "EQRFCXZTGBHUYLMNOP1234567890IJKVWASD";
+    for (const bool keys : {false, true}) {
+        // the clashing ones off first, so that a button one of them leaves is free for another
+        std::vector<size_t> moving;
+        for (size_t i = 0; i < st.actions.size(); ++i) {
+            Action& act = st.actions[i];
+            uint32_t& value = keys ? act.key : act.pad;
+            if (!act.bindable || !value || st.overrides.count(act.id) || !taken(st, i, keys, value, false)) continue;
+            value = 0;
+            moving.push_back(i);
+        }
+        for (const size_t i : moving) {
+            std::vector<uint32_t> choices = keys ? st.key_else[i] : st.pad_else[i];
+            if (keys) for (const char* key = kSpareKeys; *key; ++key) choices.push_back((uint32_t)*key);
+            else choices.insert(choices.end(), std::begin(kSparePad), std::end(kSparePad));
+            Action& act = st.actions[i];
+            uint32_t& value = keys ? act.key : act.pad;
+            for (const uint32_t choice : choices) {
+                if (!choice || taken(st, i, keys, choice, true)) continue;
+                value = choice;
+                break;
+            }
+            spdlog::info("Bindings: {}: its default {} is in use, {:#x} instead", act.id, keys ? "key" : "pad button", value);
+        }
+    }
+}
+
 std::vector<Action>* actions_of(int character) {
     Stored* st = stored_for(character);
     if (!st) return nullptr;
     ensure_actions(character, *st);
+    settle_actions(*st);
     return &st->actions;
 }
 
@@ -428,6 +485,10 @@ Set* of_character(int character) {
     if (!g_loaded) load_file();
     Stored& st = g_store[key_of(name)];
     if (!st.made) make_defaults(character, st);
+    if (!st.settled) {
+        ensure_actions(character, st);
+        settle_actions(st);
+    }
     return st.made ? &st.set : nullptr;
 }
 
@@ -466,7 +527,9 @@ void reset(int character) {
     for (const Action& a : st->defaults) st->overrides.erase(a.id);
     if (character == player_types::kDante || character == player_types::kNero) return;   // the screens' Default
     st->made = false;
+    st->settled = false;
     make_defaults(character, *st);
+    settle_actions(*st);
 }
 
 bool save() {

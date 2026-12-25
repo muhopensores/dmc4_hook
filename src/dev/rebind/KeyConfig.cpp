@@ -84,6 +84,7 @@ struct Page {
     std::vector<Row> rows;
     std::vector<uint32_t> with;     // per row (actions): the held game actions
     std::vector<uint32_t> values;   // per row: its binding (pad mask / VK code); the screen holds a window of them
+    std::vector<uint32_t> filled_values, filled_with;   // both as the page was filled (opened, or after Default)
     int base = 0;                   // the page row in the screen's array slot 0
     int window = 0;                 // rows in the screen's arrays (its count): at most its capacity
     int frames[25] = {};            // the window's label frames (the marker in +0x6C)
@@ -223,6 +224,8 @@ bool __stdcall fill(uintptr_t screen, int keys) {
         }
         p->values[r] = v;
     }
+    p->filled_values = p->values;
+    p->filled_with = p->with;
     push(*p, screen, keys != 0);
     return true;
 }
@@ -310,6 +313,9 @@ using ConflictFn = bool(__fastcall*)(uintptr_t, void*);
 ConflictFn g_conflict_key = nullptr, g_conflict_pad = nullptr;
 bool conflict(Page& p, uintptr_t screen, bool keys) {
     pull(p, screen, keys);
+    // nothing changed: always free to leave (a clash that was there before, e.g. from an edited file, mustn't lock the
+    // player in the page)
+    if (p.values == p.filled_values && p.with == p.filled_with) return false;
     // two rows clash when they'd fire together: equal values, both plain or both the same chord (a chord on a game
     // action's button is meant to share it); unbound rows never clash
     for (size_t i = 0; i < p.rows.size(); ++i) {

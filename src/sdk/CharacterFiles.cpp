@@ -306,8 +306,15 @@ bool load(const char* name, int base, Files& out)
             act.with = a.attribute("with").as_string();
             act.bindable = a.attribute("bind").as_bool(true);
             act.pad = (uint32_t)std::strtoul(a.attribute("pad").as_string("0"), nullptr, 0);
-            const std::string key = a.attribute("key").as_string();
-            act.key = key.size() == 1 ? (uint32_t)std::toupper((unsigned char)key[0]) : (uint32_t)std::strtoul(key.c_str(), nullptr, 0);
+            const auto key_code = [](const std::string& key) {
+                return key.size() == 1 ? (uint32_t)std::toupper((unsigned char)key[0]) : (uint32_t)std::strtoul(key.c_str(), nullptr, 0);
+            };
+            act.key = key_code(a.attribute("key").as_string());
+            std::string value;
+            std::istringstream pad_else(a.attribute("pad_else").as_string());
+            while (pad_else >> value) act.pad_else.push_back((uint32_t)std::strtoul(value.c_str(), nullptr, 0));
+            std::istringstream key_else(a.attribute("key_else").as_string());
+            while (key_else >> value) act.key_else.push_back(key_code(value));
             if (act.id.empty()) {
                 spdlog::warn("CharacterFiles: {}: <action> needs id=; ignored", path);
                 continue;
