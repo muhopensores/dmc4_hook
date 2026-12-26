@@ -26,6 +26,12 @@ constexpr uintptr_t kSnatchNot = 0x88EF53;
 constexpr uintptr_t kAction = 0x14F0;
 
 std::map<int, int> g_characters;   // character -> its snatch action (-1 none)
+// players snatching by a coded move (snatch()): the action and attack they were in, over as soon as either changes
+struct Snatcher { int action, attack; };
+std::map<uintptr_t, Snatcher> g_snatchers;
+constexpr uintptr_t kAttack = 0x1564;                // mAtckId
+constexpr uintptr_t kGrabMessageSlot = 0xDC;         // uStageSetSnatch::grabMessage 0x88F7D0(cCollisionGroup*, cCollisionGroup*)
+constexpr size_t kGroupBytes = 0x100;                // grabMessage reads only the group's kind (+0xB4, 6 = refuse)
 std::unique_ptr<FunctionHook> g_check_len, g_base, g_snatching, g_snatching_inline;
 int g_installed = 0;   // 0 not tried, 1 in, -1 failed
 
@@ -34,13 +40,20 @@ extern "C" int __cdecl mediator_player_allowed() {
     return mediator && allowed(*reinterpret_cast<const uintptr_t*>(mediator + 0x24)) ? 1 : 0;
 }
 extern "C" int __cdecl player_allowed(uintptr_t player) { return allowed(player) ? 1 : 0; }
-// Nero's snatch, or an allowed character's own snatch action
+// Nero's snatch (action 12, attack 3), or for an allowed character its own snatch action or a coded move's snatch() (its
+// attack 3 is another move: its attack table is its own)
 extern "C" int __cdecl player_snatching(uintptr_t player) {
     if (!player) return 0;
     const int action = *reinterpret_cast<const int*>(player + kAction);
-    if (action == 12 && *reinterpret_cast<const int*>(player + 0x1564) == 3) return 1;
-    const auto it = g_characters.find(player_types::of(player));
-    return it != g_characters.end() && it->second >= 0 && action == it->second ? 1 : 0;
+    const int attack = *reinterpret_cast<const int*>(player + kAttack);
+    const auto character = g_characters.find(player_types::of(player));
+    if (character == g_characters.end()) return action == 12 && attack == 3 ? 1 : 0;
+    if (character->second >= 0 && action == character->second) return 1;
+    const auto snatcher = g_snatchers.find(player);
+    if (snatcher == g_snatchers.end()) return 0;
+    if (snatcher->second.action == action && snatcher->second.attack == attack) return 1;
+    g_snatchers.erase(snatcher);
+    return 0;
 }
 
 uintptr_t check_len_range = kCheckLenRange, check_len_refuse = kCheckLenRefuse;
@@ -54,7 +67,7 @@ int s_result = 0;
 naked void detour_check_len() {
     __asm {
         cmp byte ptr [eax+28h], 1
-        je allow
+        je in_range_test   // (not "allow": inline asm takes that for the function, and grips had no range test)
         movss s_xmm1, xmm1
         pushad
         call mediator_player_allowed
@@ -62,9 +75,9 @@ naked void detour_check_len() {
         popad
         movss xmm1, s_xmm1
         cmp s_result, 0
-        jne allow
+        jne in_range_test
         jmp dword ptr [check_len_refuse]
-    allow:
+    in_range_test:
         jmp dword ptr [check_len_range]
     }
 }
@@ -199,6 +212,20 @@ bool allow(int character, int snatch_action) {
     if (character < 0) return false;
     g_characters[character] = snatch_action;
     return install();
+}
+
+bool snatch(uintptr_t player, uintptr_t grip) {
+    if (!player) return false;
+    if (!grip) {
+        g_snatchers.erase(player);
+        return true;
+    }
+    if (!allowed(player)) return false;
+    g_snatchers[player] = {*reinterpret_cast<const int*>(player + kAction), *reinterpret_cast<const int*>(player + kAttack)};
+    alignas(16) uint8_t group[kGroupBytes] = {};   // a hand's grab group as far as the grip looks at it
+    using GrabMessage = int(__thiscall*)(uintptr_t, void*, void*);
+    const auto grab_message = *reinterpret_cast<const GrabMessage*>(*reinterpret_cast<const uintptr_t*>(grip) + kGrabMessageSlot);
+    return grab_message(grip, group, group) != 0;
 }
 
 bool allowed(uintptr_t player) {

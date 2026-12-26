@@ -51,6 +51,14 @@ bool add_sword_blur(uintptr_t model, const char* efl, const sword_blur::Level* l
 // run in the model's world pass (moveAfter: after the owner's matrices, so no lag). false = no such joint / not RIGID
 bool follow_joint(uintptr_t model, int joint_no, int owner_joint, const float* pos, float blend);
 
+// RIGID: a rope between two moving points: the joints `first_joint` .. first_joint + joint_count - 1 (joint NUMBERS, all
+// children of the model's root) laid evenly from the owner's joint `owner_joint` (`offset` cm in its frame) to `end` (game
+// cm, the world), each joint's +z along the rope. sag = how far its middle hangs (cm), wave / phase = a ripple's size (cm,
+// none at the ends) and turn (radians). The owner's end is read in the model's own update, so it never lags the hand.
+// It holds until set again; end = nullptr: off. false = no such joints / not RIGID
+bool set_rope(uintptr_t model, int first_joint, int joint_count, int owner_joint, const float* offset, const float* end,
+              float sag, float wave, float phase);
+
 bool      is_attachment(uintptr_t model);   // one of ours (a tag in the block after the model)
 uintptr_t owner_of(uintptr_t model);        // 0 once let go
 bool      is_skin_constraint(uintptr_t model, uintptr_t constraint);   // `constraint` is one of this SKIN attachment's own

@@ -102,6 +102,16 @@ int __cdecl model_joint_follow(void* model, int joint, int owner_joint, const fl
     return model_attach::follow_joint((uintptr_t)model, joint, owner_joint, pos3, blend) ? 1 : 0;
 }
 
+// version 56: a rope from the owner's joint to a world point (sdk/ModelAttach set_rope)
+int __cdecl model_rope(void* model, int first_joint, int joint_count, int owner_joint, const float* offset3, const float* end3,
+                       const float* shape3) {
+    if (!model || !model_attach::owner_of((uintptr_t)model)) return 0;
+    const float straight[3] = {};
+    const float* shape = shape3 ? shape3 : straight;
+    return model_attach::set_rope((uintptr_t)model, first_joint, joint_count, owner_joint, offset3, end3, shape[0], shape[1],
+                                  shape[2]) ? 1 : 0;
+}
+
 int __cdecl sword_blur(void* model, const char* efl_path, const dmc4_sword_blur* levels, int level_count) {
     static_assert(sizeof(dmc4_sword_blur) == sizeof(sword_blur::Level));
     if (!model || !model_attach::owner_of((uintptr_t)model) || !efl_path || !levels) return 0;
@@ -128,6 +138,7 @@ const dmc4_weapons_api g_weapons = {
     sword_blur,
     attach_model_at,
     model_joint_follow,
+    model_rope,
 };
 
 } // namespace

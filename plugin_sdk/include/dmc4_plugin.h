@@ -43,7 +43,7 @@ extern "C" {
 #endif
 
 #define DMC4_PLUGIN_ABI 1          /* breaking changes: a plugin built for another ABI isn't loaded */
-#define DMC4_PLUGIN_API_VERSION 55 /* additions: functions appended to dmc4_api (and to the tables it points to) */
+#define DMC4_PLUGIN_API_VERSION 56 /* additions: functions appended to dmc4_api (and to the tables it points to) */
 
 #define DMC4_PLUGIN_EXPORT DMC4_EXTERN_C __declspec(dllexport)
 #define DMC4_PLUGIN_ABI_EXPORT() DMC4_PLUGIN_EXPORT uint32_t dmc4_plugin_abi(void) { return DMC4_PLUGIN_ABI; }
@@ -707,6 +707,13 @@ typedef struct dmc4_players_api {
      * that keeps no owner = the enemy of its own kind nearest `near_pos3` (NULL = nearest the shell). NULL = nobody
      * known: a trap, the stage, a shooter already gone */
     void* (*attack_owner)(void* attacker, const float* near_pos3);
+    /* ---- version 56 ---- */
+    /* a coded move of a character allow_grips let use Grim Grips catches one (a uStageSetSnatch, from lockon_target /
+     * lockon_pick), as Nero's arm does: the grip's flash and sound, and one with a pad starts its scripted jump (its
+     * camera, no stage or object hits until its landing area, invincible until he stands again). Call it as the flight to
+     * the grip starts, from the player's tick; the plugin flies him there. He counts as snatching until his action or
+     * attack id changes, or grip_snatch(player, NULL). 1 = caught */
+    int (*grip_snatch)(void* player, void* grip);
 } dmc4_players_api;
 
 /* ---- rooms (api->rooms, version 4): new room classes, derived from the game's ----
@@ -1102,6 +1109,15 @@ typedef struct dmc4_weapons_api {
      * holds until set again; the owner's joint is read in the model's own update, after the owner's, so it never lags.
      * 1 = set, 0 = not an attachment / no such joint */
     int (*model_joint_follow)(void* model, int joint, int owner_joint, const float* pos3, float blend);
+    /* ---- version 56 ---- */
+    /* a rope: the joints first_joint .. first_joint + joint_count - 1 (joint NUMBERS, all children of the root) of a model
+     * attach_model made, laid evenly from its owner's joint `owner_joint` (offset3 cm in that joint's frame, NULL = none)
+     * to end3 (a world point, game cm), each joint's +z along the rope. shape3 = {how far its middle hangs in cm, a
+     * ripple's size in cm (none at the ends), the ripple's turn in radians}, NULL = straight. It holds until set again
+     * (call it each tick to move the end); the owner's joint is read in the model's own update, so it never lags.
+     * end3 NULL = off. 1 = set, 0 = not an attachment / no such joints */
+    int (*model_rope)(void* model, int first_joint, int joint_count, int owner_joint, const float* offset3, const float* end3,
+                      const float* shape3);
 } dmc4_weapons_api;
 
 /* ---- the HUD (api->hud, version 20) ----

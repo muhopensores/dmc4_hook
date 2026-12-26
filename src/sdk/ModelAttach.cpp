@@ -1,6 +1,7 @@
 #include "ModelAttach.hpp"
 #include "Devil4.hpp"
 #include "SwordBlur.hpp"
+#include <cmath>
 #include <cstring>
 
 namespace model_attach {
@@ -32,13 +33,25 @@ constexpr uint32_t  kTagValue = 0x5458454D;           // "MEXT"
 constexpr uintptr_t kFollowPos = 0x20, kFollowBlend = 0x2C, kFollowOwnerJoint = 0x30, kFollowTag = 0x34, kFollowSource = 0x60;
 constexpr uint32_t  kFollowTagValue = 0x574C4F46;     // "FOLW"
 constexpr int       kSlotAdjust = 5, kCnsVtblSlots = 18;
+// RIGID: a rope's joints (set_rope): each joint's slot holds a block with its place (12 floats: the x / y / z axes and
+// the position) at +0x20, worked out each frame from the Rope that follows the constraint blocks
+constexpr uintptr_t kRopePlace = 0x20;
+constexpr uint32_t  kRopeTagValue = 0x45504F52;       // "ROPE", in kFollowTag's place
+constexpr int       kPlaceFloats = 12;
+struct Rope {
+    int first_joint, joint_count, owner_joint, on;
+    float offset[3], end[3], sag, wave, phase;
+};
 
 template <class T> T& at(uintptr_t base, uintptr_t off) { return *reinterpret_cast<T*>(base + off); }
 
 uintptr_t g_vtbl[32];
 bool g_vtbl_ready = false;
-uintptr_t g_follow_vtbl[kCnsVtblSlots];
-bool g_follow_vtbl_ready = false;
+uintptr_t g_follow_vtbl[kCnsVtblSlots], g_rope_vtbl[kCnsVtblSlots];
+bool g_follow_vtbl_ready = false, g_rope_vtbl_ready = false;
+
+Rope& rope_of(uintptr_t self) { return at<Rope>(self, kCns + at<uint32_t>(self, kCount) * kCnsSize); }
+float* rope_places(uintptr_t self) { return reinterpret_cast<float*>(&rope_of(self) + 1); }   // kPlaceFloats a joint index
 
 // adjust (thiscall(joint, model), retn 8; __fastcall with a dummy edx): the joint's FK position moved toward the source
 // joint's point, its rotation kept
@@ -68,6 +81,70 @@ void bind_follow_joints(uintptr_t self, uintptr_t owner) {   // RIGID: the follo
         const uint8_t owner_index = (owner_table && owner_joint >= 0 && owner_joint < 256) ? owner_table[owner_joint] : 0xFF;
         at<uintptr_t>(block, kFollowSource) =
             (owner_joints && owner_index != 0xFF && owner_index < owner_count) ? owner_joints + owner_index * kJointSize + kJWmat : 0;
+        slot = block;
+    }
+}
+
+// adjust of a rope's joint: the whole place, nothing of its FK
+void __fastcall rope_adjust(uintptr_t self, int, uintptr_t joint, uintptr_t) {
+    const float* place = at<const float*>(self, kRopePlace);
+    if (!place) return;
+    float* world = &at<float>(joint, kJWmat);
+    for (int row = 0; row < 4; ++row)
+        for (int axis = 0; axis < 3; ++axis) world[row * 4 + axis] = place[row * 3 + axis];
+}
+
+struct Point { float x, y, z; };
+Point cross(const Point& a, const Point& b) { return {a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x}; }
+Point unit(const Point& a, const Point& otherwise) {
+    const float length = std::sqrt(a.x * a.x + a.y * a.y + a.z * a.z);
+    return length > 1e-4f ? Point{a.x / length, a.y / length, a.z / length} : otherwise;
+}
+
+// the rope's joints laid from the owner's joint to its end: hanging by sag, rippling by wave (none at the two ends)
+void bind_rope(uintptr_t self, uintptr_t owner) {
+    const Rope& rope = rope_of(self);
+    if (!rope.on) return;
+    const uint8_t* table = at<const uint8_t*>(self, kJointTable);
+    const uint8_t* owner_table = at<const uint8_t*>(owner, kJointTable);
+    const uintptr_t joints = at<uintptr_t>(self, kpJoint), owner_joints = at<uintptr_t>(owner, kpJoint);
+    if (!table || !owner_table || !joints || !owner_joints) return;
+    const uint8_t owner_index = owner_table[rope.owner_joint];
+    if (owner_index == 0xFF || owner_index >= at<uint32_t>(owner, kJointNum)) return;
+    const float* source = &at<float>(owner_joints + owner_index * kJointSize, kJWmat);
+    float start[3];
+    for (int axis = 0; axis < 3; ++axis)
+        start[axis] = rope.offset[0] * source[axis] + rope.offset[1] * source[4 + axis] + rope.offset[2] * source[8 + axis] + source[12 + axis];
+    const Point along = {rope.end[0] - start[0], rope.end[1] - start[1], rope.end[2] - start[2]};
+    const Point ahead = unit(along, {0.0f, 0.0f, 1.0f});
+    const Point side = unit(cross({0.0f, 1.0f, 0.0f}, ahead), {1.0f, 0.0f, 0.0f});
+    const Point over = cross(ahead, side);
+    constexpr float kPi = 3.14159265f, kRipples = 2.0f;   // turns of the ripple along the rope
+    const auto point_at = [&](float share) {
+        const float hang = -4.0f * rope.sag * share * (1.0f - share);
+        const float ripple = rope.wave * std::sin(kPi * share), turn = 2.0f * kPi * kRipples * share + rope.phase;
+        const float across = ripple * std::cos(turn), up = ripple * std::sin(turn);
+        return Point{start[0] + along.x * share + side.x * across + over.x * up,
+                     start[1] + along.y * share + side.y * across + over.y * up + hang,
+                     start[2] + along.z * share + side.z * across + over.z * up};
+    };
+    const uint32_t count = at<uint32_t>(self, kJointNum);
+    for (int number = 0; number < rope.joint_count; ++number) {
+        const uint8_t index = table[rope.first_joint + number];
+        if (index == 0xFF || index >= count || index >= at<uint32_t>(self, kCount)) continue;
+        const uintptr_t block = self + kCns + index * kCnsSize;
+        if (at<uint32_t>(block, kFollowTag) != kRopeTagValue) continue;
+        uintptr_t& slot = at<uintptr_t>(joints + index * kJointSize, kJCns);
+        if (slot && slot != block) continue;                  // another constraint holds it
+        const float share = (float)number / (float)(rope.joint_count - 1), step = 0.5f / (float)(rope.joint_count - 1);
+        const Point before = point_at(std::fmax(share - step, 0.0f)), after = point_at(std::fmin(share + step, 1.0f));
+        const Point axis_z = unit({after.x - before.x, after.y - before.y, after.z - before.z}, ahead);
+        const Point axis_x = unit(cross({0.0f, 1.0f, 0.0f}, axis_z), side), axis_y = cross(axis_z, axis_x);
+        const Point position = point_at(share);
+        const Point rows[4] = {axis_x, axis_y, axis_z, position};
+        float* place = rope_places(self) + index * kPlaceFloats;
+        std::memcpy(place, rows, sizeof rows);
+        at<const float*>(block, kRopePlace) = place;
         slot = block;
     }
 }
@@ -134,7 +211,10 @@ void __fastcall move_after(uintptr_t self, uintptr_t) {
             }
         }
     }
-    else bind_follow_joints(self, owner);
+    else {
+        bind_follow_joints(self, owner);
+        bind_rope(self, owner);
+    }
     ((void(__fastcall*)(uintptr_t, int))fn_move)(self, 0);
     if (const uintptr_t blur = at<uintptr_t>(self, kBlur)) sword_blur::update(blur, owner, at<uint32_t>(self, kBlurOn));
 }
@@ -158,7 +238,7 @@ uintptr_t spawn(uintptr_t owner, const char* mod_path, Mode mode, int joint, con
     const uintptr_t r = (uintptr_t)devil4_sdk::get_stuff_from_files((MtDTI*)kDtiRModel, (char*)mod_path, 1);
     if (!r) return 0;
     const uint32_t n = at<uint32_t>(r, kRModelJointNum);
-    const size_t size = kCns + (size_t)n * kCnsSize;
+    const size_t size = kCns + (size_t)n * kCnsSize + sizeof(Rope) + (size_t)n * kPlaceFloats * sizeof(float);
     const uintptr_t self = (uintptr_t)devil4_sdk::mt_allocate_heap(size, 16);
     if (!self) { devil4_sdk::release_resource((cResource*)r); return 0; }
     std::memset((void*)self, 0, size);
@@ -241,6 +321,61 @@ bool follow_joint(uintptr_t model, int joint_no, int owner_joint, const float* p
     for (int axis = 0; axis < 3; ++axis) offset[axis] = pos ? pos[axis] : 0.0f;
     at<float>(block, kFollowBlend) = blend;
     at<int>(block, kFollowOwnerJoint) = owner_joint;
+    return true;
+}
+
+bool set_rope(uintptr_t model, int first_joint, int joint_count, int owner_joint, const float* offset, const float* end,
+              float sag, float wave, float phase) {
+    if (!is_attachment(model) || at<int>(model, kMode) != RIGID) return false;
+    Rope& rope = rope_of(model);
+    const uint8_t* table = at<const uint8_t*>(model, kJointTable);
+    const uintptr_t joints = at<uintptr_t>(model, kpJoint);
+    const uint32_t count = at<uint32_t>(model, kJointNum);
+    if (!table || !joints) return false;
+    if (!end) {   // off: the joints back to their FK places
+        if (!rope.on) return true;
+        rope.on = 0;
+        for (int number = 0; number < rope.joint_count; ++number) {
+            const uint8_t index = table[rope.first_joint + number];
+            if (index == 0xFF || index >= count || index >= at<uint32_t>(model, kCount)) continue;
+            const uintptr_t block = model + kCns + index * kCnsSize;
+            uintptr_t& slot = at<uintptr_t>(joints + index * kJointSize, kJCns);
+            if (at<uint32_t>(block, kFollowTag) == kRopeTagValue && slot == block) slot = 0;
+        }
+        return true;
+    }
+    if (first_joint < 0 || joint_count < 2 || first_joint + joint_count > 255 || owner_joint < 0 || owner_joint > 255) return false;
+    if (rope.on && (rope.first_joint != first_joint || rope.joint_count != joint_count))
+        set_rope(model, 0, 0, 0, nullptr, nullptr, 0.0f, 0.0f, 0.0f);
+    if (!g_rope_vtbl_ready) {
+        std::memcpy(g_rope_vtbl, (const void*)kCnsMatrixVtbl, sizeof(g_rope_vtbl));
+        g_rope_vtbl[kSlotAdjust] = (uintptr_t)&rope_adjust;
+        g_rope_vtbl_ready = true;
+    }
+    int found = 0;
+    for (int number = 0; number < joint_count; ++number) {
+        const uint8_t index = table[first_joint + number];
+        if (index == 0xFF || index >= count || index >= at<uint32_t>(model, kCount)) continue;
+        ++found;
+        const uintptr_t block = model + kCns + index * kCnsSize;
+        if (at<uint32_t>(block, kFollowTag) == kRopeTagValue) continue;
+        init_cns(block);
+        at<uintptr_t>(block, 0x00) = (uintptr_t)g_rope_vtbl;
+        at<uint32_t>(block, kFollowTag) = kRopeTagValue;
+        at<const float*>(block, kRopePlace) = nullptr;
+    }
+    if (!found) return false;
+    rope.first_joint = first_joint;
+    rope.joint_count = joint_count;
+    rope.owner_joint = owner_joint;
+    for (int axis = 0; axis < 3; ++axis) {
+        rope.offset[axis] = offset ? offset[axis] : 0.0f;
+        rope.end[axis] = end[axis];
+    }
+    rope.sag = sag;
+    rope.wave = wave;
+    rope.phase = phase;
+    rope.on = 1;
     return true;
 }
 

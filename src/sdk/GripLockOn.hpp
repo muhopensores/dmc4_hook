@@ -21,4 +21,10 @@ namespace grip_lockon {
 bool allow(int character, int snatch_action);
 bool allowed(uintptr_t player);         // that player's character was allowed
 
+// a coded move of an allowed player's catches `grip` (a uStageSetSnatch), as Nero's arm does: the grip's grabMessage (its
+// effect and sound; one with a pad starts its scripted jump: the camera, no stage or object hits until the landing area,
+// invincible until he stands). The player counts as snatching it until his action or attack changes, or snatch(player, 0).
+// He flies to the grip himself. false = not allowed, or the grip refused
+bool snatch(uintptr_t player, uintptr_t grip);
+
 } // namespace grip_lockon

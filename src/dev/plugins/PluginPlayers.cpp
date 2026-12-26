@@ -29,6 +29,7 @@
 #include "../../mods/AfterImage.hpp"
 #include "../../mods/ThirdPersonAim.hpp"   // aim_view
 #include "../../sdk/GripLockOn.hpp"
+#include "../../sdk/MtDTI.hpp"
 #include "../../sdk/NoPush.hpp"
 #include "../../sdk/SpineAim.hpp"
 #include "../coop/CoopContext.hpp"
@@ -1035,6 +1036,18 @@ void* __cdecl attack_owner(void* attacker, const float* near_pos3) {
     return reinterpret_cast<void*>(shell_owner::of(reinterpret_cast<uintptr_t>(attacker), near_pos3));
 }
 
+// version 56: a coded move catches a Grim Grip
+int __cdecl grip_snatch(void* player, void* grip) {
+    if (!actor(player)) return 0;
+    if (grip) {
+        const MtDTI* grip_class = static_cast<const MtDTI*>(devil4_sdk::get_DTI(grip));
+        while (grip_class && !(grip_class->m_name && std::strcmp(grip_class->m_name, "uStageSetSnatch") == 0))
+            grip_class = grip_class->mp_parent;
+        if (!grip_class) return 0;
+    }
+    return grip_lockon::snatch(reinterpret_cast<uintptr_t>(player), reinterpret_cast<uintptr_t>(grip)) ? 1 : 0;
+}
+
 void __cdecl sound_stop(void* player, int bank, int id) {
     const float position[4] = {};
     request_se(player_bank(player, bank), id, static_cast<uintptr_t>(-1), position, 2, 0, 0);
@@ -1315,6 +1328,7 @@ const dmc4_players_api g_players = {
     aim_view_plain,
     afterimage_shaped,
     attack_owner,
+    grip_snatch,
 };
 
 } // namespace
