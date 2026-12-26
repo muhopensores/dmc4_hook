@@ -679,6 +679,9 @@ static void aim_apply(uintptr_t cam, uintptr_t off_pos, uintptr_t off_target, ui
         s.was_aiming = 0;
         return;
     }
+    // with the mod off nothing runs here once a move's request is over, so was_aiming stays on from it: the next request
+    // then went on with the last one's yaw instead of coming in behind him (Ryu's Ninpo; the user, 2026-12-26)
+    if (s.was_aiming && requested(pl) && GetTickCount64() - s.cam_ms >= kRequestMs) s.was_aiming = 0;
     if (!s.was_aiming) {                        // start from where the game's camera looks
         const glm::vec3 d = glm::vec3(at<MtVector3>(cam, off_target)) - glm::vec3(at<MtVector3>(cam, off_pos));
         s.yaw   = std::atan2(d.x, d.z);
