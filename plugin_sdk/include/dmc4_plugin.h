@@ -43,7 +43,7 @@ extern "C" {
 #endif
 
 #define DMC4_PLUGIN_ABI 1          /* breaking changes: a plugin built for another ABI isn't loaded */
-#define DMC4_PLUGIN_API_VERSION 58 /* additions: functions appended to dmc4_api (and to the tables it points to) */
+#define DMC4_PLUGIN_API_VERSION 59 /* additions: functions appended to dmc4_api (and to the tables it points to) */
 
 #define DMC4_PLUGIN_EXPORT DMC4_EXTERN_C __declspec(dllexport)
 #define DMC4_PLUGIN_ABI_EXPORT() DMC4_PLUGIN_EXPORT uint32_t dmc4_plugin_abi(void) { return DMC4_PLUGIN_ABI; }
@@ -1025,6 +1025,12 @@ typedef struct dmc4_shells_api {
      * bank 0) at `speed`, from frame 0, advancing each tick (looping as the block's loop frame says; the joints skin the
      * model). Call again for another block or file. 1 = playing */
     int (*play_motion)(dmc4_shell shell, const char* lmt_path, int block, float speed);
+    /* ---- version 59 ---- */
+    /* from the class's hit callback, before the struck actor's own damage code runs: the hit counts as `range_type`
+     * (0 melee, 1 ranged, 2 grab; the .atk entry's mRangeType) for it. Some enemies answer by it: Credo (uEm022) only
+     * shakes at ranged hits whatever their level, Mephisto / Faust lose cloak to ranged ones only. It stays on the group
+     * that hit until set again, so set it on every hit. 1 = set */
+    int (*hit_range)(const dmc4_shell_hit* hit, int range_type);
 } dmc4_shells_api;
 
 /* ---- weapons (api->weapons, version 16): a character's weapons as real game weapons ----

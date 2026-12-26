@@ -92,6 +92,9 @@ int __cdecl set_collision(dmc4_shell s, int g, int e, float life, int through) {
     return player_shells::set_collision(s, g, e, life, through != 0) ? 1 : 0;
 }
 void __cdecl clear_collision(dmc4_shell s) { player_shells::clear_collision(s); }
+int __cdecl hit_range(const dmc4_shell_hit* hit, int range_type) {
+    return hit && player_shells::set_group_range((uintptr_t)hit->own_group, range_type) ? 1 : 0;
+}
 int __cdecl stick(dmc4_shell s, void* actor, const float* p) { return player_shells::stick(s, (uintptr_t)actor, p) ? 1 : 0; }
 void __cdecl unstick(dmc4_shell s) { player_shells::unstick(s); }
 void* __cdecl stuck_to(dmc4_shell s) { return (void*)player_shells::stuck_to(s); }
@@ -125,6 +128,7 @@ const dmc4_shells_api g_shells = {
     effect,
     spawn_with,
     play_motion,
+    hit_range,
 };
 
 } // namespace

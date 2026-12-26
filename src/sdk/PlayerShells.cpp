@@ -507,6 +507,12 @@ bool set_collision(uint32_t h, int col_group, int atk_entry, float life, bool th
     s->next_group = (s->next_group + 1) % kMaxGroups;
     return true;
 }
+bool set_group_range(uintptr_t attack_group, int range_type) {
+    if (!attack_group || range_type < 0 || range_type > 2) return false;
+    constexpr uintptr_t kGroupAttackStatus = 0xA4;   // cCollisionGroup::mAttackStatus (setCollision_1 0x50CA60 copies the entry)
+    at<int>(attack_group, kGroupAttackStatus + offsetof(kAttackStatus, mRangeType)) = range_type;
+    return true;
+}
 void clear_collision(uint32_t h) {
     Shell* s = get(h);
     if (!s || !s->coll_ready) return;

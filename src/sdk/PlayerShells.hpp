@@ -61,6 +61,9 @@ void show(uint32_t shell, bool visible);
 // group (a target already hit is hit again). False = no shell data / no such group.
 bool set_collision(uint32_t shell, int col_group, int atk_entry, float life, bool through);
 void clear_collision(uint32_t shell);          // its groups end now
+// The range type (0 melee, 1 ranged, 2 grab) of an attack group's own copy of its .atk entry: from a hit callback it is
+// what the struck actor's damage code reads (uActor::damagePreMessage 0x4A7F30 sends hitMessage first). False = refused.
+bool set_group_range(uintptr_t attack_group, int range_type);
 // Follows `actor`'s joint nearest pos3 from now on, keeping its place and turn relative to that joint (and stops moving
 // by itself). False = no such actor / joints.
 bool stick(uint32_t shell, uintptr_t actor, const float* pos3);
