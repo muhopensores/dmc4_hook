@@ -5,6 +5,7 @@
 #include "PluginThink.hpp"
 #include "PluginPlayers.hpp"
 #include "../../sdk/MtDTI.hpp"
+#include "../../sdk/HitSlow.hpp"
 #include <cstring>
 
 // Thin __cdecl wrappers: devil4_sdk's functions are mostly __stdcall and take C++ types; plugins get C types and NULL
@@ -216,6 +217,11 @@ bool alive(void* enemy) {
 }
 } // namespace held_enemy
 
+// version 60
+int __cdecl enemy_slow(void* enemy, float rate, float frames, int through_hits) {
+    return held_enemy::alive(enemy) && hit_slow::slow((uintptr_t)enemy, rate, frames, through_hits != 0) ? 1 : 0;
+}
+
 int __cdecl enemy_hold(void* enemy, const float* pos3, const float* quat4, float frames) {
     using namespace held_enemy;
     if (!alive(enemy)) return 0;
@@ -299,6 +305,7 @@ const dmc4_game_api g_game = {
     enemy_release,
     model_transparency,
     line_next,
+    enemy_slow,
 };
 
 } // namespace

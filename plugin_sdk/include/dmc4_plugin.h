@@ -43,7 +43,7 @@ extern "C" {
 #endif
 
 #define DMC4_PLUGIN_ABI 1          /* breaking changes: a plugin built for another ABI isn't loaded */
-#define DMC4_PLUGIN_API_VERSION 59 /* additions: functions appended to dmc4_api (and to the tables it points to) */
+#define DMC4_PLUGIN_API_VERSION 60 /* additions: functions appended to dmc4_api (and to the tables it points to) */
 
 #define DMC4_PLUGIN_EXPORT DMC4_EXTERN_C __declspec(dllexport)
 #define DMC4_PLUGIN_ABI_EXPORT() DMC4_PLUGIN_EXPORT uint32_t dmc4_plugin_abi(void) { return DMC4_PLUGIN_ABI; }
@@ -237,6 +237,11 @@ typedef struct dmc4_game_api {
     /* the next unit on the same line after `unit` (cUnit::mp_next_unit), NULL at the end: with line_top, a walk over a
      * line's units (Ryu's plugin: new enemies on the enemy line) */
     void* (*line_next)(void* unit);
+    /* ---- version 60 ---- */
+    /* slows one enemy without a hit: it runs at `rate` (0-1 of its own speed) for `frames` game frames, as the .atk slows
+     * do (sdk/HitSlow: a new slow replaces it; a hit whose entry has an ATKX record without a slow ends it, unless
+     * `through_hits`). 1 = slowed, 0 = not a live unit on the enemy line */
+    int (*enemy_slow)(void* enemy, float rate, float frames, int through_hits);
 } dmc4_game_api;
 
 /* ---- player classes (api->players, version 10): new characters made from the game's ----

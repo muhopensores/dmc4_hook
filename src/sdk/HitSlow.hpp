@@ -17,5 +17,8 @@
 namespace hit_slow {
 
 bool install();   // once; true when the hook is in
+// the same slow without a hit: a live uDevil4Model at `rate` x its own speed for `frames` game frames; held = later hits
+// don't end it. false = nothing done
+bool slow(uintptr_t actor, float rate, float frames, bool held);
 
 } // namespace hit_slow

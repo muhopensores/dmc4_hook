@@ -35,22 +35,14 @@ void restore(Slot& s) {
     s = Slot{};
 }
 
-void __stdcall on_hit(uintptr_t group, uintptr_t victim) {
-    float rate = 1.0f;
-    int timer = 0;
-    if (!victim || !blown_rate::atkx_slow(group, rate, timer)) {
-        return;
-    }
-    Slot* s = nullptr;
+Slot* slot_of(uintptr_t actor) {
     for (Slot& x : g_slots) {
-        if (x.actor == victim) s = &x;
+        if (x.actor == actor) return &x;
     }
-    const bool held = timer < 0;
-    if (held) timer = -timer;
-    if (timer == 0 || rate == 1.0f) {   // setDeltaTimeRate(rate, timer <= 0): back to 1.0
-        if (s && !s->held) restore(*s);
-        return;
-    }
+    return nullptr;
+}
+void start(uintptr_t victim, float rate, float timer, bool held) {
+    Slot* s = slot_of(victim);
     if (!s) {
         for (Slot& x : g_slots) {
             if (!x.actor) { s = &x; break; }
@@ -63,9 +55,23 @@ void __stdcall on_hit(uintptr_t group, uintptr_t victim) {
         s->saved = at<float>(victim, kWorkRate);
     }
     s->rate = rate;
-    s->timer = (float)timer;
+    s->timer = timer;
     s->held = held ? 1u : 0u;
     at<float>(victim, kWorkRate) = s->saved * rate;
+}
+
+void __stdcall on_hit(uintptr_t group, uintptr_t victim) {
+    float rate = 1.0f;
+    int timer = 0;
+    if (!victim || !blown_rate::atkx_slow(group, rate, timer)) {
+        return;
+    }
+    if (timer == 0 || rate == 1.0f) {   // setDeltaTimeRate(rate, timer <= 0): back to 1.0
+        Slot* s = slot_of(victim);
+        if (s && !s->held) restore(*s);
+        return;
+    }
+    start(victim, rate, (float)(timer < 0 ? -timer : timer), timer < 0);
 }
 
 // one game tick of the slows' timers. Offline at FRAME_END; under netplay at TICK_START, which runs for every tick it
@@ -110,6 +116,12 @@ std::unique_ptr<FunctionHook> g_hook;
 int g_state = 0;
 
 } // namespace
+
+bool slow(uintptr_t actor, float rate, float frames, bool held) {
+    if (!install() || !alive(actor) || rate < 0.0f || frames <= 0.0f) return false;
+    start(actor, rate, frames, held);
+    return true;
+}
 
 bool install() {
     if (g_state) return g_state > 0;
