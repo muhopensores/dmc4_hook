@@ -1512,6 +1512,33 @@ int __stdcall on_tag(const uint32_t* list, uint32_t index, uint32_t count) {
     return 0;
 }
 
+// A stock filter unit with mPass 2 (OVERLAP: after the solid scene, before see-through things and effects), from a room's
+// .sdl: its render target command (op 5: record +4 = 0 the scene's own target, +0x20 = -1 no depth) sets the depth surface
+// to none, and nothing binds it again before the effects, which would then show through walls. The filters draw with the
+// depth test and write off, so the scene's depth simply stays bound. No stock room uses that pass.
+// 0x8F5AC8, 10 bytes: mov eax, [esi] (the device) / mov ecx, [eax+9Ch] (SetDepthStencilSurface) / push 0
+std::unique_ptr<FunctionHook> hook_filter_depth;
+uintptr_t jmp_ret_filter_depth = 0;
+uintptr_t kDepthSet = 0x8F5AD5;       // past the call
+naked void detour_filter_depth() {
+    _asm {
+        cmp dword ptr [ebx + 4], 0
+        jne unbind
+        mov ecx, [esp + 0xBC]               // the tags, as detour_tag
+        mov eax, [esp + 0x60]
+        mov eax, [ecx + eax * 8 + 4]        // the key
+        and eax, 0x1FF00000                 // the sub-scene and the pass
+        cmp eax, 0x1F500000                 // the main scene, OVERLAP
+        jne unbind
+        jmp dword ptr [kDepthSet]
+    unbind:
+        mov eax, [esi]
+        mov ecx, [eax + 0x9C]
+        push 0
+        jmp dword ptr [jmp_ret_filter_depth]
+    }
+}
+
 naked void detour_tag() {
     _asm {
         mov ecx, [esp + 0xBC]
@@ -1612,6 +1639,8 @@ using namespace post_fx;
 std::optional<std::string> PostFX::on_initialize() {
     g_hooked = install_hook_absolute(0x8F4460, hook_tag, &detour_tag, &jmp_ret_tag, 11);
     if (!g_hooked) spdlog::error("PostFX: failed to hook sRender::dispatchCommands' tag loop (0x8F4460)");
+    if (!install_hook_absolute(0x8F5AC8, hook_filter_depth, &detour_filter_depth, &jmp_ret_filter_depth, 10))
+        spdlog::error("PostFX: failed to hook the filters' render target command (0x8F5AC8)");
     if (!install_hook_absolute(remix::kTexLoop, hook_tex, remix::tex_detour(), &remix::jmp_ret_tex, 10))
         spdlog::error("PostFX: failed to hook sRender::dispatchCommands' texture loop (0x8F545E)");
     if (!install_hook_absolute(remix::kShaderCreate, remix::shader_hook(), remix::shader_detour(), &remix::jmp_ret_shader, 7))
