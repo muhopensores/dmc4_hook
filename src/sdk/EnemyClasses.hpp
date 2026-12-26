@@ -15,7 +15,10 @@
 // - uEmSample::checkAction 0x72BF50 (each state's "what next" at its motion's end; usercall eax = the enemy) asks the
 //   class's think first: a state > 0 is requested, 0 lets uEmSample's think tables decide.
 // The state is byte +0x14 (its phase +0x15); a request is the dword +0xEA0 (state, phase 0), applied by uActor::move
-// 0x4A7399 on the next frame. Spawning is dmc4_hook EnemySpawn's route: the object, its spawn coordinates (+0x1380)
+// 0x4A7399 on the next frame.
+// Each class is also a class of the game's own tree (sdk/DtiNodes), "u" + its name under uEmSample: a .pla (a room's enemy
+// set scr\\st<N>\\data\\emset<N>) creates it like any stock enemy, and uEnemy's mEnemyCreateData places it (mPos, mRotY,
+// mAimPlayer; mAppearType stays 0; mParam[3] is the class's own, create_param). Spawning from code is dmc4_hook EnemySpawn's route: the object, its spawn coordinates (+0x1380)
 // and appear type (+0x1398) before it joins line 15 (without them it falls through the floor).
 #include <cstdint>
 #include <string>
@@ -51,6 +54,9 @@ constexpr uint32_t kSampleSize = 0x20E0;
 constexpr int kFirstOwnState = 18;
 
 int add(const Class& cls);                        // the class id, -1 when it can't (hooks)
+void create_nodes();                              // the classes' DTI nodes (Rooms, once the game's tree is there)
+std::string unit_name(int id);                    // the name a .pla uses ("uTacticalNinja"), empty = no such class
+uint32_t create_param(uintptr_t enemy, int index);   // mEnemyCreateData.mParam[0-2] of its .pla unit, 0 when spawned by code
 uintptr_t spawn(int id, const float pos[3]);      // a new enemy of the class on line 15, 0 = failed
 int class_of(uintptr_t enemy);                    // -1 for any other unit
 void* fields(uintptr_t enemy);                    // nullptr for any other unit
@@ -68,6 +74,7 @@ bool path_goal(uintptr_t enemy, float* out3);
 // its uCollisionMgr's ground check (mCheckGroundEnable): on 0 / 1, -1 = unchanged; returns the old value, -1 = not ours
 int ground_check(uintptr_t enemy, int on);
 int wall_check(uintptr_t enemy, int on);   // mCheckWallEnable, the same way
+int over_ledges(uintptr_t enemy, int on);  // mFall: the ledge walls don't stop it, the same way
 float yaw(uintptr_t enemy);                       // its facing, radians about +Y (from uCoord::mQuat +0x40)
 void set_yaw(uintptr_t enemy, float yaw);
 void velocity(uintptr_t enemy, float* out3);             // uActor::mVel +0xEC0

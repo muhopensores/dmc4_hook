@@ -1,6 +1,7 @@
 #include "RoomClasses.hpp"
 #include "sArea.hpp"
 #include "Devil4.hpp"
+#include "DtiNodes.hpp"
 #include "EventScript.hpp"
 #include <spdlog/spdlog.h>
 #include <cstdio>
@@ -20,8 +21,6 @@
 namespace room_classes {
 namespace {
 
-constexpr uintptr_t kDtiCtor = 0x8B69B0;        // usercall eax = name, edi = parent, esi = node; push size, flags; retn 8
-constexpr uintptr_t kDtiRoot = 0xE13FF4;        // MtDTI root
 constexpr uintptr_t kRoomDti = 0xE55E68;        // aRoom::DTI
 constexpr uintptr_t kRoomCtor = 0x409490;       // aRoom::aRoom, usercall esi = this, returns it
 constexpr uintptr_t kUnitAllocator = 0xE14344;  // MtAllocator*: vfunc +0x14 alloc(size, align), +0x18 free
@@ -33,17 +32,7 @@ constexpr int kSlots = 15;
 enum : int { SLOT_DTOR = 0, SLOT_GET_DTI = 4, SLOT_LOAD = 5, SLOT_INIT = 6, SLOT_MOVE = 7, SLOT_FINAL = 8,
              SLOT_GET_NAME = 10, SLOT_SCRIPT = 11, SLOT_AFTER_SCRIPT = 12, SLOT_SCRIPT_PLAYER = 13, SLOT_NAME_AT = 14 };
 
-struct DtiNode {                                // MtDTI (sdk/MtDTI.hpp) as plain data
-    void* vtable;
-    const char* name;
-    DtiNode* next;
-    DtiNode* child;
-    DtiNode* parent;
-    DtiNode* link;
-    uint32_t size_flags;
-    uint32_t id;
-};
-static_assert(sizeof(DtiNode) == 0x20);
+using DtiNode = dti_nodes::Node;
 
 struct Class {
     ClassDesc desc;
@@ -67,14 +56,6 @@ using Fn0 = uintptr_t(__thiscall*)(void*);
 using FnI = uintptr_t(__thiscall*)(void*, int);
 using FnDtor = void*(__thiscall*)(void*, unsigned);
 using FnNew = void*(__thiscall*)(void*);
-
-DtiNode* find_dti(DtiNode* n, const char* name) {   // as MtDTI::getType 0x8B6AE0: depth first, names only
-    for (DtiNode* c = n ? n->child : nullptr; c; c = c->next) {
-        if (c->name && std::strcmp(c->name, name) == 0) return c;
-        if (DtiNode* r = find_dti(c, name)) return r;
-    }
-    return nullptr;
-}
 
 bool is_room_class(const DtiNode* n) {
     for (; n; n = n->parent) if (reinterpret_cast<uintptr_t>(n) == kRoomDti) return true;
@@ -252,27 +233,10 @@ void* __fastcall t_new(DtiNode* node, void*) {
     return r;
 }
 
-void construct_dti(DtiNode* node, const char* name, DtiNode* parent, uint32_t class_size) {
-    const uintptr_t fn = kDtiCtor;
-    __asm {
-        push esi
-        push edi
-        push 0              // flags (+0x1B): not abstract
-        push class_size
-        mov eax, name
-        mov edi, parent
-        mov esi, node
-        call fn             // retn 8
-        pop edi
-        pop esi
-    }
-}
-
 // The class, or the reason it wasn't made (in error). No C++ unwinding needed: create_guarded catches SEH.
 bool create_one(Class& k) {
-    DtiNode* root = reinterpret_cast<DtiNode*>(kDtiRoot);
-    if (find_dti(root, k.name.c_str())) { k.error = "the game already has a class " + k.name; return false; }
-    DtiNode* b = find_dti(root, k.desc.base.c_str());
+    if (dti_nodes::find(k.name.c_str())) { k.error = "the game already has a class " + k.name; return false; }
+    DtiNode* b = dti_nodes::find(k.desc.base.c_str());
     if (!b) { k.error = "no base class " + k.desc.base; return false; }
     if (!is_room_class(b)) { k.error = k.desc.base + " isn't a room class"; return false; }
     int base_room = -1, base_stage = -1;
@@ -316,7 +280,7 @@ bool create_one(Class& k) {
 
     k.dti_vtable[0] = reinterpret_cast<void**>(b->vtable)[0];
     k.dti_vtable[1] = reinterpret_cast<void*>(&t_new);
-    construct_dti(&k.node, k.name.c_str(), b, k.size);
+    dti_nodes::construct(&k.node, k.name.c_str(), b, k.size);
     k.node.vtable = k.dti_vtable;
     k.created = true;
     return true;

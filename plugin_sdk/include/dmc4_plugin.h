@@ -43,7 +43,7 @@ extern "C" {
 #endif
 
 #define DMC4_PLUGIN_ABI 1          /* breaking changes: a plugin built for another ABI isn't loaded */
-#define DMC4_PLUGIN_API_VERSION 56 /* additions: functions appended to dmc4_api (and to the tables it points to) */
+#define DMC4_PLUGIN_API_VERSION 58 /* additions: functions appended to dmc4_api (and to the tables it points to) */
 
 #define DMC4_PLUGIN_EXPORT DMC4_EXTERN_C __declspec(dllexport)
 #define DMC4_PLUGIN_ABI_EXPORT() DMC4_PLUGIN_EXPORT uint32_t dmc4_plugin_abi(void) { return DMC4_PLUGIN_ABI; }
@@ -1100,7 +1100,8 @@ typedef struct dmc4_weapons_api {
     int (*sword_blur)(void* model, const char* efl_path, const struct dmc4_sword_blur* levels, int level_count);
     /* ---- version 44 ---- */
     /* attach_model with an offset in the joint's frame: pos3 cm, quat4 x y z w (NULL = none), the model's world =
-     * joint . T(pos) . R as ModelExtension's rigid <attach pos= rot=> (sdk/ModelAttach). model_parent keeps it */
+     * joint . T(pos) . R as ModelExtension's rigid <attach pos= rot=> (sdk/ModelAttach). model_parent keeps it.
+     * From version 57 `player` (here and in attach_model) may also be an enemy of a plugin's class (api->enemies) */
     void* (*attach_model_at)(void* player, const char* mod_path, int joint, const float* pos3, const float* quat4);
     /* ---- version 45 ---- */
     /* joint `joint` (a joint NUMBER) of a model attach_model / attach_model_at made, placed at its owner's joint
@@ -1316,6 +1317,18 @@ typedef struct dmc4_enemies_api {
      * 124 cm), so a class that puts its enemy against a wall itself (a wall slam) turns it off meanwhile, and back on
      * after: off, nothing stops it going through walls */
     int (*wall_check)(void* enemy, int on);
+    /* ---- version 57 ---- */
+    /* whether it may go over a ledge (uCollisionMgr::mFall). The stage's ledge walls (.sbc special 0x10000000) stop a unit while
+     * this is off, and the game's own enemies turn it on when they are blown away and off when they land. An enemy
+     * class starts with it off and nothing else sets it: turn it on while yours is knocked into the air or jumps, off
+     * once it is on the floor. on = 0 / 1, -1 = only read; returns what it was, -1 = not one of yours */
+    int (*over_ledges)(void* enemy, int on);
+    /* ---- version 58: enemy sets ----
+     * A class registered in the plugin's init is also a class of the game's own: "u" + its name ("uTacticalNinja"). Any
+     * .pla can create it as it creates uEm000, in a room's enemy set (scr\st<N>\data\emset<N>.pla, started by the event
+     * script's ENEMY_SET) too; its mEnemyCreateData gives mPos, mRotY (degrees) and mAimPlayer. mAppearType: 0.
+     * create_param = that data's mParam[index] (0-2), the class's own to define; 0 for one spawned by spawn() */
+    uint32_t (*create_param)(void* enemy, int index);
 } dmc4_enemies_api;
 
 typedef struct dmc4_api {

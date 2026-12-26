@@ -1,5 +1,6 @@
 #include "EnemyClasses.hpp"
 #include "Devil4.hpp"
+#include "DtiNodes.hpp"
 #include "sMediator.hpp"
 #include "ResourceHooks.hpp"
 #include "../utility/FunctionHook.hpp"
@@ -16,6 +17,8 @@ namespace enemy_classes {
 namespace {
 
 constexpr uintptr_t kSampleVtable = 0x00BD9030;
+constexpr uintptr_t kSampleDti = 0x00E596A8;      // uEmSample::DTI
+constexpr uintptr_t kCreateParams = 0x13A8;       // mEnemyCreateData (+0x1370) .mParam[3] +0x38
 constexpr int kSampleSlots = 105;
 constexpr uintptr_t kSampleCtor = 0x0072B330;     // this in esi
 constexpr uintptr_t kCheckAction = 0x0072BF50;    // usercall: eax = the enemy, edi = its cThinkMgr
@@ -37,6 +40,9 @@ constexpr int kSlotBusterMessage = 87, kSlotSnatchMessage = 88;   // Nero's grab
 
 struct Registered {
     Class cls;
+    dti_nodes::Node node = {};          // in the game's class tree, for .pla files
+    void* node_table[2] = {};
+    std::string node_name;
     uintptr_t table[kSampleSlots] = {};
     std::vector<uint32_t> step_table;   // the game's layout: 8 dwords a point, a joint of -1 ends it
 };
@@ -280,6 +286,49 @@ bool install() {
     return true;
 }
 
+// ---- the object, and the class in the game's tree ----
+uintptr_t create(const Registered& entry) {
+    const uintptr_t allocator = *reinterpret_cast<const uintptr_t*>(kUnitAllocator);
+    if (!allocator) return 0;
+    const uint32_t size = (kSampleSize + entry.cls.fields_size + 15) & ~15u;
+    using AllocFn = void*(__fastcall*)(uintptr_t self, void* edx, uint32_t size, uint32_t align);
+    void* memory = reinterpret_cast<AllocFn>((*reinterpret_cast<const uintptr_t* const*>(allocator))[5])(allocator, nullptr, size, 16);
+    if (!memory) return 0;
+    const uintptr_t ctor = kSampleCtor;
+    __asm {
+        pushad
+        mov esi, memory
+        call ctor
+        popad
+    }
+    const uintptr_t enemy = reinterpret_cast<uintptr_t>(memory);
+    at<uintptr_t>(enemy, 0) = reinterpret_cast<uintptr_t>(entry.table);
+    std::memset(reinterpret_cast<void*>(enemy + kSampleSize), 0, size - kSampleSize);
+    return enemy;
+}
+
+// newInstance of a class's node: uEnemySetCtrl (sub_738040) / uPlacement put it on its line and fill mEnemyCreateData
+void* __fastcall s_new_instance(dti_nodes::Node* node, void*) {
+    for (const Registered& entry : g_classes)
+        if (node == &entry.node) return reinterpret_cast<void*>(create(entry));
+    return nullptr;
+}
+bool g_nodes_made = false;
+void create_node(Registered& entry) {
+    auto* sample = reinterpret_cast<dti_nodes::Node*>(kSampleDti);
+    entry.node_name = "u" + entry.cls.name;
+    if (dti_nodes::find(entry.node_name.c_str())) {
+        spdlog::error("EnemyClasses: the game already has a class {}: .pla files can't create this one", entry.node_name);
+        entry.node_name.clear();
+        return;
+    }
+    entry.node_table[0] = reinterpret_cast<void* const*>(sample->vtable)[0];
+    entry.node_table[1] = reinterpret_cast<void*>(&s_new_instance);
+    dti_nodes::construct(&entry.node, entry.node_name.c_str(), sample, (kSampleSize + entry.cls.fields_size + 15) & ~15u);
+    entry.node.vtable = entry.node_table;
+    spdlog::info("EnemyClasses: {} in the class tree (id {:08x})", entry.node_name, entry.node.id);
+}
+
 } // namespace
 
 int add(const Class& cls) {
@@ -301,31 +350,26 @@ int add(const Class& cls) {
     entry.table[kSlotDestructor] = reinterpret_cast<uintptr_t>(&s_destructor);
     spdlog::info("EnemyClasses: enemy class {} registered ({} bytes of its own, {} redirect(s))", cls.name, cls.fields_size,
                  cls.redirects.size());
+    if (g_nodes_made) create_node(entry);
     return static_cast<int>(g_classes.size()) - 1;
+}
+void create_nodes() {
+    if (g_nodes_made) return;
+    g_nodes_made = true;
+    for (Registered& entry : g_classes) create_node(entry);
+}
+std::string unit_name(int id) { return id >= 0 && id < static_cast<int>(g_classes.size()) ? g_classes[id].node_name : std::string(); }
+uint32_t create_param(uintptr_t enemy, int index) {
+    return registered_of(enemy) && index >= 0 && index < 3 ? at<uint32_t>(enemy, kCreateParams + 4 * index) : 0;
 }
 
 uintptr_t spawn(int id, const float pos[3]) {
     if (id < 0 || id >= static_cast<int>(g_classes.size()) || !pos) return 0;
-    Registered& entry = g_classes[id];
-    const uintptr_t allocator = *reinterpret_cast<const uintptr_t*>(kUnitAllocator);
-    if (!allocator) return 0;
-    const uint32_t size = (kSampleSize + entry.cls.fields_size + 15) & ~15u;
-    using AllocFn = void*(__fastcall*)(uintptr_t self, void* edx, uint32_t size, uint32_t align);
-    void* memory = reinterpret_cast<AllocFn>((*reinterpret_cast<const uintptr_t* const*>(allocator))[5])(allocator, nullptr, size, 16);
-    if (!memory) return 0;
-    const uintptr_t ctor = kSampleCtor;
-    __asm {
-        pushad
-        mov esi, memory
-        call ctor
-        popad
-    }
-    const uintptr_t enemy = reinterpret_cast<uintptr_t>(memory);
-    at<uintptr_t>(enemy, 0) = reinterpret_cast<uintptr_t>(entry.table);
-    std::memset(reinterpret_cast<void*>(enemy + kSampleSize), 0, size - kSampleSize);
+    const uintptr_t enemy = create(g_classes[id]);
+    if (!enemy) return 0;
     for (int axis = 0; axis < 3; ++axis) at<float>(enemy, kSpawnCoords + 4 * axis) = pos[axis];
     at<int32_t>(enemy, kAppearType) = 0;
-    devil4_sdk::sUnit_spawn(memory, kEnemyLine);
+    devil4_sdk::sUnit_spawn(reinterpret_cast<void*>(enemy), kEnemyLine);
     return enemy;
 }
 
@@ -460,6 +504,17 @@ int ground_check(uintptr_t enemy, int on) {
 int wall_check(uintptr_t enemy, int on) {
     if (!registered_of(enemy)) return -1;
     uint8_t& flag = at<uint8_t>(enemy, kCollisionMgr + kCheckWallEnable);
+    const int was = flag ? 1 : 0;
+    if (on == 0 || on == 1) flag = static_cast<uint8_t>(on);
+    return was;
+}
+
+// mFall +0x3C: the stage step (sub_513B60) skips the ledge walls (.sbc special 0x10000000) while it's on. uEm010 / uEm012
+// set it in their blown states (damageBlown 0x5A8F8A) and clear it on landing; uEmSample never does
+constexpr uintptr_t kOverLedges = 0x3C;
+int over_ledges(uintptr_t enemy, int on) {
+    if (!registered_of(enemy)) return -1;
+    uint8_t& flag = at<uint8_t>(enemy, kCollisionMgr + kOverLedges);
     const int was = flag ? 1 : 0;
     if (on == 0 || on == 1) flag = static_cast<uint8_t>(on);
     return was;

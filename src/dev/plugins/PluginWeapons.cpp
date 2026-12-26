@@ -5,6 +5,7 @@
 #include "../../sdk/PlayerWeapons.hpp"
 #include "../../sdk/PlayerTypes.hpp"
 #include "../../sdk/ModelAttach.hpp"
+#include "../../sdk/EnemyClasses.hpp"
 #include <cstring>
 #include <deque>
 
@@ -63,6 +64,8 @@ int __cdecl register_class(dmc4_plugin* self, const dmc4_weapon_class* in) {
 }
 // a player or a clone (not any unit: the functions below read the player's weapon controller)
 bool is_player(void* unit) { return is_actor(unit); }
+// what a model may hang on: a player, or an enemy of a plugin's class (version 57: the tactical ninja's blades and guns)
+bool can_hold(void* unit) { return is_player(unit) || enemy_classes::class_of((uintptr_t)unit) >= 0; }
 void* __cdecl of(void* player, int id) { return is_player(player) ? (void*)player_weapons::of((uintptr_t)player, id) : nullptr; }
 void* __cdecl fields(void* weapon) { return player_weapons::fields((uintptr_t)weapon); }
 int __cdecl id_of(void* weapon) { return weapon ? player_weapons::id_of((uintptr_t)weapon) : -1; }
@@ -71,12 +74,12 @@ int __cdecl long_id(void* player) { return is_player(player) ? *(int32_t*)((char
 int __cdecl grip_id(void* player) { return is_player(player) ? *(int32_t*)((char*)player + 0x1DBC) : -1; }
 int __cdecl change_short(void* player, int step) { return is_player(player) ? player_weapons::change_short((uintptr_t)player, step) : 0; }
 void* __cdecl attach_model(void* player, const char* path, int joint) {
-    if (!is_player(player) || !path || !*path) return nullptr;
+    if (!can_hold(player) || !path || !*path) return nullptr;
     return (void*)model_attach::spawn((uintptr_t)player, path, model_attach::RIGID, joint);
 }
 // version 44: with an offset in the joint's frame (ModelExtension's rigid <attach pos= rot=>, sdk/ModelAttach Offset)
 void* __cdecl attach_model_at(void* player, const char* path, int joint, const float* pos3, const float* quat4) {
-    if (!is_player(player) || !path || !*path) return nullptr;
+    if (!can_hold(player) || !path || !*path) return nullptr;
     model_attach::Offset offset;
     if (pos3) for (int axis = 0; axis < 3; ++axis) offset.pos[axis] = pos3[axis];
     if (quat4) for (int part = 0; part < 4; ++part) offset.quat[part] = quat4[part];

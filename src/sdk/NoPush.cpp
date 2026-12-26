@@ -8,7 +8,7 @@ struct Window {
     uintptr_t actor;
     uint64_t until_ms;
 };
-constexpr int kSlots = 8;   // players (up to 4) and their clones
+constexpr int kSlots = 64;   // players (up to 4), their clones and enemies a plugin carries (NG3's tornadoes: up to 48)
 Window windows[kSlots] = {};
 }
 
