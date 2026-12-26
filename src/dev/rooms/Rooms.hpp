@@ -21,4 +21,5 @@ public:
 
 private:
     std::unique_ptr<FunctionHook> hook_area;
+    std::unique_ptr<FunctionHook> hook_camera;
 };

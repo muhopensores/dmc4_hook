@@ -1,10 +1,12 @@
 #include "Rooms.hpp"
 #include "../../sdk/EnemyClasses.hpp"
 #include "../../sdk/RoomClasses.hpp"
+#include "../../sdk/Collision.hpp"
 #include "../../sdk/sArea.hpp"
 #include "../../mods/AreaJump.hpp"
 #include "../../sdk/MissionMenu.hpp"
 #include <spdlog/spdlog.h>
+#include <cmath>
 #include <cstring>
 
 bool Rooms::test_room = true;
@@ -27,6 +29,74 @@ naked void detour_area() {
         popad
         mov dword ptr [eax+4], 0x00BFF6DC   // "AreaRoot"
         jmp dword ptr [jmp_ret_area]
+    }
+}
+
+// The player camera in the added rooms. The game only slides the camera from its last place to its next one along the camera
+// faces (cCameraPlayer::checkHit 0x41D730, checkHitNormal 0x41E550); it never looks from the player. So once a corner or
+// a building is between them the camera hangs there (the user, 2026-12-26, in the snow base: "it's very easy to get the
+// camera stuck in geometries"). The stock rooms get by with simple camera meshes made for it. (The game's own mPassWallFlag
+// +0x364 puts it back only without lock-on and only when it falls over 1 m short in a frame.) Here: a camera face between
+// the player and the camera for kBlockedFrames, and the camera goes on from in front of that face.
+// Main 0x417A10 right before both checks: cmp [esi+60h], bl / jnz 0x4180C8 (lock-on: checkHit) / checkHitNormal
+constexpr uintptr_t kCameraSite = 0x4180BC;
+uintptr_t kCameraNormal = 0x4180C1, kCameraLockOn = 0x4180C8;   // variables: the detour jumps through them
+constexpr uint8_t kCameraBytes[5] = {0x38, 0x5E, 0x60, 0x75, 0x07};
+constexpr uintptr_t kCamTarget = 0x210, kCamOld = 0x230;   // cCameraPlayer mEndTar (this frame's), mOldPos
+constexpr int kBlockedFrames = 10;                          // a post passing between them doesn't move it
+constexpr float kOffWall = 20.0f;                           // cm (the camera's sphere is 10)
+uintptr_t jmp_ret_camera = 0;
+
+struct BlockedCamera { uintptr_t camera; int frames; };
+BlockedCamera g_blocked[4] = {};                            // the co-op players' cameras
+
+// the first camera face seen from `from` toward `to`; only faces turned to `from`, as for the game's own checks
+bool camera_face_between(const MtVector3& from, const MtVector3& to, MtVector3* place, MtVector3* normal) {
+    collision::CollParam param = collision::line_param(collision::COLL_CAMERASTOP);
+    MtLineSegment segment{{from.x, from.y, from.z}, {to.x, to.y, to.z}};
+    collision::LineResult hit{};
+    if (!collision::find_intersection(&param, &segment, false, &hit)) return false;
+    if (place) *place = hit.hitPos;
+    if (normal) *normal = collision::tri_normal(&hit);
+    return true;
+}
+
+void __stdcall on_player_camera(uintptr_t camera) {
+    aRoom* room = room_classes::current();
+    if (!room || room_classes::class_of(room) < 0) return;
+    BlockedCamera* blocked = &g_blocked[0];
+    for (BlockedCamera& entry : g_blocked) {
+        if (entry.camera == camera || !entry.camera) { blocked = &entry; break; }
+    }
+    if (blocked->camera != camera) *blocked = {camera, 0};
+    const MtVector3 target = *reinterpret_cast<const MtVector3*>(camera + kCamTarget);
+    MtVector3* old_place = reinterpret_cast<MtVector3*>(camera + kCamOld);
+    MtVector3 place{}, normal{};
+    if (!camera_face_between(target, *old_place, &place, &normal)) { blocked->frames = 0; return; }
+    if (++blocked->frames < kBlockedFrames) return;
+    MtVector3 in_front = place;
+    in_front.x += normal.x * kOffWall; in_front.y += normal.y * kOffWall; in_front.z += normal.z * kOffWall;
+    if (camera_face_between(target, in_front, nullptr, nullptr)) {   // a corner: back along the line instead
+        const float x = target.x - place.x, y = target.y - place.y, z = target.z - place.z;
+        const float length = std::sqrt(x * x + y * y + z * z);
+        const float share = length > kOffWall ? kOffWall / length : 1.0f;
+        in_front.x = place.x + x * share; in_front.y = place.y + y * share; in_front.z = place.z + z * share;
+    }
+    old_place->x = in_front.x; old_place->y = in_front.y; old_place->z = in_front.z;
+    blocked->frames = 0;
+}
+
+naked void detour_camera() {
+    _asm {
+        pushad
+        push esi
+        call on_player_camera
+        popad
+        cmp byte ptr [esi+0x60], bl
+        jnz lock_on
+        jmp dword ptr [kCameraNormal]
+    lock_on:
+        jmp dword ptr [kCameraLockOn]
     }
 }
 
@@ -73,6 +143,10 @@ std::optional<std::string> Rooms::on_initialize() {
     if (!install_hook_absolute(kAreaSite, hook_area, &detour_area, &jmp_ret_area, 7)) {
         spdlog::error("Rooms: failed to hook the sArea constructor (0x{:X})", kAreaSite);
         return "Failed to init Rooms (area hook)";
+    }
+    if (std::memcmp(reinterpret_cast<const void*>(kCameraSite), kCameraBytes, sizeof kCameraBytes) != 0 ||
+        !install_hook_absolute(kCameraSite, hook_camera, &detour_camera, &jmp_ret_camera, 5)) {
+        spdlog::error("Rooms: no camera hook at 0x{:X}: the camera can hang behind walls in the added rooms", kCameraSite);
     }
     mission_menu::install();   // Enter from the Mission Menu
     return Mod::on_initialize();
