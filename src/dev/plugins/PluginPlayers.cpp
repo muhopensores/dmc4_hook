@@ -2,6 +2,7 @@
 #include "PluginHost.hpp"
 #include "../../../plugin_sdk/include/dmc4_plugin.h"
 #include "../../sdk/Devil4.hpp"
+#include "../../sdk/EnemyClasses.hpp"
 #include "../../sdk/Collision.hpp"
 #include "../../sdk/Custom.hpp"
 #include "../../sdk/MtMath.hpp"
@@ -906,7 +907,10 @@ float __cdecl unit_hit_points(void* unit, float* max) {
     constexpr uintptr_t kEnemyId = 0x1410, kHitPoint = 0x18, kMaxHitPoint = 0x1C;
     if (!devil4_sdk::check_exists_in_moveline(unit, kEnemyLine)) return -1.0f;
     const uintptr_t enemy = reinterpret_cast<uintptr_t>(unit);
-    const int offset = EnemyTracker::get_enemy_specific_damage_offset(*reinterpret_cast<const int*>(enemy + kEnemyId));
+    // a plugin's enemy class carries em000's id but uEmSample's layout: read by the id, the NG ninjas had 0 / 0
+    const int offset = enemy_classes::class_of(enemy) >= 0
+                           ? static_cast<int>(enemy_classes::kDamageOffset)
+                           : EnemyTracker::get_enemy_specific_damage_offset(*reinterpret_cast<const int*>(enemy + kEnemyId));
     if (offset == 0) return -1.0f;
     if (max) *max = *reinterpret_cast<const float*>(enemy + offset + kMaxHitPoint);
     return *reinterpret_cast<const float*>(enemy + offset + kHitPoint);

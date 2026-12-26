@@ -60,8 +60,9 @@ uint32_t create_param(uintptr_t enemy, int index);   // mEnemyCreateData.mParam[
 uintptr_t spawn(int id, const float pos[3]);      // a new enemy of the class on line 15, 0 = failed
 int class_of(uintptr_t enemy);                    // -1 for any other unit
 void* fields(uintptr_t enemy);                    // nullptr for any other unit
-int state(uintptr_t enemy, int* phase);           // byte +0x14 (and +0x15)
-void request_state(uintptr_t enemy, int state);   // applied next frame, phase 0
+constexpr uintptr_t kDamageOffset = 0x1504;       // its uDamage (uEmSample's; its enemy id is em000's, whose is at 0x152C)
+int state(uintptr_t enemy, int* phase);           // byte +0x14 (and +0x15); 17 (dying) from the moment it is killed
+void request_state(uintptr_t enemy, int state);   // applied next frame, phase 0; a dead enemy only takes 17
 void set_phase(uintptr_t enemy, int phase);
 bool play(uintptr_t enemy, int motion, float interp, float start, float speed);   // uModel::setMotionEx, layer 0
 bool motion_end(uintptr_t enemy);                 // vtable +0x128

@@ -28,6 +28,11 @@ constexpr uintptr_t kSetMotionEx = 0x009F9FD0;    // eax motion, edx layer, xmm1
 constexpr uintptr_t kUnitAllocator = 0x00E1434C;  // the Unit heap (vtable slot 5: alloc(size, align))
 constexpr uintptr_t kSpawnCoords = 0x1380, kAppearType = 0x1398, kStateByte = 0x14, kPhaseByte = 0x15,
                     kStateRequest = 0xEA0, kDeltaTime = 0x10, kTrackedMotion = 0x2010;
+// its damage block (uDamage): hit points +0x18, maximum +0x1C, dead +0x8C (uDamage::calc 0x51C11D). Once dead,
+// uEmSample::damageMessage 0x72EFA0 ignores every hit; dieMessage 0x72F280 only *requests* the dying state (+0xEA0), so
+// any request made after it brought the enemy back: fighting on, no damage taken, no reactions (the user, 2026-12-26)
+constexpr uintptr_t kDamageBlock = 0x1504, kDead = kDamageBlock + 0x8C;
+constexpr int kDyingState = 17;
 constexpr int kEnemyLine = 15;
 constexpr int kSlotSetup = 5, kSlotMain = 30, kSlotDestructor = 0, kSlotMotionEnd = 74;
 constexpr int kSlotAttackMessage = 44;   // uEmSample::attackMessage 0x72F260 (thiscall, 2 args, retn 8): guard, state 7
@@ -87,6 +92,13 @@ const Registered* registered_of(uintptr_t enemy) {
     return nullptr;
 }
 
+bool dead(uintptr_t enemy) { return at<uint8_t>(enemy, kDead) != 0; }
+// a dead enemy stays dying, whatever asked for another state since (uEmSample's own grab states included)
+void keep_dying(uintptr_t enemy) {
+    if (dead(enemy) && at<uint8_t>(enemy, kStateByte) != kDyingState && at<uint8_t>(enemy, kStateRequest) != kDyingState)
+        at<uint32_t>(enemy, kStateRequest) = kDyingState;
+}
+
 // ---- the replaced slots ----
 void __fastcall s_setup(uintptr_t enemy, void*) {
     const Registered* entry = registered_of(enemy);
@@ -110,6 +122,7 @@ void __fastcall s_main(uintptr_t enemy, void*) {
     }
     if (entry && entry->cls.update)
         entry->cls.update(enemy, reinterpret_cast<void*>(enemy + kSampleSize), at<float>(enemy, kDeltaTime), entry->cls.user);
+    if (entry) keep_dying(enemy);
 }
 // the attacking group of the last attack that hit each class enemy (the contact messages): its attack entry is a copy in
 // the group at +0xA4 (uDamage::calc 0x51BE4C: lea ebp, [group + 0A4h], the kAttackStatus it applies)
@@ -383,11 +396,17 @@ void* fields(uintptr_t enemy) { return registered_of(enemy) ? reinterpret_cast<v
 
 int state(uintptr_t enemy, int* phase) {
     if (!registered_of(enemy)) return -1;
+    const int now = at<uint8_t>(enemy, kStateByte);
+    if (dead(enemy) && now != kDyingState) {   // killed, its dying state not begun yet
+        if (phase) *phase = 0;
+        return kDyingState;
+    }
     if (phase) *phase = at<uint8_t>(enemy, kPhaseByte);
-    return at<uint8_t>(enemy, kStateByte);
+    return now;
 }
 void request_state(uintptr_t enemy, int next) {
     if (!registered_of(enemy) || next < 0 || next > 0xFE) return;
+    if (dead(enemy) && next != kDyingState) return;
     at<uint32_t>(enemy, kStateRequest) = static_cast<uint32_t>(next);   // state, phase 0, the two sub bytes 0
 }
 void set_phase(uintptr_t enemy, int phase) {
