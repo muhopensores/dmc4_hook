@@ -28,6 +28,7 @@
 #include "../../sdk/Rollback.hpp"
 #include "../../sdk/MotionRegistry.hpp"
 #include "../../mods/AfterImage.hpp"
+#include "../../mods/EnemyAI.hpp"   // provoke::taunted
 #include "../../mods/ThirdPersonAim.hpp"   // aim_view
 #include "../../sdk/GripLockOn.hpp"
 #include "../../sdk/MtDTI.hpp"
@@ -1052,6 +1053,76 @@ int __cdecl grip_snatch(void* player, void* grip) {
     return grip_lockon::snatch(reinterpret_cast<uintptr_t>(player), reinterpret_cast<uintptr_t>(grip)) ? 1 : 0;
 }
 
+// version 61: a class's own taunt, as uPlayer::setProvoke 0x7AE9F0 and moveActProvoke (0x82700D-0x8270D0) treat theirs.
+// +0x1F34 = the taunt's frames, +0x1F38 = it counts for style: an enemy within 7 m (0x8042C0) and no taunt of the last
+// 10 s still in sStylishCount's list of 30 (state, kind, time from +0x24; state 2 kind 1). A tick pays addComboGauge
+// (0x7AF560: esi the player, edi the kind; floats list time, style, DT; int 1) with pl_param's +0x138 / +0xA0; the taunt
+// complete (its script's free0 = the size 1-8) pays +0xA0 / +0x1CC + 4 x size
+namespace own_taunt {
+constexpr uintptr_t kParams = 0x1E9C, kTimer = 0x1F34, kCounts = 0x1F38;
+constexpr uintptr_t kStylishInstance = 0xE558CC;
+constexpr uint32_t kKindTaunt = 1;
+
+bool enemy_near() {
+    using Fn = uintptr_t(__stdcall*)(int);
+    return reinterpret_cast<Fn>(0x8042C0)(0) != 0;
+}
+bool repeated() {
+    const uintptr_t stylish = *reinterpret_cast<const uintptr_t*>(kStylishInstance);
+    if (!stylish) return false;
+    for (int entry = 0; entry < 30; ++entry) {
+        const uint32_t* recent = reinterpret_cast<const uint32_t*>(stylish + 0x24 + 0xC * entry);
+        if (recent[0] == 2 && recent[1] == kKindTaunt) return true;
+    }
+    return false;
+}
+void pay(uintptr_t player, float list_time, float style, float devil_trigger) {
+    uintptr_t add_combo_gauge = 0x7AF560;
+    __asm {
+        pushad
+        push 1
+        push devil_trigger
+        push style
+        push list_time
+        mov edi, 1
+        mov esi, player
+        mov eax, add_combo_gauge
+        call eax
+        popad
+    }
+}
+} // namespace own_taunt
+
+int __cdecl taunt(void* unit, int part) {
+    using namespace own_taunt;
+    if (!actor(unit) || part < DMC4_TAUNT_TICK || part > 8) return 0;
+    const uintptr_t player = reinterpret_cast<uintptr_t>(unit);
+    uint8_t& counts = *reinterpret_cast<uint8_t*>(player + kCounts);
+    if (part == DMC4_TAUNT_START) {
+        *reinterpret_cast<float*>(player + kTimer) = 0.0f;
+        counts = enemy_near() && !repeated() ? 1 : 0;
+        provoke::taunted(player);
+        return counts;
+    }
+    if (counts != 1) return 0;
+    if (!enemy_near()) {
+        counts = 0;
+        return 0;
+    }
+    const uintptr_t params = *reinterpret_cast<const uintptr_t*>(player + kParams);
+    if (!params) return 0;
+    const auto param = [params](uintptr_t offset) { return *reinterpret_cast<const float*>(params + offset); };
+    if (part == DMC4_TAUNT_TICK) {
+        float& timer = *reinterpret_cast<float*>(player + kTimer);
+        const int before = static_cast<int>(timer);
+        timer += *reinterpret_cast<const float*>(player + 0x10);
+        if (static_cast<int>(timer) > before) pay(player, param(0x138), param(0xA0), 0.0f);
+    } else {
+        pay(player, param(0x138), param(0xA0 + 4 * part), param(0x1CC + 4 * part));
+    }
+    return 1;
+}
+
 void __cdecl sound_stop(void* player, int bank, int id) {
     const float position[4] = {};
     request_se(player_bank(player, bank), id, static_cast<uintptr_t>(-1), position, 2, 0, 0);
@@ -1333,6 +1404,7 @@ const dmc4_players_api g_players = {
     afterimage_shaped,
     attack_owner,
     grip_snatch,
+    taunt,
 };
 
 } // namespace

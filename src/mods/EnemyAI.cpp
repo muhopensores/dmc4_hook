@@ -873,6 +873,8 @@ naked void detour_think() {
 
 } // namespace
 
+void taunted(uintptr_t player) { on_taunt(player); }
+
 uintptr_t provoker(uintptr_t enemy) {
     if (!g_any || !enemy) return 0;
     const Entry* e = find(enemy);

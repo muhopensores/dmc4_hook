@@ -43,7 +43,7 @@ extern "C" {
 #endif
 
 #define DMC4_PLUGIN_ABI 1          /* breaking changes: a plugin built for another ABI isn't loaded */
-#define DMC4_PLUGIN_API_VERSION 60 /* additions: functions appended to dmc4_api (and to the tables it points to) */
+#define DMC4_PLUGIN_API_VERSION 61 /* additions: functions appended to dmc4_api (and to the tables it points to) */
 
 #define DMC4_PLUGIN_EXPORT DMC4_EXTERN_C __declspec(dllexport)
 #define DMC4_PLUGIN_ABI_EXPORT() DMC4_PLUGIN_EXPORT uint32_t dmc4_plugin_abi(void) { return DMC4_PLUGIN_ABI; }
@@ -719,7 +719,17 @@ typedef struct dmc4_players_api {
      * the grip starts, from the player's tick; the plugin flies him there. He counts as snatching until his action or
      * attack id changes, or grip_snatch(player, NULL). 1 = caught */
     int (*grip_snatch)(void* player, void* grip);
+    /* ---- version 61 ---- */
+    /* a taunt that is a move of the class's own counts as the game's (its action 0x17, uPlayer::setProvoke). `part`:
+     * DMC4_TAUNT_START as it starts (the Provoke mod provokes the enemies by its own settings); DMC4_TAUNT_TICK every
+     * tick while it plays (the style meter's trickle); 1-8 once, when it is complete: the game's bonus of that size
+     * (style 100, 150, 200, 250, 300, 400, 500, 200; Devil Trigger 1000, but 750 for size 2 and 450 for 3). As the
+     * game's, only a taunt with an enemy near that isn't a repeat within 10 seconds pays. Returns 1 = it counts for style */
+    int (*taunt)(void* player, int part);
 } dmc4_players_api;
+
+#define DMC4_TAUNT_START 0
+#define DMC4_TAUNT_TICK (-1)
 
 /* ---- rooms (api->rooms, version 4): new room classes, derived from the game's ----
  *

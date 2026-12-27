@@ -85,6 +85,10 @@ extern float orb_flash_every;     // seconds between flashes while provoked (0 =
 // The player who provoked `enemy`, 0 when it isn't provoked (Coop moves its aggro to him).
 uintptr_t provoker(uintptr_t enemy);
 
+// `player` starts a taunt that isn't the game's action 0x17 (a plugin character's own move, api->players->taunt): the
+// same as the hooked one. uPlayer +0x1F38 (the taunt counts for style) is set by then.
+void taunted(uintptr_t player);
+
 } // namespace provoke
 
 // Anti-air: enemies use their own anti-air moves more readily while the target is above them. An enemy's anti-air moves
