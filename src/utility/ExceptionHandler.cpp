@@ -295,6 +295,31 @@ LONG WINAPI reframework::global_exception_handler(struct _EXCEPTION_POINTERS* ei
 #endif
 }
 
+// The game's CRT sets a filter of its own after us (__CxxSetUnhandledExceptionFilter 0xB5C868, from the start-up code we
+// run before) and clears it as it aborts (0xB5742x, 0xB65630), so until 2026-12-27 only crashes during start-up left a
+// crash folder. Its import becomes one that keeps ours
+static LPTOP_LEVEL_EXCEPTION_FILTER WINAPI keep_exception_handler(LPTOP_LEVEL_EXCEPTION_FILTER) {
+    return nullptr;
+}
+
 void reframework::setup_exception_handler() {
     SetUnhandledExceptionFilter(global_exception_handler);
+
+    constexpr uintptr_t kGameImport = 0x00B851E0;   // the exe's SetUnhandledExceptionFilter import
+    auto* const import_slot = reinterpret_cast<LPVOID*>(kGameImport);
+    MEMORY_BASIC_INFORMATION slot_memory{}, target_memory{};
+    if (VirtualQuery(import_slot, &slot_memory, sizeof(slot_memory)) == 0 || slot_memory.State != MEM_COMMIT) {
+        return;
+    }
+    DWORD protection = 0;
+    if (!VirtualProtect(import_slot, sizeof(LPVOID), PAGE_READWRITE, &protection)) {
+        return;
+    }
+    // a resolved import: it points into code
+    constexpr DWORD kCode = PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+    if (VirtualQuery(*import_slot, &target_memory, sizeof(target_memory)) != 0 && target_memory.State == MEM_COMMIT &&
+        (target_memory.Protect & kCode) != 0) {
+        *import_slot = reinterpret_cast<LPVOID>(&keep_exception_handler);
+    }
+    VirtualProtect(import_slot, sizeof(LPVOID), protection, &protection);
 }
