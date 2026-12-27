@@ -21,6 +21,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <malloc.h>
+#include <mutex>
 #include <vector>
 
 namespace after_image {
@@ -158,6 +159,10 @@ struct ModelSlot {
 
 struct Clone;
 Clone* g_pool[kPoolMax] = {};
+// Players tick on job threads side by side (every unit line starts parallel; only Coop makes the players' serial), so a
+// player and his clones leaving copies on one frame could take the same idle copy: one set its model up again, freeing the
+// joints the other was writing (a crash report of NG3 Ryu's, 2026-12-27). Held from picking a copy until it is posed.
+std::recursive_mutex g_pool_lock;
 uint32_t g_spawns = 0, g_made = 0, g_rebuilds = 0, g_reused_busy = 0;
 uint32_t g_frame_no = 0;        // (test: the hitch log's frame count)
 bool hitch_log() { static const bool on = test_switch("DMC4_HITCH_LOG") != nullptr; return on; }
@@ -470,7 +475,9 @@ bool dodging(uintptr_t pl) {
 void tick(uintptr_t pl) {
     const int idx = player_info::index_of(pl);
     if (idx < 0 || idx >= kPlayers) return;
-    if (idx == 0) {                          // the pool's upkeep and the panel's Spawn one: once a frame, in player 1's tick
+    if (idx == 0) {
+        std::lock_guard<std::recursive_mutex> pool_guard(g_pool_lock);
+        // the pool's upkeep and the panel's Spawn one: once a frame, in player 1's tick
         if (g_reload) {
             g_reload = false;
             release_loaded();
@@ -602,6 +609,7 @@ bool spawn_copy(uintptr_t pl, bool warm, const Tint* tint) {
     // sessions of 2026-12-13 crashed within minutes on freed collision / material blocks of Vergil's objects, and never
     // with the copies off. Offline unchanged.
     if (frame_hooks::ticks_driven()) return false;
+    std::lock_guard<std::recursive_mutex> pool_guard(g_pool_lock);
     // the copies are only drawn: with the local world on they live in it, out of the rollback's heaps (a rewind would
     // free them under the pool), made and set up (their models' joints and materials) in its heap, moved on its line
     local_world::Scope local;

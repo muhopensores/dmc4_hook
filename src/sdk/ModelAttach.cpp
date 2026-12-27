@@ -27,6 +27,7 @@ constexpr uint32_t  ATTR_DRAW = 0x800, ATTR_VISIBLE = 0x4000;
 // our block after the model: [0xEA0, 0xEC0) the fields below, then one cCnsMatrix (0x70) per joint
 constexpr uintptr_t kOwner = 0xEA0, kMode = 0xEA4, kCount = 0xEA8, kTag = 0xEAC, kActor = 0xEB0, kCns = 0xEC0, kCnsSize = 0x70;
 constexpr uintptr_t kBlur = 0xEB4, kBlurOn = 0xEB8;   // its sword blur (sdk/SwordBlur) and whether it's drawing
+constexpr uintptr_t kOwnerVtbl = 0xEBC;               // its owner's vtable when it was made: another one = the memory is something else's
 constexpr uint32_t  kTagValue = 0x5458454D;           // "MEXT"
 // RIGID: a joint's slot holds a follow block (follow_joint) instead: our vtable (cCnsMatrix's, adjust replaced), the
 // offset, the blend, the owner's joint number, a tag; +0x60 the source (the owner joint's mWmat), re-bound each frame
@@ -179,7 +180,8 @@ bool derives_from_actor(uintptr_t unit) {
 void __fastcall move_after(uintptr_t self, uintptr_t) {
     const uintptr_t owner = at<uintptr_t>(self, kOwner);
     const uint32_t ostate = owner ? (at<uint32_t>(owner, kFlags) & 7) : 0;
-    if (!owner || (ostate != 1 && ostate != 2)) {       // the owner is dying (its memory lasts through states 3 / 4)
+    // the owner is dying (its memory lasts through states 3 / 4), or gone and its memory used again
+    if (!owner || (ostate != 1 && ostate != 2) || at<uintptr_t>(owner, 0) != at<uintptr_t>(self, kOwnerVtbl)) {
         despawn(self);
         return;
     }
@@ -235,6 +237,10 @@ void init_cns(uintptr_t c) {
 
 uintptr_t spawn(uintptr_t owner, const char* mod_path, Mode mode, int joint, const Offset* offset, int line) {
     if (!owner || !mod_path || !*mod_path || line < 0 || line > 31) return 0;
+    // never on a dying unit: it is deleted within two move passes, the new model's first look at it can come after that
+    // (2026-12-27: a plugin hung a killed ninja's gun on him again, a crash in uCoord::updateWorldMatrix 0xA33812)
+    const uint32_t owner_state = at<uint32_t>(owner, kFlags) & 7;
+    if (owner_state != 1 && owner_state != 2) return 0;
     const uintptr_t r = (uintptr_t)devil4_sdk::get_stuff_from_files((MtDTI*)kDtiRModel, (char*)mod_path, 1);
     if (!r) return 0;
     const uint32_t n = at<uint32_t>(r, kRModelJointNum);
@@ -253,6 +259,7 @@ uintptr_t spawn(uintptr_t owner, const char* mod_path, Mode mode, int joint, con
     }
     at<uintptr_t>(self, 0) = (uintptr_t)g_vtbl;
     at<uintptr_t>(self, kOwner) = owner;
+    at<uintptr_t>(self, kOwnerVtbl) = at<uintptr_t>(owner, 0);
     at<int>(self, kMode) = mode;
     at<uint32_t>(self, kCount) = n;
     at<uint32_t>(self, kTag) = kTagValue;

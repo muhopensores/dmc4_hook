@@ -5,6 +5,7 @@
 #include "PlayerTypes.hpp"
 #include "PlayerClasses.hpp"
 #include "uPlayer.hpp"
+#include "sUnit.hpp"
 #include "FrameHooks.hpp"
 #include "../mods/CharSwitcher.hpp"
 #include "../utility/FunctionHook.hpp"
@@ -131,6 +132,10 @@ uintptr_t spawn(uintptr_t owner, const float* pos3, float yaw) {
     // flag, so the flag set here was never cleared, and the next real player (a Bloody Palace floor's new player 1)
     // took it: sMediator's player stayed null and every reader crashed (cPeripheral::update 0x7AFEDB,
     // uDevilCamera::checkPlayerJumpPoint 0x532439; a friend's report, 2026-12-15)
+    // a clone runs its owner's code on its owner's line, whose units tick on job threads side by side: that code (the
+    // plugins' and ours) was written for one player at a time, and an owner moves his clones about. One after another from
+    // here on (nothing sets the bit again; one player alone loses nothing by it)
+    if (sUnit* units = devil4_sdk::get_sUnit()) units->mMoveLine[kLinePlayer].mParallel = 0;
     devil4_sdk::sUnit_spawn(u, kLinePlayer);
     spdlog::info("Clones: spawn {:x} of {:x} f{}", (uintptr_t)u, owner, frame_hooks::tick_frame());
     return (uintptr_t)u;
