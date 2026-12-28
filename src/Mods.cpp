@@ -229,6 +229,7 @@ Mods::Mods() {
     ADD_MOD(Grass);          // grass blades from SE-format grass files, drawn after the opaque scene (test)
     ADD_MOD(MotionBlur);     // the game's own motion blur (uMotionBlurFilter) in gameplay: camera and object blur
     ADD_MOD(RendererSwitch); // vanilla D3D9 / DXVK / RTX Remix for the next start (the d3d9.dll is picked before the game's main)
+    ADD_MOD(EffectLayers);   // layered particle shader for .efl files with an XLYR block (Vibed\RE\efl_layered_shader.md)
     ADD_MOD(LightSwitches);  // light switches always on (off lights zeroed): no driver shader compile when effect lights appear
     ADD_MOD(Rooms);          // derived room classes (sdk/RoomClasses): made at startup, test room 900
     ADD_MOD(Rebinding);      // a button set per character, key-config pages per character (before Plugins: its sets serve plugin characters)

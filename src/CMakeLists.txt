@@ -489,6 +489,9 @@ set(DEV_SRC
   dev/postfx/TexFilter.cpp
   dev/postfx/Remix.hpp
   dev/postfx/Remix.cpp
+  dev/effect_layers/EffectLayers.hpp
+  dev/effect_layers/EffectLayers.cpp
+  dev/effect_layers/effect_layers.inc
   dev/lights/LightSwitches.hpp
   dev/lights/LightSwitches.cpp
   dev/water/WaterWakes.hpp

@@ -202,6 +202,7 @@
 #include "dev/tonemap/ToneMap.hpp"
 #include "dev/postfx/PostFX.hpp"
 #include "dev/lights/LightSwitches.hpp"
+#include "dev/effect_layers/EffectLayers.hpp"
 #include "dev/water/WaterWakes.hpp"
 #include "dev/grass/Grass.hpp"
 #include "dev/renderer/RendererSwitch.hpp"
