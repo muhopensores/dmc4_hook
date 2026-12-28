@@ -21,6 +21,7 @@
 #include "../../sdk/PlayerCalls.hpp"
 #include "../../sdk/CommandOverrides.hpp"
 #include "../../mods/EnemyTracker.hpp"
+#include "../../mods/HealthSettings.hpp"
 #include "../../sdk/PerfectDodge.hpp"
 #include "../../sdk/CameraFocus.hpp"
 #include "../../sdk/SlowTime.hpp"
@@ -900,22 +901,38 @@ float __cdecl hit_points(void* player, float* max) {
     return typed_player->mDamage.mgr.mHitPoint;
 }
 
-// version 49: any unit's life: a player's, or an enemy's uDamage at its kind's offset (EnemyTracker's table)
-float __cdecl unit_hit_points(void* unit, float* max) {
-    if (max) *max = 0.0f;
-    if (!unit) return -1.0f;
-    if (actor(unit)) return hit_points(unit, max);
+// an enemy's hit points in its uDamage (the maximum after them), at its kind's offset (EnemyTracker's table); nullptr = not
+// an enemy on its line, or a kind without an entry
+float* enemy_hit_points(void* unit) {
     constexpr int kEnemyLine = 15;
-    constexpr uintptr_t kEnemyId = 0x1410, kHitPoint = 0x18, kMaxHitPoint = 0x1C;
-    if (!devil4_sdk::check_exists_in_moveline(unit, kEnemyLine)) return -1.0f;
+    constexpr uintptr_t kEnemyId = 0x1410, kHitPoint = 0x18;
+    if (!unit || !devil4_sdk::check_exists_in_moveline(unit, kEnemyLine)) return nullptr;
     const uintptr_t enemy = reinterpret_cast<uintptr_t>(unit);
     // a plugin's enemy class carries em000's id but uEmSample's layout: read by the id, the NG ninjas had 0 / 0
     const int offset = enemy_classes::class_of(enemy) >= 0
                            ? static_cast<int>(enemy_classes::kDamageOffset)
                            : EnemyTracker::get_enemy_specific_damage_offset(*reinterpret_cast<const int*>(enemy + kEnemyId));
-    if (offset == 0) return -1.0f;
-    if (max) *max = *reinterpret_cast<const float*>(enemy + offset + kMaxHitPoint);
-    return *reinterpret_cast<const float*>(enemy + offset + kHitPoint);
+    return offset ? reinterpret_cast<float*>(enemy + offset + kHitPoint) : nullptr;
+}
+
+// version 49: any unit's life: a player's, or an enemy's
+float __cdecl unit_hit_points(void* unit, float* max) {
+    if (max) *max = 0.0f;
+    if (!unit) return -1.0f;
+    if (actor(unit)) return hit_points(unit, max);
+    const float* points = enemy_hit_points(unit);
+    if (!points) return -1.0f;
+    if (max) *max = points[1];
+    return points[0];
+}
+
+// version 64
+float __cdecl enemy_drain(void* enemy, float points, float least) {
+    float* left = enemy && !actor(enemy) ? enemy_hit_points(enemy) : nullptr;
+    if (!left) return -1.0f;
+    const bool infinite = HealthSettings::all_invincible || HealthSettings::enemy_invincible;
+    if (!infinite && points > 0.0f && *left > least) *left = std::max(*left - points, least);
+    return *left;
 }
 
 float __cdecl dt_gauge(void* player, float* max) {
@@ -1420,6 +1437,7 @@ const dmc4_players_api g_players = {
     grip_snatch,
     taunt,
     foot_ik_sole,
+    enemy_drain,
 };
 
 } // namespace

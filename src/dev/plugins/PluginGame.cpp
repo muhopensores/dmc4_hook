@@ -245,6 +245,10 @@ void __cdecl enemy_release(void* enemy) {
     if (held_enemy::alive(enemy)) *reinterpret_cast<float*>((uintptr_t)enemy + held_enemy::kHitStopTimer) = 0.0f;
 }
 
+float __cdecl enemy_hit_stop(void* enemy) {
+    return held_enemy::alive(enemy) ? *reinterpret_cast<const float*>((uintptr_t)enemy + held_enemy::kHitStopTimer) : -1.0f;
+}
+
 float __cdecl model_transparency(void* model, const float* set) {
     constexpr uintptr_t kTransparency = 0xE20;   // uDevil4Model::mTransparency (draw 0x522DC0 skips it at <= 0)
     if (!model || !is_kind_of(model, "uDevil4Model")) return -1.0f;
@@ -306,6 +310,7 @@ const dmc4_game_api g_game = {
     model_transparency,
     line_next,
     enemy_slow,
+    enemy_hit_stop,
 };
 
 } // namespace

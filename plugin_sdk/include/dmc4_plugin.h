@@ -43,7 +43,7 @@ extern "C" {
 #endif
 
 #define DMC4_PLUGIN_ABI 1          /* breaking changes: a plugin built for another ABI isn't loaded */
-#define DMC4_PLUGIN_API_VERSION 63 /* additions: functions appended to dmc4_api (and to the tables it points to) */
+#define DMC4_PLUGIN_API_VERSION 64 /* additions: functions appended to dmc4_api (and to the tables it points to) */
 
 #define DMC4_PLUGIN_EXPORT DMC4_EXTERN_C __declspec(dllexport)
 #define DMC4_PLUGIN_ABI_EXPORT() DMC4_PLUGIN_EXPORT uint32_t dmc4_plugin_abi(void) { return DMC4_PLUGIN_ABI; }
@@ -242,6 +242,10 @@ typedef struct dmc4_game_api {
      * do (sdk/HitSlow: a new slow replaces it; a hit whose entry has an ATKX record without a slow ends it, unless
      * `through_hits`). 1 = slowed, 0 = not a live unit on the enemy line */
     int (*enemy_slow)(void* enemy, float rate, float frames, int through_hits);
+    /* ---- version 64 ---- */
+    /* the frames left of an enemy's hit stop: what enemy_hold keeps topped up, so more than the hold's own frames means
+     * something hit the held enemy since. -1 = not a live unit on the enemy line */
+    float (*enemy_hit_stop)(void* enemy);
 } dmc4_game_api;
 
 /* ---- player classes (api->players, version 10): new characters made from the game's ----
@@ -733,6 +737,11 @@ typedef struct dmc4_players_api {
      * 13.1). The motion's foot bits (event table 1, 24 right / 25 left) say when a foot is planted, and still bring the
      * footsteps. 0 = the game's foot IK. 1 = set */
     int (*foot_ik)(dmc4_plugin* self, int character, float sole);
+    /* ---- version 64 ---- */
+    /* takes `points` off an enemy's hit points without a hit (no reaction, no hit stop, no style), down to `least` at
+     * most: it doesn't kill (least > 0). Nothing is taken while the hook's infinite health is on for enemies. Returns the
+     * hit points left, -1 = not known (unit_hit_points) or a player */
+    float (*enemy_drain)(void* enemy, float points, float least);
 } dmc4_players_api;
 
 #define DMC4_TAUNT_START 0
