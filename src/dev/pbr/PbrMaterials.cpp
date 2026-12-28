@@ -191,6 +191,30 @@ naked void detour_bind_ps() {
     }
 }
 
+// 0x8F5493, 8 bytes replaced: `mov edx, [esi]` / `mov ecx, [edx+104h]` (eax = the D3D texture, 0 = none; byte [ebx+2] =
+// the sampler; esi = the device; SetTexture, vtbl +0x104, is called at 0x8F54A2). sRender::dispatchCommands binding a
+// pixel-shader texture that differs from the one on that sampler (the jz at 0x8F5476 skips it otherwise).
+uintptr_t jmp_ret_set_texture = 0;
+
+void __stdcall on_set_texture(IDirect3DDevice9* device, unsigned stage, void* texture) {
+    pbr_lite::on_set_texture(device, stage, texture);   // the vanilla materials' cube flag (VanillaLite.cpp)
+}
+
+naked void detour_set_texture() {
+    _asm {
+        pushad
+        push eax                    // the texture
+        movzx ecx, byte ptr [ebx + 2]
+        push ecx                    // the sampler
+        push esi                    // the device
+        call on_set_texture         // __stdcall: pops its arguments
+        popad
+        mov edx, [esi]
+        mov ecx, [edx + 0x104]
+        jmp dword ptr [jmp_ret_set_texture]
+    }
+}
+
 // worker <-> render thread
 std::mutex          g_mutex;
 std::vector<Result> g_results;
@@ -611,6 +635,8 @@ using namespace pbr_materials;
 std::optional<std::string> PbrMaterials::on_initialize() {
     if (!install_hook_absolute(0x8F4E34, hook_bind_ps, &detour_bind_ps, &jmp_ret_bind_ps, 10))
         spdlog::error("PbrMaterials: failed to hook the pixel shader bind (0x8F4E34); Tuning applies once a frame only");
+    if (!install_hook_absolute(0x8F5493, hook_set_texture, &detour_set_texture, &jmp_ret_set_texture, 8))
+        spdlog::error("PbrMaterials: failed to hook the texture bind (0x8F5493); screen-space reflections on every material");
     return Mod::on_initialize();
 }
 

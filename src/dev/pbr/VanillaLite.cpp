@@ -60,6 +60,27 @@ ps_swap::Set g_set({ "PbrLite", kSourcePath, kEmbedded, "nativePC\\shader\\pbr\\
                      &variant_defines, &setting_defines });
 
 float g_bind_tune[4 * kTuneCount] = {};     // read on sRender's thread; a stale frame is harmless
+
+// A material without a cube of its own gets the game's DefaultCube_CM in its cube slot (cMaterialStandard::beginDraw
+// 0xA63368: sShader::mpSysTexture[3]). c188.x = 1 while it is bound there (material_lite.inc gLiteCube).
+constexpr UINT kCubeRegister = 188;
+constexpr uintptr_t kShaderInstance = 0xE55700, kSysCube = 0x6874, kTexTrans = 0xCC, kTransD3D = 0x10;
+void* volatile g_default_cube = nullptr;    // its D3D texture, refreshed by update()
+int   g_cube_stage = -1;                    // sRender's thread: the sampler DefaultCube_CM was last bound to
+float g_cube_flag = -1.0f;                  // what c188.x holds (-1: not written yet)
+
+void* default_cube_texture() {
+    const uintptr_t shader = *reinterpret_cast<const uintptr_t*>(kShaderInstance);
+    const uintptr_t texture = shader ? *reinterpret_cast<const uintptr_t*>(shader + kSysCube) : 0;
+    const uintptr_t trans = texture ? *reinterpret_cast<const uintptr_t*>(texture + kTexTrans) : 0;
+    return trans ? *reinterpret_cast<void* const*>(trans + kTransD3D) : nullptr;
+}
+
+void write_cube_flag(IDirect3DDevice9* device, float flag) {
+    g_cube_flag = flag;
+    const float value[4] = { flag, 0.0f, 0.0f, 0.0f };
+    device->SetPixelShaderConstantF(kCubeRegister, value, 1);
+}
 bool  g_cfg_enabled = false;    // what the cfg says, kept when a test switch turns the mode on
 
 } // namespace
@@ -77,6 +98,7 @@ void update(IDirect3DDevice9* device) {
                      (void*)&view, (void*)&tuning);
     }
     if (view != g_view_compiled || stock_build() != g_stock_compiled) g_set.request_compile();   // (changed elsewhere)
+    g_default_cube = default_cube_texture();
     if (enabled && device) {
         const float tune[4 * kTuneCount] = {
             tuning.gain, std::clamp(tuning.fresnel, 0.0f, 1.0f), tuning.ambient, tuning.point,
@@ -93,8 +115,24 @@ void update(IDirect3DDevice9* device) {
 void on_bind(IDirect3DDevice9* device, IDirect3DPixelShader9* ps) {
     if (g_set.is_ours(ps)) {
         device->SetPixelShaderConstantF(kTuneRegister, g_bind_tune, kTuneCount);
+        if (g_cube_flag >= 0.0f) write_cube_flag(device, g_cube_flag);     // (in case something else wrote c188)
         post_fx::ssr::on_bind(device);      // screen-space reflections: depth, last frame's picture, c190-c199
     }
+}
+
+void __stdcall on_set_texture(IDirect3DDevice9* device, unsigned stage, void* texture) {
+    void* const cube = g_default_cube;
+    if (!cube || !device) return;
+    float flag;
+    if (texture == cube) {
+        g_cube_stage = static_cast<int>(stage);
+        flag = 1.0f;
+    } else if (static_cast<int>(stage) == g_cube_stage) {
+        flag = 0.0f;
+    } else {
+        return;
+    }
+    if (flag != g_cube_flag) write_cube_flag(device, flag);
 }
 
 void draw_gui() {

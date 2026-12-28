@@ -35,6 +35,9 @@ extern Tuning tuning;
 void request_compile();                                     // any thread
 void update(IDirect3DDevice9* device);                      // render thread, every frame
 void on_bind(IDirect3DDevice9* device, IDirect3DPixelShader9* ps);   // sRender's thread: a pixel shader is being bound
+// sRender's thread: a pixel-shader texture is being bound (PbrMaterials' hook at 0x8F5493); keeps c188.x = 1 while the cube
+// slot holds the game's DefaultCube_CM, so the lite shader leaves screen-space reflections off for that material
+void __stdcall on_set_texture(IDirect3DDevice9* device, unsigned stage, void* texture);
 void draw_gui();                                            // Graphics tab > Materials
 void config_load(const utility::Config& cfg);
 void config_save(utility::Config& cfg);

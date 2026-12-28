@@ -290,7 +290,8 @@ R"hlsl(// ---- screen-space reflections on cube-reflecting materials (PostFX bin
 float4 gSsrVP[4]     : register(c190);  // this frame's view-projection (rows: clip = dot(float4(world, 1), row))
 float4 gSsrPrevVP[4] : register(c194);  // the one last frame's picture (s12) was drawn with
 float4 gSsr          : register(c198);  // x 1 = on (main scene, picture ready), y strength, z thickness (cm), w reach (cm)
-float4 gSsrProj      : register(c199);  // P22, P32, P23 of the projection (the depth's decode), the picture's last mip
+float4 gSsrProj      : register(c199);
+float4 gLiteCube     : register(c188);  // x 1 = the cube slot holds the game's DefaultCube_CM (VanillaLite's texture hook)  // P22, P32, P23 of the projection (the depth's decode), the picture's last mip
 sampler2D gSsrDepth  : register(s11);   // the depth pyramid (gSsrPyr.w 1: linear distance, mips) or the frame's depth texture
                                         // (clip z packed in A, R, G), point
 float4 gSsrPyr       : register(c189);  // the pyramid: width, height (level 0), last level, 1 = s11 is it (Hi-Z trace)
@@ -544,7 +545,11 @@ float4 main(PSIn i) : COLOR0 {
     // walls with a faint cube keep it (with the Hi-Z trace finding nearly every ray, they all turned into sharp mirrors,
     // the user 2026-12-03); and read at least as blurred as the game's cube there (its LOD + ~4.5 mips: a 64-128 texel
     // cube face against a 2560-pixel screen).
-    const float shiny = saturate((knobs.w * max(mask.r, max(mask.g, mask.b)) * wf * spec_occ - 0.08) / 0.17);
+    // Only materials with a cube of their own (cars, windows, shop fronts): every other one gets the game's
+    // DefaultCube_CM, a stock daylight sky, at the same strengths (room 12's paving: EnvMapPower 2.8, no Fresnel, so any
+    // mask passed and the street reflected the facades like a mirror, the user 2026-12-28). gLiteCube.x is set where the
+    // game binds the texture (the cube can't be told by its content: the sampler reads mip 0 whatever the lod).
+    const float shiny = gLiteCube.x > 0.5 ? 0.0 : saturate((knobs.w * max(mask.r, max(mask.g, mask.b)) * wf * spec_occ - 0.08) / 0.17);
     if (shiny > 0.0) {
         const float4 ssr = ssr_trace(i.wpos, R, sqrt(s.a), frac(52.9829189 * frac(dot(i.vpos, float2(0.06711056, 0.00583715)))),
                                      gXfLDR2Offset, gXfEnvMapFactor + 4.5);
