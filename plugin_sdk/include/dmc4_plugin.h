@@ -43,7 +43,7 @@ extern "C" {
 #endif
 
 #define DMC4_PLUGIN_ABI 1          /* breaking changes: a plugin built for another ABI isn't loaded */
-#define DMC4_PLUGIN_API_VERSION 61 /* additions: functions appended to dmc4_api (and to the tables it points to) */
+#define DMC4_PLUGIN_API_VERSION 62 /* additions: functions appended to dmc4_api (and to the tables it points to) */
 
 #define DMC4_PLUGIN_EXPORT DMC4_EXTERN_C __declspec(dllexport)
 #define DMC4_PLUGIN_ABI_EXPORT() DMC4_PLUGIN_EXPORT uint32_t dmc4_plugin_abi(void) { return DMC4_PLUGIN_ABI; }
@@ -1350,6 +1350,10 @@ typedef struct dmc4_enemies_api {
      * script's ENEMY_SET) too; its mEnemyCreateData gives mPos, mRotY (degrees) and mAimPlayer. mAppearType: 0.
      * create_param = that data's mParam[index] (0-2), the class's own to define; 0 for one spawned by spawn() */
     uint32_t (*create_param)(void* enemy, int index);
+    /* ---- version 62 ---- */
+    /* its life: hit points and maximum both become `points` (over 0), so call it from the class's setup (a class starts
+     * with 1000). 1 = set, 0 = not one of yours or already dead. players->unit_hit_points reads them */
+    int (*set_hit_points)(void* enemy, float points);
 } dmc4_enemies_api;
 
 typedef struct dmc4_api {

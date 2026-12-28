@@ -138,6 +138,8 @@ int __cdecl wall_check(void* enemy, int on) { return enemy_classes::wall_check((
 int __cdecl over_ledges(void* enemy, int on) { return enemy_classes::over_ledges((uintptr_t)enemy, on); }
 // version 58
 uint32_t __cdecl create_param(void* enemy, int index) { return enemy_classes::create_param((uintptr_t)enemy, index); }
+// version 62
+int __cdecl set_hit_points(void* enemy, float points) { return enemy_classes::set_hit_points((uintptr_t)enemy, points) ? 1 : 0; }
 
 const dmc4_enemies_api g_enemies = {
     sizeof(dmc4_enemies_api),
@@ -165,6 +167,7 @@ const dmc4_enemies_api g_enemies = {
     wall_check,
     over_ledges,
     create_param,
+    set_hit_points,
 };
 
 } // namespace

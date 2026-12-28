@@ -76,6 +76,7 @@ bool path_goal(uintptr_t enemy, float* out3);
 int ground_check(uintptr_t enemy, int on);
 int wall_check(uintptr_t enemy, int on);   // mCheckWallEnable, the same way
 int over_ledges(uintptr_t enemy, int on);  // mFall: the ledge walls don't stop it, the same way
+bool set_hit_points(uintptr_t enemy, float points);   // life and maximum; false: not ours, or dead
 float yaw(uintptr_t enemy);                       // its facing, radians about +Y (from uCoord::mQuat +0x40)
 void set_yaw(uintptr_t enemy, float yaw);
 void velocity(uintptr_t enemy, float* out3);             // uActor::mVel +0xEC0

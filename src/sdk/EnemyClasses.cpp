@@ -31,7 +31,7 @@ constexpr uintptr_t kSpawnCoords = 0x1380, kAppearType = 0x1398, kStateByte = 0x
 // its damage block (uDamage): hit points +0x18, maximum +0x1C, dead +0x8C (uDamage::calc 0x51C11D). Once dead,
 // uEmSample::damageMessage 0x72EFA0 ignores every hit; dieMessage 0x72F280 only *requests* the dying state (+0xEA0), so
 // any request made after it brought the enemy back: fighting on, no damage taken, no reactions (the user, 2026-12-26)
-constexpr uintptr_t kDamageBlock = 0x1504, kDead = kDamageBlock + 0x8C;
+constexpr uintptr_t kDamageBlock = 0x1504, kHitPoint = kDamageBlock + 0x18, kMaxHitPoint = kDamageBlock + 0x1C, kDead = kDamageBlock + 0x8C;
 constexpr int kDyingState = 17;
 constexpr int kEnemyLine = 15;
 constexpr int kSlotSetup = 5, kSlotMain = 30, kSlotDestructor = 0, kSlotMotionEnd = 74;
@@ -537,6 +537,15 @@ int over_ledges(uintptr_t enemy, int on) {
     const int was = flag ? 1 : 0;
     if (on == 0 || on == 1) flag = static_cast<uint8_t>(on);
     return was;
+}
+
+// uEmSample's setup writes 1000 to both (0x72BB01) and nothing resets them; its lock-on target copies them every frame
+// (0x72C5EF), so the reticle follows
+bool set_hit_points(uintptr_t enemy, float points) {
+    if (!registered_of(enemy) || dead(enemy) || !(points > 0.0f)) return false;
+    at<float>(enemy, kHitPoint) = points;
+    at<float>(enemy, kMaxHitPoint) = points;
+    return true;
 }
 
 float yaw(uintptr_t enemy) {
