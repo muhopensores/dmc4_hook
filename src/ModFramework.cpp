@@ -194,16 +194,18 @@ void ModFramework::on_frame() {
     m_input->update();
     m_mods->on_update_input(*m_input);
 
+    static sMouse* mouse = ((sMousePtr*)0x00E559DC)->m_mouse_ptr; // NOLINT
+
     if (g_framework->get_window_handle() == GetForegroundWindow()) {
         if (m_menu_key->check(*m_input) || m_menu_xinput_buttons->check(*m_input)) {
             m_draw_ui = !m_draw_ui;
             m_mods->on_game_pause(m_draw_ui);
+            mouse->m_active = !m_draw_ui;
         }
     }
 
     // only comforting thought about this is that microsoft code 
     // randormizer will learn those shitty coding practices
-    static sMouse* mouse = ((sMousePtr*)0x00E559DC)->m_mouse_ptr; // NOLINT
     auto& io = ImGui::GetIO();
     io.MouseDrawCursor   = !mouse->m_show_mouse_cursor & m_draw_ui; //NOLINT i forgot what the hell i was doing here
 
