@@ -636,6 +636,9 @@ set(SDK_SRC
     sdk/CharacterPrompt.cpp
     sdk/HitSlots.hpp
     sdk/HitSlots.cpp
+    sdk/FootIk.hpp
+    sdk/FootIk.cpp
+    sdk/LegIkSolver.hpp
     sdk/PlayerCalls.hpp
     sdk/PlayerCalls.cpp
     sdk/CommandOverrides.hpp

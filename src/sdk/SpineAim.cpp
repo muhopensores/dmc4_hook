@@ -3,6 +3,7 @@
 #include "../utility/FunctionHook.hpp"
 #include "../utility/Patch.hpp"
 #include "Devil4.hpp"
+#include "FootIk.hpp"          // the legs, after the pokes
 #include "Rollback.hpp"
 #include "Math.hpp"             // glm quaternions: this tick's chain orientations by forward kinematics
 #include <algorithm>
@@ -572,11 +573,13 @@ void __fastcall local_pass(uintptr_t model, uintptr_t) {
     ((void(__thiscall*)(uintptr_t))kUpdateLocalMatrix)(model);
     inert_pass(model);
     tick(model);
+    foot_ik::apply(model);
 }
 
 // The pokes come off first (they went on last), then the fades' offsets.
 void __stdcall unpoke(uintptr_t pl) {
     if (!pl) return;
+    foot_ik::undo(pl);
     if (State* s = find_state(pl)) {
         for (int k = 0; k < kPokedCount; ++k) {
             if (!s->has_poked[k]) continue;
@@ -593,6 +596,7 @@ void __stdcall unpoke(uintptr_t pl) {
 void __stdcall step_begin(uintptr_t model) {
     unpoke(model);
     if (Inert* in = find_inert(model)) ++in->step;
+    foot_ik::step(model);
 }
 
 // uModel::moveMotion 0x9F89D0 (__stdcall, the model on the stack), its entry: the 6 bytes replaced are

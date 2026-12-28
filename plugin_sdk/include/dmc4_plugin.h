@@ -43,7 +43,7 @@ extern "C" {
 #endif
 
 #define DMC4_PLUGIN_ABI 1          /* breaking changes: a plugin built for another ABI isn't loaded */
-#define DMC4_PLUGIN_API_VERSION 62 /* additions: functions appended to dmc4_api (and to the tables it points to) */
+#define DMC4_PLUGIN_API_VERSION 63 /* additions: functions appended to dmc4_api (and to the tables it points to) */
 
 #define DMC4_PLUGIN_EXPORT DMC4_EXTERN_C __declspec(dllexport)
 #define DMC4_PLUGIN_ABI_EXPORT() DMC4_PLUGIN_EXPORT uint32_t dmc4_plugin_abi(void) { return DMC4_PLUGIN_ABI; }
@@ -726,6 +726,13 @@ typedef struct dmc4_players_api {
      * (style 100, 150, 200, 250, 300, 400, 500, 200; Devil Trigger 1000, but 750 for size 2 and 450 for 3). As the
      * game's, only a taunt with an enemy near that isn't a repeat within 10 seconds pays. Returns 1 = it counts for style */
     int (*taunt)(void* player, int part);
+    /* ---- version 63 ---- */
+    /* foot IK of dmc4_hook's own for a class, in place of the game's (which reaches only 14 cm under an ankle and leaves
+     * the lower foot of a wide stance in the air on stairs): the hips lower when a foot can't reach, feet tilt with the
+     * floor, steps are eased. `sole` = cm of the ankle joint over the sole as he stands (Ryu 10.4, Nero 11.2, Dante
+     * 13.1). The motion's foot bits (event table 1, 24 right / 25 left) say when a foot is planted, and still bring the
+     * footsteps. 0 = the game's foot IK. 1 = set */
+    int (*foot_ik)(dmc4_plugin* self, int character, float sole);
 } dmc4_players_api;
 
 #define DMC4_TAUNT_START 0

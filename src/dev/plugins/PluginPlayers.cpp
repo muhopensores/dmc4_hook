@@ -17,6 +17,7 @@
 #include "../../sdk/PlayerClasses.hpp"
 #include "../../sdk/PlayerTypes.hpp"
 #include "../../sdk/HitSlots.hpp"
+#include "../../sdk/FootIk.hpp"
 #include "../../sdk/PlayerCalls.hpp"
 #include "../../sdk/CommandOverrides.hpp"
 #include "../../mods/EnemyTracker.hpp"
@@ -1185,6 +1186,19 @@ int __cdecl hit_slot_filter(dmc4_plugin* self, int character, int (*filter)(void
     return 1;
 }
 
+int __cdecl foot_ik_sole(dmc4_plugin* self, int character, float sole) {
+    if (!self || character < 0 || !player_classes::base_slot(character, 0)) {
+        plugin_log(self, DMC4_LOG_ERROR, "foot_ik: character " + std::to_string(character) + " isn't a registered class");
+        return 0;
+    }
+    if (!foot_ik::install()) {
+        plugin_log(self, DMC4_LOG_ERROR, "foot_ik: the hook isn't in");
+        return 0;
+    }
+    foot_ik::set_sole(character, sole);
+    return 1;
+}
+
 // ---- version 24: sdk/PlayerCalls ----
 void __cdecl renda_set(void* player, int level, float min_time, float max_low, float max_mid, float max_high) {
     if (actor(player)) player_calls::renda_set((uintptr_t)player, level, min_time, max_low, max_mid, max_high);
@@ -1405,6 +1419,7 @@ const dmc4_players_api g_players = {
     attack_owner,
     grip_snatch,
     taunt,
+    foot_ik_sole,
 };
 
 } // namespace
