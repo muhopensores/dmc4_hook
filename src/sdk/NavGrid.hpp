@@ -14,7 +14,16 @@
 // Nothing runs until something asks, and it stops when nothing has asked for a while. Game thread.
 namespace nav_grid {
 
-enum Ability : uint32_t { LEAP = 1 };
+enum Ability : uint32_t {
+    LEAP = 1,          // up to 10 m up, any way down
+    LEAP_DOWN = 2,     // only down
+    LEAP_LOW = 4,      // up to 4 m up
+    WIDE = 8,          // a big body: well off walls and corners, narrow ways only if there is no other
+    TALL = 0x20,       // up to 4 m tall: not under low roofs if there is another way
+    FLIES = 0x10,      // it may be up to 6 m over the floor: the way below it
+    STANDS = 0x100,    // it isn't under way now: standing still is no sign of a closed way
+    PAUSES = 0x200,    // it stops between its steps (Scarecrows): getting nowhere shows later
+};
 
 enum Way : int {
     NO_WAY  = -1,   // all of the floor is known, and none of it leads there

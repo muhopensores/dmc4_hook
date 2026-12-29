@@ -24,8 +24,9 @@ constexpr float kStair = 32.0f;           // ... and the highest single step in 
 constexpr float kKnee = 45.0f, kChest = 140.0f;
 constexpr float kFloorNormal = 0.6f;      // less upright than this is no floor (the game's limit is 40 degrees of slope)
 constexpr float kRoom = 30.0f;            // free floor past a cell's middle: one right at a wall is none
+constexpr float kTall = 380.0f;           // a TALL one's height (the Mega Scarecrow: 3.6 m, 2.4 m wide)
 constexpr float kLeapOver = 200.0f;       // what a leap clears over the higher floor (the ninjas' kLeapClear)
-constexpr float kLeapDown = 2600.0f, kLeapUp = 1000.0f;
+constexpr float kLeapDown = 2600.0f, kLeapUp = 1000.0f, kLeapLow = 380.0f;
 constexpr int   kLeapCells = 5;           // the farthest landing from the edge
 constexpr size_t kMostNodes = 24000;
 constexpr int kCastsGrowing = 700, kCastsLooking = 50;   // a frame
@@ -35,15 +36,17 @@ constexpr uint32_t kSolid = collision::COLL_GROUND | collision::COLL_WALL | coll
 constexpr int kSideX[4] = {1, -1, 0, 0}, kSideZ[4] = {0, 0, 1, -1};
 constexpr int opposite(int side) { return side ^ 1; }
 
-struct Leap { int32_t to; float cost; uint64_t closed_until; };
+struct Leap { int32_t to; float cost; uint64_t closed_until[2]; };   // for the slim, for the WIDE (see Node)
 struct Node {
     int16_t x, z;
     float y;
     int32_t link[4];                      // the neighbour that can be walked to on each side, -1 = none
-    uint64_t closed_until[4];             // an enemy got nowhere that way: not used until this frame
+    uint64_t closed_until[2][4];          // an enemy got nowhere that way: not used until this frame. [1] = for the WIDE: a
+                                          // slim one that is stuck closes it for both, a wide one only for the wide
     std::vector<Leap> leaps, leaps_in;    // leaps_in: `to` = where it comes from
     bool known;                           // its sides have been looked at
     bool edge, near_edge;                 // a wall or a drop beside it / one cell further
+    bool roof, near_roof;                 // something less than kTall over it / over a cell beside it
 };
 
 std::vector<Node> g_nodes;
@@ -65,12 +68,14 @@ struct Field {                            // every node's way to one target
     std::vector<int32_t> next;
     std::vector<uint8_t> by_leap;
 };
-Field g_fields[4];
+Field g_fields[8];                       // targets x kinds of leapers
 
 struct Traveller {                        // an enemy under way: is it getting anywhere
     uintptr_t enemy = 0;
     uint64_t asked = 0, since = 0;
     float at[3] = {};
+    uint64_t around_since = 0;           // the same for bouncing to and fro at a corner
+    float around[3] = {};
     int32_t leap_from = -1, leap_to = -1;
     int leap_tries = 0;
     uint64_t leapt = 0;
@@ -79,6 +84,9 @@ constexpr int kTravellers = 48;
 Traveller g_travellers[kTravellers];
 constexpr uint64_t kNowhereFrames = 50;   // it moved less than kNowhere in this many: that way is closed for a while
 constexpr float kNowhere = 45.0f;
+constexpr uint64_t kPausesFrames = 180;   // ... for one that stops between its steps
+constexpr uint64_t kAroundFrames = 240;   // ... and it stayed within kAround this long
+constexpr float kAround = 160.0f;
 constexpr uint64_t kClosedFrames = 1200;
 
 uint32_t column_key(int x, int z) { return (static_cast<uint32_t>(static_cast<uint16_t>(x)) << 16) | static_cast<uint16_t>(z); }
@@ -202,6 +210,8 @@ void look_around(int32_t index) {
     }
     for (int side = 0; side < 4; ++side) edge = edge || g_nodes[index].link[side] < 0;
     g_nodes[index].edge = edge;
+    const float x = middle(g_nodes[index].x), y = g_nodes[index].y, z = middle(g_nodes[index].z);
+    g_nodes[index].roof = !open(x, y + kChest, z, x, y + kTall, z);
     g_nodes[index].known = true;
 }
 
@@ -213,7 +223,11 @@ int diagonal(int32_t index, int side_x, int side_z) {   // round neither corner
     return to >= 0 && g_nodes[over_z].link[side_x] == to ? to : -1;
 }
 
-float roughness(const Node& node) { return node.edge ? 4.0f : node.near_edge ? 1.7f : 1.0f; }   // rather a little off walls and edges
+float roughness(const Node& node, bool wide, bool tall) {   // rather a little off walls and edges
+    if (tall && node.roof) return 60.0f;
+    if (tall && node.near_roof) return 20.0f;
+    return node.edge ? (wide ? 16.0f : 4.0f) : node.near_edge ? (wide ? 5.0f : 1.7f) : 1.0f;
+}
 
 struct FieldCosts { int made = 0; double all_ms = 0.0, most_ms = 0.0; } g_field_costs;   // for the test dump's log line
 struct FieldClock {
@@ -229,10 +243,15 @@ struct FieldClock {
 void make_field(Field& field, int32_t target, uint32_t abilities, uint64_t now) {
     const FieldClock clock;
     for (Node& node : g_nodes) {
-        node.near_edge = false;
-        for (int32_t to : node.link) if (to >= 0 && g_nodes[to].known && g_nodes[to].edge) node.near_edge = true;
+        node.near_edge = node.near_roof = false;
+        for (int32_t to : node.link) {
+            if (to < 0 || !g_nodes[to].known) continue;
+            node.near_edge = node.near_edge || g_nodes[to].edge;
+            node.near_roof = node.near_roof || g_nodes[to].roof;
+        }
     }
     const size_t count = g_nodes.size();
+    const bool wide = (abilities & WIDE) != 0, tall = (abilities & TALL) != 0;
     field.target = target;
     field.abilities = abilities;
     field.revision = g_revision;
@@ -258,20 +277,25 @@ void make_field(Field& field, int32_t target, uint32_t abilities, uint64_t now) 
         open_nodes.pop();
         if (cost > field.cost[at]) continue;
         const Node& node = g_nodes[at];
-        const float rough = roughness(node);
+        const float rough = roughness(node, wide, tall);
         for (int side = 0; side < 4; ++side) {
             const int32_t from = node.link[side];
-            if (from < 0 || g_nodes[from].closed_until[opposite(side)] > now) continue;
+            if (from < 0 || g_nodes[from].closed_until[wide][opposite(side)] > now) continue;
             reach(from, at, kCell * rough, false);
         }
         for (int side_x = 0; side_x < 2; ++side_x)
             for (int side_z = 2; side_z < 4; ++side_z) {
                 const int32_t from = diagonal(at, side_x, side_z);
-                if (from >= 0) reach(from, at, kCell * 1.4142f * rough, false);
+                if (from < 0) continue;
+                const uint64_t* closed = g_nodes[from].closed_until[wide];
+                if (closed[opposite(side_x)] <= now && closed[opposite(side_z)] <= now) reach(from, at, kCell * 1.4142f * rough, false);
             }
-        if (abilities & LEAP)
-            for (const Leap& leap : node.leaps_in)
-                if (leap.closed_until <= now) reach(leap.to, at, leap.cost, true);
+        if (abilities & (LEAP | LEAP_DOWN | LEAP_LOW))
+            for (const Leap& leap : node.leaps_in) {
+                const float rise = node.y - g_nodes[leap.to].y;
+                const bool can = (abilities & LEAP) || (rise <= 0.0f ? (abilities & LEAP_DOWN) != 0 : (abilities & LEAP_LOW) && rise <= kLeapLow);
+                if (can && leap.closed_until[wide] <= now) reach(leap.to, at, leap.cost, true);
+            }
     }
 }
 
@@ -334,7 +358,7 @@ bool leap_open(const float* own, int32_t landing) {
 }
 
 // open floor in a straight line from a point on `from` to the middle of `to`, clear of walls but at its two ends
-bool straight(const float* point, int32_t from, int32_t to) {
+bool straight(const float* point, int32_t from, int32_t to, bool wide, bool tall) {
     const float x1 = middle(g_nodes[to].x), z1 = middle(g_nodes[to].z);
     const float length = std::hypot(x1 - point[0], z1 - point[2]);
     if (length < 1.0f) return from == to;
@@ -350,7 +374,8 @@ bool straight(const float* point, int32_t from, int32_t to) {
         else at = g_nodes[at].link[dx ? (dx > 0 ? 0 : 1) : (dz > 0 ? 2 : 3)];
         if (at < 0) return false;
         const float along = share * length;
-        if (g_nodes[at].edge && along > kCell * 1.6f && length - along > kCell * 1.6f) return false;
+        if (tall && (g_nodes[at].roof || g_nodes[at].near_roof)) return false;
+        if ((g_nodes[at].edge || (wide && g_nodes[at].near_edge)) && along > kCell * 1.6f && length - along > kCell * 1.6f) return false;
     }
     return at == to;
 }
@@ -374,14 +399,14 @@ void dump() {   // tests: DMC4_NAV_DUMP=<folder>
     std::snprintf(path, sizeof path, "%s\\nav_%u.csv", folder, g_room);
     std::FILE* file = nullptr;
     if (fopen_s(&file, path, "w") || !file) return;
-    std::fprintf(file, "x,y,z,links,edge,leaps\n");
+    std::fprintf(file, "x,y,z,links,edge,leaps,roof\n");
     for (const Node& node : g_nodes) {
         int links = 0;
         for (int side = 0; side < 4; ++side) links |= (node.link[side] >= 0) << side;
         std::fprintf(file, "%.1f,%.1f,%.1f,%d,%d,", middle(node.x), node.y, middle(node.z), links, node.edge);
         for (const Leap& leap : node.leaps)
             std::fprintf(file, "%.0f %.0f %.0f;", middle(g_nodes[leap.to].x), g_nodes[leap.to].y, middle(g_nodes[leap.to].z));
-        std::fprintf(file, "\n");
+        std::fprintf(file, ",%d\n", node.roof);
     }
     std::fclose(file);
 }
@@ -446,20 +471,22 @@ Traveller& traveller_of(uintptr_t enemy, uint64_t now) {
     return *oldest;
 }
 
-void close_walk(int32_t from, int32_t to, uint64_t now) {
+void close_walk(int32_t from, int32_t to, bool wide, uint64_t now) {
     for (int side = 0; side < 4; ++side) {
         const int32_t beside = g_nodes[from].link[side];
         if (beside < 0) continue;
         // a diagonal goes over two cells: both ways round are closed
         bool over = beside == to;
         for (int32_t further : g_nodes[beside].link) over = over || further == to;
-        if (over) g_nodes[from].closed_until[side] = now + kClosedFrames;
+        if (over) for (int body = wide; body < 2; ++body) g_nodes[from].closed_until[body][side] = now + kClosedFrames;
     }
     ++g_revision;
 }
-void close_leap(int32_t from, int32_t to, uint64_t now) {
-    for (Leap& leap : g_nodes[from].leaps) if (leap.to == to) leap.closed_until = now + kClosedFrames;
-    for (Leap& leap : g_nodes[to].leaps_in) if (leap.to == from) leap.closed_until = now + kClosedFrames;
+void close_leap(int32_t from, int32_t to, bool wide, uint64_t now) {
+    for (int body = wide; body < 2; ++body) {
+        for (Leap& leap : g_nodes[from].leaps) if (leap.to == to) leap.closed_until[body] = now + kClosedFrames;
+        for (Leap& leap : g_nodes[to].leaps_in) if (leap.to == from) leap.closed_until[body] = now + kClosedFrames;
+    }
     ++g_revision;
 }
 
@@ -471,15 +498,18 @@ Way way_to(uintptr_t enemy, const float* target, uint32_t abilities, float* out3
     g_asked = now;
     if (g_room == 0xFFFFFFFF) return UNKNOWN;
     const float* own = reinterpret_cast<const float*>(enemy + 0x30);
-    int32_t from = node_under(own, 90.0f);
+    int32_t from = node_under(own, abilities & FLIES ? 600.0f : 90.0f);
     const int32_t to = node_under(target, 3000.0f);
     if (from < 0 || to < 0) return UNKNOWN;
 
     Traveller& traveller = traveller_of(enemy, now);
-    const bool asked_before = now - traveller.asked <= 2;
+    const bool asked_before = now - traveller.asked <= 2 && !(abilities & STANDS);
+    const uint64_t patience = abilities & PAUSES ? kPausesFrames : kNowhereFrames;
+    abilities &= ~static_cast<uint32_t>(STANDS | PAUSES | FLIES);
+    const bool wide = (abilities & WIDE) != 0, tall = (abilities & TALL) != 0;
     traveller.asked = now;
-    if (straight(own, from, to)) {
-        traveller.since = now;
+    if (straight(own, from, to, wide, tall)) {
+        traveller.since = traveller.around_since = now;
         std::copy(own, own + 3, traveller.at);
         for (int axis = 0; axis < 3; ++axis) out3[axis] = target[axis];
         return DIRECT;
@@ -489,17 +519,22 @@ Way way_to(uintptr_t enemy, const float* target, uint32_t abilities, float* out3
     if (!std::isfinite(field.cost[from])) return g_complete && field.revision == g_revision ? NO_WAY : UNKNOWN;
 
     // getting nowhere: the way ahead is closed for a while
+    if (!asked_before || std::hypot(own[0] - traveller.around[0], own[2] - traveller.around[2]) > kAround) {
+        traveller.around_since = now;
+        std::copy(own, own + 3, traveller.around);
+    }
     if (!asked_before || std::hypot(own[0] - traveller.at[0], own[2] - traveller.at[2]) > kNowhere) {
         traveller.since = now;
         std::copy(own, own + 3, traveller.at);
-    } else if (now - traveller.since > kNowhereFrames) {
-        traveller.since = now;
+    }
+    if (now - traveller.since > patience || now - traveller.around_since > kAroundFrames) {
+        traveller.since = traveller.around_since = now;
         int32_t at = from;
         int32_t leap_at = from;   // the leap it can't get to rather than the floor before it
         for (int hop = 0; hop < 4 && leap_at >= 0 && !field.by_leap[leap_at]; ++hop) leap_at = field.next[leap_at];
-        if (leap_at >= 0 && field.by_leap[leap_at]) close_leap(leap_at, field.next[leap_at], now);
+        if (leap_at >= 0 && field.by_leap[leap_at]) close_leap(leap_at, field.next[leap_at], wide, now);
         else for (int hop = 0; hop < 3 && field.next[at] >= 0; ++hop) {
-            close_walk(at, field.next[at], now);
+            close_walk(at, field.next[at], wide, now);
             at = field.next[at];
         }
         make_field(field, to, abilities, now);
@@ -515,13 +550,13 @@ Way way_to(uintptr_t enemy, const float* target, uint32_t abilities, float* out3
             const Node& edge = g_nodes[at];
             // from where it is: a wall beside the edge keeps it over a metre off
             if (std::hypot(middle(edge.x) - own[0], middle(edge.z) - own[2]) > 240.0f || !leap_open(own, next)) break;
-            if (traveller.leap_from == at && traveller.leap_to == next && now - traveller.leapt > 60) ++traveller.leap_tries;
+            if (traveller.leap_from == at && traveller.leap_to == next && now - traveller.leapt > 20) ++traveller.leap_tries;
             if (traveller.leap_from != at || traveller.leap_to != next) traveller.leap_tries = 0;
             traveller.leap_from = at;
             traveller.leap_to = next;
             traveller.leapt = now;
             if (traveller.leap_tries >= 2) {   // it has leapt twice and is still here
-                close_leap(at, next, now);
+                close_leap(at, next, wide, now);
                 traveller.leap_tries = 0;
                 return UNKNOWN;
             }
@@ -531,7 +566,7 @@ Way way_to(uintptr_t enemy, const float* target, uint32_t abilities, float* out3
             traveller.since = now;
             return LEAP_TO;
         }
-        if (straight(own, from, next)) aim = next;
+        if (straight(own, from, next, wide, tall)) aim = next;
         at = next;
     }
     out3[0] = middle(g_nodes[aim].x);

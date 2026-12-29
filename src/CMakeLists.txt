@@ -690,6 +690,8 @@ set(SDK_SRC
     sdk/MissionMenu.cpp
     sdk/NavGrid.hpp
     sdk/NavGrid.cpp
+    sdk/EnemyWay.hpp
+    sdk/EnemyWay.cpp
     sdk/StageSelect.hpp
     sdk/StageSelect.cpp
     sdk/PauseMenu.hpp

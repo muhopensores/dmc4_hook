@@ -13,6 +13,7 @@
 #include <cstdlib>
 #include <cstring>
 #include "../sdk/Rollback.hpp"
+#include "../sdk/EnemyWay.hpp"
 #include "../sdk/FrameHooks.hpp"
 #include "../sdk/Players.hpp"
 #include "../sdk/TestSwitch.hpp"
@@ -1000,6 +1001,7 @@ void test_tick(void*) {
 } // namespace provoke
 
 std::optional<std::string> EnemyAI::on_initialize() {
+    enemy_way::install();   // the game's enemies find their way (no setting)
     if (const char* v = test_switch("DMC4_TEST_PROVOKE")) {
         provoke::g_test_every = std::atoi(v);
         if (const char* colon = std::strchr(v, ':')) {
