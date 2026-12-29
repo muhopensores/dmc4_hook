@@ -1,6 +1,8 @@
 #include "MissionMenu.hpp"
+#include "Devil4.hpp"
 #include "Menus.hpp"
 #include "RoomClasses.hpp"
+#include "sMediator.hpp"
 #include "../mods/AreaJump.hpp"
 #include "../utility/FunctionHook.hpp"
 #include <spdlog/spdlog.h>
@@ -18,6 +20,8 @@ namespace {
 constexpr uintptr_t kVtable   = 0xBDFD88;           // uMissionMenu
 constexpr uintptr_t kMainSlot = kVtable + 17 * 4;
 constexpr uintptr_t kMain     = 0x778490;           // uMissionMenu::main (the slot's stock value)
+constexpr uintptr_t kResultSlot = kVtable + 25 * 4, kResult = 0x778AC0;   // result: state 2, every frame
+constexpr uintptr_t kDrawSlot = kVtable + 19 * 4, kDraw = 0x779A90;       // transMain(cDraw*)
 constexpr uintptr_t kSave     = 0xE558C8;           // sSave*: +0x98 the menu's start cursor (the last played difficulty)
 constexpr uintptr_t kResultSite = 0x778ADD;         // result, case 0: mov ecx, [ebp+40h] / cmp ecx, 0Eh (6 bytes)
 constexpr uintptr_t kResultDefault = 0x7791AC;      // the switch's default: back to selecting
@@ -35,7 +39,8 @@ constexpr int kNormalSprite = 7 + kRow, kLitSprite = 65 + kRow;   // its label i
 constexpr int kInfoX = 638, kInfoY = 475;            // the description box (the font entries' position)
 constexpr int kPrio = 100;                           // sMessage::printf priority: over the menu's layers
 
-uintptr_t g_main_original = kMain;
+uintptr_t g_main_original = kMain, g_result_original = kResult, g_draw_original = kDraw;
+Screen g_screen;                                     // set_screen
 uintptr_t g_ret_result = 0;
 uintptr_t g_ret_result_default = kResultDefault;
 std::unique_ptr<FunctionHook> g_hook_result;
@@ -43,6 +48,7 @@ uintptr_t g_ret_title = kTitleSite + 5;
 uintptr_t g_title_start = kTitleStart;
 std::unique_ptr<FunctionHook> g_hook_title;
 volatile bool g_skip_start = false;                  // the menu went into a room: no mission-start screen
+int g_stage_room = -1, g_stage_mission = -1;         // start_room's, until the Mission Menu is back: Retry Mission goes there again
 std::atomic<int> g_room_request{-1};
 std::atomic<uint64_t> g_last_seen{0};               // GetTickCount64 of the menu's last frame
 std::mutex g_mutex;
@@ -96,16 +102,31 @@ void start_into_room(uintptr_t menu, int room) {
 uint32_t g_frames = 0;
 std::vector<void (*)(uintptr_t)> g_after_main;
 
-void __stdcall before_main(uintptr_t menu) {
+// 1 = the screen of ours ran: the menu's main doesn't
+int __stdcall before_main(uintptr_t menu) {
     ++g_frames;
     g_last_seen = GetTickCount64();
-    if (at<uint8_t>(menu, 0x14) != 1) return;   // selecting
-    if (g_room_request.load() >= 0) start_into_room(menu, g_room_request.exchange(-1));
-    else g_skip_start = false;                  // back in the menu: a mission picked here gets its screen
+    if (at<uint8_t>(menu, 0x14) != 1) return 0;   // selecting
+    if (g_room_request.load() >= 0) {
+        start_into_room(menu, g_room_request.exchange(-1));
+        return 0;
+    }
+    g_skip_start = false;                         // back in the menu: a mission picked here gets its screen
+    g_stage_room = -1;
+    return g_screen.before_main && g_screen.before_main(menu) ? 1 : 0;
+}
+
+void __stdcall after_result(uintptr_t menu) {
+    if (g_screen.result) g_screen.result(menu);
+}
+
+void __stdcall on_draw(uintptr_t menu, uintptr_t draw) {
+    if (g_screen.draw) g_screen.draw(menu, draw);
 }
 
 // after it: the plugin's row in My History's place (its label images and preview picture hidden, ours drawn)
 void __stdcall after_main(uintptr_t menu) {
+    if (g_screen.after_main) g_screen.after_main(menu);
     for (auto listener : g_after_main) listener(menu);
     std::shared_ptr<Row> r = row_now();
     if (!r) return;
@@ -153,7 +174,9 @@ naked void main_thunk() {   // thiscall (ecx = the menu)
         pushad
         push ecx
         call before_main
-        popad
+        test eax, eax
+        popad                     // leaves the flags
+        jnz skipped
         push ecx                  // kept for after_main
         call dword ptr [g_main_original]
         pop ecx
@@ -161,7 +184,32 @@ naked void main_thunk() {   // thiscall (ecx = the menu)
         push ecx
         call after_main
         popad
+    skipped:
         ret
+    }
+}
+
+naked void result_thunk() {   // thiscall (ecx = the menu)
+    __asm {
+        push ecx
+        call dword ptr [g_result_original]
+        pop ecx
+        pushad
+        push ecx
+        call after_result
+        popad
+        ret
+    }
+}
+
+naked void draw_thunk() {   // thiscall (ecx = the menu), cDraw* on the stack, retn 4
+    __asm {
+        pushad
+        push dword ptr [esp + 0x24]
+        push ecx
+        call on_draw
+        popad
+        jmp dword ptr [g_draw_original]
     }
 }
 
@@ -183,14 +231,28 @@ naked void detour_result() {   // ebp = the menu
     }
 }
 
+// the mission title is about to make its mission-start screen: 1 = go on without it. Also for Retry Mission of a stage
+// (the title comes up without the Mission Menu before it): into the stage's room again, not the mission's first one
+int __stdcall skip_title() {
+    const bool from_menu = g_skip_start;
+    g_skip_start = false;
+    if (from_menu) return 1;
+    const sMediator* mediator = devil4_sdk::get_sMediator();
+    if (g_stage_room < 0 || !mediator || mediator->missionID != g_stage_mission) return 0;
+    spdlog::info("MissionMenu: mission {} again, in room {}", g_stage_mission, g_stage_room);
+    return AreaJump::jump_to_room_id(g_stage_room) ? 1 : 0;
+}
+
 naked void detour_title() {   // ebp = aMissionTitle; ebx, esi, edi, ebp pushed by move
     __asm {
-        cmp byte ptr [g_skip_start], 0
-        jne skip
+        pushad
+        call skip_title
+        test eax, eax
+        popad                              // leaves the flags
+        jnz skip
         mov eax, dword ptr ds:[0xE558B8]   // sMediator::mpInstance
         jmp dword ptr [g_ret_title]
     skip:
-        mov byte ptr [g_skip_start], 0
         jmp dword ptr [g_title_start]      // as if the screen had ended on Mission Start
     }
 }
@@ -221,6 +283,41 @@ bool install() {
     }
     if (!g_hook_title) spdlog::warn("MissionMenu: couldn't hook aMissionTitle (0x{:X}); rooms keep the mission-start screen", kTitleSite);
     g_installed = true;
+    return true;
+}
+
+bool set_screen(const Screen& screen) {
+    if (!install()) return false;
+    std::lock_guard<std::mutex> lock(g_mutex);
+    auto* result = reinterpret_cast<uintptr_t*>(kResultSlot);
+    auto* draw = reinterpret_cast<uintptr_t*>(kDrawSlot);
+    const auto our_result = reinterpret_cast<uintptr_t>(&result_thunk), our_draw = reinterpret_cast<uintptr_t>(&draw_thunk);
+    if (*result != our_result) {
+        if (*result != kResult || *draw != kDraw) {
+            spdlog::error("MissionMenu: uMissionMenu::result / transMain aren't the game's (0x{:X}, 0x{:X}); no screens of ours", *result, *draw);
+            return false;
+        }
+        DWORD old = 0;
+        if (!VirtualProtect(reinterpret_cast<void*>(kVtable), 44 * 4, PAGE_READWRITE, &old)) return false;
+        *result = our_result;
+        *draw = our_draw;
+        VirtualProtect(reinterpret_cast<void*>(kVtable), 44 * 4, old, &old);
+    }
+    g_screen = screen;
+    return true;
+}
+
+bool start_room(uintptr_t menu, int difficulty, int mission, int room) {
+    if (difficulty < 0 || difficulty > 6 || !AreaJump::jump_to_room_id(room)) {
+        spdlog::warn("MissionMenu: no room {} to start in", room);
+        return false;
+    }
+    at<int>(menu, 0x40) = difficulty;
+    at<int>(menu, 0x70 + 4 * difficulty) = mission;
+    g_skip_start = g_hook_title != nullptr;
+    g_stage_room = room;
+    g_stage_mission = mission;
+    spdlog::info("MissionMenu: starting mission {} (difficulty row {}) in room {}", mission, difficulty, room);
     return true;
 }
 

@@ -47,4 +47,19 @@ uint32_t frames();
 // Called after every frame of the menu's main (game thread), with the menu (uMissionMenu*): drawing over it.
 void add_after_main(void (*fn)(uintptr_t menu));
 
+// A screen of ours over the menu (one: sdk/StageSelect), all on the game thread: before_main while the menu is
+// selecting (true = the menu's main doesn't run this frame), after_main when it did, result after each frame of the
+// menu's result (a decided row, the character prompt), draw in its transMain with the cDraw.
+struct Screen {
+    bool (*before_main)(uintptr_t menu) = nullptr;
+    void (*after_main)(uintptr_t menu) = nullptr;
+    void (*result)(uintptr_t menu) = nullptr;
+    void (*draw)(uintptr_t menu, uintptr_t draw) = nullptr;
+};
+bool set_screen(const Screen& screen);   // false if the menu's code isn't the expected one
+
+// The menu's decided row becomes difficulty `difficulty` (0-6) with mission `mission`, which then starts in `room`
+// without its mission-start screen, and again on Retry Mission. For the frame the character prompt is decided on (the menu fades out by itself).
+bool start_room(uintptr_t menu, int difficulty, int mission, int room);
+
 } // namespace mission_menu

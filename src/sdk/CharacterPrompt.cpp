@@ -5,6 +5,7 @@
 #include "MissionMenu.hpp"
 #include "Menus.hpp"
 #include "PlayerTypes.hpp"
+#include "StageSelect.hpp"
 #include "../mods/ArcadeMode.hpp"
 #include "../mods/CharacterSwap.hpp"
 #include "../mods/NoAutomaticCharacters.hpp"
@@ -169,10 +170,12 @@ extern "C" int __stdcall prompt_portrait(uintptr_t menu) {
 }
 
 extern "C" void __stdcall prompt_decide(uintptr_t menu) {
-    (void)menu;
     const int extra = g_cursor - kStockEntries;
-    if (extra >= 0 && extra < (int)g_extras.size()) character_select::set_player1(player_types::name(g_extras[extra]));
+    const bool plugin_character = extra >= 0 && extra < (int)g_extras.size();
+    if (plugin_character) character_select::set_player1(player_types::name(g_extras[extra]));
     else character_select::set_player1("");
+    stage_select::on_character_decided(menu, plugin_character ? player_types::base(g_extras[extra]) == player_types::kDante
+                                                              : g_cursor < kNeroFirst);
     g_menu = 0;
 }
 

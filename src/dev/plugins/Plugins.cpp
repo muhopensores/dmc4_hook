@@ -7,6 +7,7 @@
 #include "../../sdk/SlowTime.hpp"
 #include "../../sdk/HostRules.hpp"
 #include "../../sdk/CharacterSelect.hpp"
+#include "../../sdk/StageSelect.hpp"
 #include "../../sdk/PlayerTypes.hpp"
 #include <spdlog/spdlog.h>
 #include <shellapi.h>
@@ -93,6 +94,7 @@ void Plugins::on_gui_frame(int display) {
 void Plugins::on_config_load(const utility::Config& cfg) {
     mod_enabled = cfg.get<bool>("plugins_enabled").value_or(true);
     character_select::install();
+    stage_select::install();
     character_select::load(cfg);
     slow_time::universal_enabled = cfg.get<bool>("slow_time_universal").value_or(true);
     slow_time::world_enabled = cfg.get<bool>("slow_time_world").value_or(true);

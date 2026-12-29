@@ -43,7 +43,7 @@ extern "C" {
 #endif
 
 #define DMC4_PLUGIN_ABI 1          /* breaking changes: a plugin built for another ABI isn't loaded */
-#define DMC4_PLUGIN_API_VERSION 65 /* additions: functions appended to dmc4_api (and to the tables it points to) */
+#define DMC4_PLUGIN_API_VERSION 66 /* additions: functions appended to dmc4_api (and to the tables it points to) */
 
 #define DMC4_PLUGIN_EXPORT DMC4_EXTERN_C __declspec(dllexport)
 #define DMC4_PLUGIN_ABI_EXPORT() DMC4_PLUGIN_EXPORT uint32_t dmc4_plugin_abi(void) { return DMC4_PLUGIN_ABI; }
@@ -930,6 +930,22 @@ typedef struct dmc4_mission_row {
     int label_image_selected;
 } dmc4_mission_row;
 
+/* ---- the stage screen (version 66) ----
+ *
+ * Bloody Palace in the Mission Menu opens a screen of stage pictures: Bloody Palace itself, then every stage mods add.
+ * Choosing one asks for the difficulty and the character and starts the game in its room. Two ways to add a stage:
+ *   a manifest, no code: nativePC\\stage_select\\<any name>.xml
+ *       <stages><stage room="960" name="Snow Base" picture="stage_select\\snow_base"/></stages>
+ *   from a plugin, menus->stage (e.g. for a stage only offered under some condition).
+ * The room is a stock one or a class a plugin registered (api->rooms->register_class); a stage whose room doesn't exist
+ * isn't shown, and a room is listed once (the manifests first). */
+typedef struct dmc4_stage {
+    uint32_t size;              /* sizeof(dmc4_stage) where the plugin was built */
+    int room;
+    const char* name;           /* under the picture, in the menus' lettering (A-Z a-z 0-9 : ; . , ? % / ( ) ' -) */
+    const char* picture;        /* a texture's game path without .tex, 16:9 (e.g. 960 x 540); NULL = a plain tile */
+} dmc4_stage;
+
 typedef struct dmc4_menus_api {
     uint32_t size;   /* sizeof(dmc4_menus_api) in the hook: functions are only appended */
 
@@ -942,6 +958,13 @@ typedef struct dmc4_menus_api {
     /* sets / clears the plugin's Mission Menu row (strings copied; decide and user must stay valid); 1 = set */
     int (*mission_row)(dmc4_plugin* self, const dmc4_mission_row* row);
     void (*clear_mission_row)(dmc4_plugin* self);
+
+    /* ---- version 66 ---- */
+
+    /* adds a stage to the stage screen (strings copied; the same room again replaces it), until the plugin stops or
+     * clears it (room -1 = all of the plugin's); 1 = added */
+    int (*stage)(dmc4_plugin* self, const dmc4_stage* stage);
+    void (*clear_stage)(dmc4_plugin* self, int room);
 } dmc4_menus_api;
 
 /* ---- stage units from other rooms (api->units, version 6): props, gimmicks, breakables in any room ----

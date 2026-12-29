@@ -3,6 +3,7 @@
 #include "../../../plugin_sdk/include/dmc4_plugin.h"
 #include "../../sdk/PauseMenu.hpp"
 #include "../../sdk/MissionMenu.hpp"
+#include "../../sdk/StageSelect.hpp"
 #include <cstddef>
 #include <cstring>
 #include <mutex>
@@ -167,6 +168,15 @@ void __cdecl api_clear_mission_row(dmc4_plugin* self) {
     g_mission_owner = nullptr;
     mission_menu::clear_row();
 }
+int __cdecl api_stage(dmc4_plugin* self, const dmc4_stage* stage) {
+    if (!self || !stage || stage->size < sizeof(dmc4_stage) || stage->room < 0 || !stage->name || !*stage->name) return 0;
+    if (!stage_select::install()) return 0;
+    stage_select::add_stage(self, {stage->room, stage->name, stage->picture ? stage->picture : ""});
+    return 1;
+}
+
+void __cdecl api_clear_stage(dmc4_plugin* self, int room) { stage_select::remove_stages(self, room); }
+
 int __cdecl api_menu_open() { return pause_menu::menu_open() ? 1 : 0; }
 
 const dmc4_menus_api g_menus = {
@@ -176,6 +186,8 @@ const dmc4_menus_api g_menus = {
     api_menu_open,
     api_mission_row,
     api_clear_mission_row,
+    api_stage,
+    api_clear_stage,
 };
 
 } // namespace
@@ -185,6 +197,7 @@ const dmc4_menus_api* menus_api() { return &g_menus; }
 void release_menus(dmc4_plugin* self) {
     api_clear_pause_row(self);
     api_clear_mission_row(self);
+    api_clear_stage(self, -1);
 }
 
 } // namespace plugins

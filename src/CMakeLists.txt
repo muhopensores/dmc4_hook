@@ -688,6 +688,8 @@ set(SDK_SRC
     sdk/Menus.cpp
     sdk/MissionMenu.hpp
     sdk/MissionMenu.cpp
+    sdk/StageSelect.hpp
+    sdk/StageSelect.cpp
     sdk/PauseMenu.hpp
     sdk/PauseMenu.cpp
     sdk/FrameHooks.hpp
