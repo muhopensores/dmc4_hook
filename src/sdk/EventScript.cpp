@@ -371,6 +371,11 @@ bool assemble(const std::string& text, std::vector<uint8_t>& out, std::string* e
             }
             continue;
         }
+        if (word == "LEAVE_STAGE") {   // ROOM_CHANGE kLeaveStageRoom, door 0
+            if (tok.size() != 1) return fail("LEAVE_STAGE takes no operands");
+            out.insert(out.end(), {0x00, static_cast<uint8_t>(kLeaveStageRoom & 0xFF), static_cast<uint8_t>(kLeaveStageRoom >> 8), 0x00});
+            continue;
+        }
         const int op = find_op(word);
         if (op < 0) return fail("unknown instruction '" + tok[0] + "'");
         out.push_back((uint8_t)op);

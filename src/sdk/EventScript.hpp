@@ -28,6 +28,10 @@ int condition_size(uint8_t cond);      // the condition with its operands (no co
 // SE-only opcode / condition, a truncated instruction, or a block closed that wasn't opened.
 bool validate(const uint8_t* data, size_t size, std::string* error = nullptr, size_t* length = nullptr);
 
+// LEAVE_STAGE in a script: written as ROOM_CHANGE to this room (none has the number); sdk/StageSelect turns that room
+// change into the way back to the Mission Menu's stage screen.
+constexpr int kLeaveStageRoom = 65000;
+
 // Text, one instruction a line, indented by block; stops at END (or at an error, as a `# error:` line).
 std::string disassemble(const uint8_t* data, size_t size);
 

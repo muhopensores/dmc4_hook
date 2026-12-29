@@ -43,7 +43,7 @@ extern "C" {
 #endif
 
 #define DMC4_PLUGIN_ABI 1          /* breaking changes: a plugin built for another ABI isn't loaded */
-#define DMC4_PLUGIN_API_VERSION 66 /* additions: functions appended to dmc4_api (and to the tables it points to) */
+#define DMC4_PLUGIN_API_VERSION 67 /* additions: functions appended to dmc4_api (and to the tables it points to) */
 
 #define DMC4_PLUGIN_EXPORT DMC4_EXTERN_C __declspec(dllexport)
 #define DMC4_PLUGIN_ABI_EXPORT() DMC4_PLUGIN_EXPORT uint32_t dmc4_plugin_abi(void) { return DMC4_PLUGIN_ABI; }
@@ -762,7 +762,8 @@ typedef struct dmc4_players_api {
  *   - callbacks around the room's own steps (each gets a dmc4_room_call; call api->rooms->base(call) to run the step it
  *     replaces: init must, final should);
  *   - event scripts as text (doors, enemy waves, fades: the format is in dmc4_hook's src/sdk/EventScript.hpp,
- *     Vibed/RE/event_script.md), and the file names they use by index;
+ *     Vibed/RE/event_script.md), and the file names they use by index. LEAVE_STAGE (version 67) in one ends the visit:
+ *     a fade, then the Mission Menu with the stage screen open (menus->stage) on the stage he was in;
  *   - its own memory in every instance (fields_size bytes, zeroed).
  * Room numbers 900-999 are free (no vanilla class); a vanilla room's number is refused. Enter a room with enter().
  * A plugin that is stopped (a crash) leaves its rooms running as their base class. Plan: Vibed/Rooms/README.md. */

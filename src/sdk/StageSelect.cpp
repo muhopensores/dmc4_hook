@@ -1,9 +1,13 @@
 #include "StageSelect.hpp"
 #include "CharacterPrompt.hpp"
 #include "Devil4.hpp"
+#include "EventScript.hpp"
 #include "LoadedFiles.hpp"
 #include "Menus.hpp"
 #include "MissionMenu.hpp"
+#include "aGame.hpp"
+#include "sArea.hpp"
+#include "../utility/FunctionHook.hpp"
 #include "../mods/ArcadeMode.hpp"
 #include "../mods/AreaJump.hpp"
 #include <pugixml.hpp>
@@ -40,6 +44,11 @@ constexpr int kDescriptionFrame = 0, kSpearhead = 1;   // the layout's sprites: 
 constexpr uint32_t kSpriteCount = 101;
 constexpr int kDanteMission = 18, kNeroMission = 20;   // whose missions these are: the character the game loads
 
+// aRoom::changing (0x40BB10): the new room's class looked up by its name, "aRoom%03d": call MtDTI::from (eax = the areas'
+// root, edi = the name), 5 bytes. No class = the change just ends. The pause menu's Quit Mission goes to the same area.
+constexpr uintptr_t kFindRoom = 0x40BDAF, kDtiFrom = 0x8B6A60, kMissionSelectDti = 0xE55E48;
+constexpr uint8_t kFindRoomBytes[5] = {0xE8, 0xAC, 0xAC, 0x4A, 0x00};
+
 constexpr int kDifficulties = 5;
 const char* const kDifficultyNames[kDifficulties] = {"Human", "Devil Hunter", "Son of Sparda", "Dante Must Die", "Legendary Dark Knight"};
 
@@ -69,6 +78,7 @@ float g_scroll = 0.0f;      // the row at the window's top, easing toward g_top
 float g_shown = 0.0f;       // the screen's fade in, 0-1
 bool g_hidden = false;      // the menu's own sprites are put away
 bool g_sprite_shown[kSpriteCount];
+bool g_returning = false;   // a stage's exit was taken: the Mission Menu opens on this screen
 bool g_installed = false;
 
 struct Picture {
@@ -237,8 +247,9 @@ void hide_menu(uintptr_t menu) {
         for (uint32_t index = 0; index < count; ++index) g_sprite_shown[index] = sprite(menu, index).isDisp;
     g_hidden = true;
     for (uint32_t index = 0; index < count; ++index) sprite(menu, index).isDisp = index == kSpearhead;
-    fontMap* texts = at<fontMap*>(menu, 0x24);
-    if (texts) texts[kBloodyPalaceRow].isDisp = false;   // the row's description
+    fontMap* texts = at<fontMap*>(menu, 0x24);           // the rows' descriptions (the menu shows its row's again by itself)
+    const uint32_t rows = texts ? std::min<uint32_t>(at<uint32_t>(at<uintptr_t>(menu, 0x18), 0x6C), kBloodyPalaceRow + 1) : 0;
+    for (uint32_t row = 0; row < rows; ++row) texts[row].isDisp = false;
     at<uintptr_t>(menu, 0x120) = 0;                      // and its picture
     const uintptr_t guide = menu + kGuide;               // A Confirm / B Exit, under the grid's middle
     for (uint32_t index = 0; index < sprite_count(guide); ++index)
@@ -454,6 +465,17 @@ void run_screen(uintptr_t menu) {
     }
 }
 
+// the list again, the cursor on that room (Bloody Palace when it isn't there); false = there's nothing but Bloody Palace
+bool prepare(int room) {
+    read_stages();
+    g_cursor = 0;
+    for (int index = 0; index < stage_count(); ++index)
+        if (g_stages[index].room == room) g_cursor = index;
+    follow_cursor();
+    g_scroll = static_cast<float>(g_top);
+    return stage_count() > 1;
+}
+
 // before uMissionMenu::main while it's selecting: true = our screen ran in its place
 bool before_main(uintptr_t menu) {
     switch (g_phase) {
@@ -467,7 +489,14 @@ bool before_main(uintptr_t menu) {
     case Phase::Starting:       // the Mission Menu after a stage or a Bloody Palace run
         g_phase = Phase::Closed;
         g_hidden = false;
-        return false;
+        [[fallthrough]];
+    case Phase::Closed:
+        if (!g_returning || at<uint8_t>(menu, kStep) < 2) return false;   // the menu is still fading in, put away (after_main)
+        g_returning = false;
+        at<int>(menu, kRow) = kBloodyPalaceRow;
+        open(menu);
+        run_screen(menu);
+        return true;
     default:
         return false;
     }
@@ -475,23 +504,21 @@ bool before_main(uintptr_t menu) {
 
 // after it: the Bloody Palace row was just decided
 void after_main(uintptr_t menu) {
+    if (g_returning && g_phase == Phase::Closed) {   // back from a stage's exit: nothing of the menu shows before the screen
+        if (at<uint8_t>(menu, kState) <= 1) hide_menu(menu);
+        return;
+    }
     if (g_phase != Phase::Closed || ArcadeMode::mod_enabled) return;
     if (at<uint8_t>(menu, kState) != 2 || at<int>(menu, kRow) != kBloodyPalaceRow) return;
     const int room = g_cursor < stage_count() ? g_stages[g_cursor].room : -1;
     const bool first = g_stages.empty();
-    read_stages();
-    if (stage_count() < 2) return;     // nothing but Bloody Palace: the game's own way
-    g_cursor = 0;                      // on the stage picked last
-    for (int index = 0; index < stage_count(); ++index)
-        if (g_stages[index].room == room) g_cursor = index;
+    if (!prepare(room)) return;        // on the stage picked last; nothing but Bloody Palace: the game's own way
     const uint8_t* unlocked = &at<uint8_t>(menu, kEnabled);
     if (first) {
         const uintptr_t save = at<uintptr_t>(kSave, 0);
         g_difficulty = save ? std::clamp(at<int>(save, 0x98), 0, kDifficulties - 1) : 0;
     }
     if (!unlocked[g_difficulty]) g_difficulty = 0;
-    follow_cursor();
-    g_scroll = static_cast<float>(g_top);
     open(menu);
     print_screen();
 }
@@ -504,6 +531,39 @@ void on_result(uintptr_t menu) {
     draw_label(396, 60, 1.2f, white, "Select Stage", 400);
     draw_label(kPickedX + kTileWidth / 2, kPickedY + kTileHeight + 12, 0.85f, white, g_stages[g_cursor].name, kTileWidth);
     draw_label(kPickedX + kTileWidth / 2, kPickedY + kTileHeight + 50, 0.7f, text_colour(170, 1.0f), kDifficultyNames[g_difficulty], kTileWidth);
+}
+
+// ---- a stage's exit (LEAVE_STAGE in its room's event script) ----
+
+std::unique_ptr<FunctionHook> g_hook_find_room;
+uintptr_t g_find_room_next = kFindRoom + sizeof kFindRoomBytes, g_dti_from = kDtiFrom;
+
+// no room class has the number of the room change: the area to go to instead, 0 = none
+uintptr_t __stdcall leave_stage() {
+    const sArea* areas = devil4_sdk::get_sArea();
+    const aGame* game = areas ? areas->aGamePtr : nullptr;
+    if (!game || static_cast<int>(game->room_id) != event_script::kLeaveStageRoom) return 0;
+    const int room = areas->aRoomPtr ? areas->aRoomPtr->room_no : -1;
+    g_returning = prepare(room) && !ArcadeMode::mod_enabled;
+    if (g_phase == Phase::Starting) g_phase = Phase::Closed;
+    g_hidden = false;
+    spdlog::info("StageSelect: leaving room {} for the stage screen", room);
+    return kMissionSelectDti;
+}
+
+naked void detour_find_room() {
+    __asm {
+        call dword ptr [g_dti_from]
+        test eax, eax
+        jnz found
+        push ecx
+        push edx
+        call leave_stage
+        pop edx
+        pop ecx
+    found:
+        jmp dword ptr [g_find_room_next]
+    }
 }
 
 } // namespace
@@ -537,6 +597,11 @@ bool install() {
     screen.result = on_result;
     screen.draw = on_draw;
     g_installed = mission_menu::set_screen(screen);
+    if (g_installed && std::memcmp(reinterpret_cast<const void*>(kFindRoom), kFindRoomBytes, sizeof kFindRoomBytes) == 0) {
+        g_hook_find_room = std::make_unique<FunctionHook>(kFindRoom, reinterpret_cast<uintptr_t>(&detour_find_room));
+        if (!g_hook_find_room->create()) g_hook_find_room.reset();
+    }
+    if (!g_hook_find_room) spdlog::error("StageSelect: couldn't hook the room change (0x{:X}); LEAVE_STAGE does nothing", kFindRoom);
     return g_installed;
 }
 
