@@ -548,6 +548,72 @@ bool set_hit_points(uintptr_t enemy, float points) {
     return true;
 }
 
+// ---- attack turns ---- uEnemy +0x1400 = its uEnemySetCtrl (written by the set at 0x738345), whose +0x5C is its list of
+// sEnemyCtrl's (sEnemyCtrl::getPermitAttack 0x48AD00: 0-7, -1 = all eight taken). The calls go to the functions' entries, so
+// EnemyAI's hooks there (Provoke, no attacks) count for these enemies too
+constexpr uintptr_t kEnemySet = 0x1400, kSetTurns = 0x5C, kEnemyCtrl = 0x00E558AC;
+constexpr uint32_t kTurnLists = 8;
+bool turn_list(uintptr_t enemy, uintptr_t& ctrl, uint32_t& list) {
+    if (!registered_of(enemy)) return false;
+    ctrl = at<uintptr_t>(kEnemyCtrl, 0);
+    const uintptr_t set = at<uintptr_t>(enemy, kEnemySet);
+    if (!ctrl || !set) return false;
+    list = at<uint32_t>(set, kSetTurns);
+    return list < kTurnLists;
+}
+uint32_t turn_free(uintptr_t ctrl, uint32_t list) {
+    uint32_t answer = 0;
+    const uintptr_t function = 0x0048ADA0;
+    __asm {
+        push esi
+        mov eax, ctrl
+        mov esi, list
+        call function
+        pop esi
+        movzx eax, al
+        mov answer, eax
+    }
+    return answer;
+}
+uint32_t turn_take(uintptr_t ctrl, uint32_t list, float frames, uintptr_t enemy) {   // time, enemy on the stack; retn 8
+    uint32_t answer = 0;
+    const uintptr_t function = 0x0048AE10;
+    __asm {
+        push edi
+        push enemy
+        push frames
+        mov eax, ctrl
+        mov edi, list
+        call function
+        pop edi
+        movzx eax, al
+        mov answer, eax
+    }
+    return answer;
+}
+void turn_give_back(uintptr_t ctrl, uint32_t list, uintptr_t enemy) {   // eax = the list, ecx = sEnemyCtrl; retn 4
+    const uintptr_t function = 0x0048AE80;
+    __asm {
+        push enemy
+        mov eax, list
+        mov ecx, ctrl
+        call function
+    }
+}
+int attack_turn(uintptr_t enemy, float frames) {
+    uintptr_t ctrl = 0;
+    uint32_t list = 0;
+    if (!turn_list(enemy, ctrl, list)) return -1;
+    if (!turn_free(ctrl, list)) return 0;
+    if (!(frames > 0.0f)) return 1;
+    return turn_take(ctrl, list, frames, enemy) ? 1 : 0;
+}
+void attack_turn_end(uintptr_t enemy) {
+    uintptr_t ctrl = 0;
+    uint32_t list = 0;
+    if (turn_list(enemy, ctrl, list)) turn_give_back(ctrl, list, enemy);
+}
+
 float yaw(uintptr_t enemy) {
     if (!registered_of(enemy)) return 0.0f;
     const float y = at<float>(enemy, kQuat + 4), w = at<float>(enemy, kQuat + 12);

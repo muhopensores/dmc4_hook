@@ -77,6 +77,10 @@ int ground_check(uintptr_t enemy, int on);
 int wall_check(uintptr_t enemy, int on);   // mCheckWallEnable, the same way
 int over_ledges(uintptr_t enemy, int on);  // mFall: the ledge walls don't stop it, the same way
 bool set_hit_points(uintptr_t enemy, float points);   // life and maximum; false: not ours, or dead
+// DMC4's attack turns (sEnemyCtrl's permits, Vibed\RE\think_mgr.md): one of its set's for `frames` (0 = only asks whether one is
+// free): 1 granted, 0 none free, -1 it has no set or no list of turns
+int attack_turn(uintptr_t enemy, float frames);
+void attack_turn_end(uintptr_t enemy);
 float yaw(uintptr_t enemy);                       // its facing, radians about +Y (from uCoord::mQuat +0x40)
 void set_yaw(uintptr_t enemy, float yaw);
 void velocity(uintptr_t enemy, float* out3);             // uActor::mVel +0xEC0

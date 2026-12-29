@@ -43,7 +43,7 @@ extern "C" {
 #endif
 
 #define DMC4_PLUGIN_ABI 1          /* breaking changes: a plugin built for another ABI isn't loaded */
-#define DMC4_PLUGIN_API_VERSION 64 /* additions: functions appended to dmc4_api (and to the tables it points to) */
+#define DMC4_PLUGIN_API_VERSION 65 /* additions: functions appended to dmc4_api (and to the tables it points to) */
 
 #define DMC4_PLUGIN_EXPORT DMC4_EXTERN_C __declspec(dllexport)
 #define DMC4_PLUGIN_ABI_EXPORT() DMC4_PLUGIN_EXPORT uint32_t dmc4_plugin_abi(void) { return DMC4_PLUGIN_ABI; }
@@ -246,6 +246,11 @@ typedef struct dmc4_game_api {
     /* the frames left of an enemy's hit stop: what enemy_hold keeps topped up, so more than the hold's own frames means
      * something hit the held enemy since. -1 = not a live unit on the enemy line */
     float (*enemy_hit_stop)(void* enemy);
+    /* ---- version 65 ---- */
+    /* the mission's difficulty: 0 Human, 1 Devil Hunter, 2 Son of Sparda (Heaven or Hell, Hell and Hell too), 3 Dante Must
+     * Die, 4 Legendary Dark Knight. The damage between players and enemies follows it by itself (uDamage::calcEmPlCorrect /
+     * calcPlEmCorrect); an enemy class reads it for how it fights */
+    int (*difficulty)(void);
 } dmc4_game_api;
 
 /* ---- player classes (api->players, version 10): new characters made from the game's ----
@@ -1370,6 +1375,16 @@ typedef struct dmc4_enemies_api {
     /* its life: hit points and maximum both become `points` (over 0), so call it from the class's setup (a class starts
      * with 1000). 1 = set, 0 = not one of yours or already dead. players->unit_hit_points reads them */
     int (*set_hit_points)(void* enemy, float points);
+    /* ---- version 65: attack turns ----
+     * DMC4's enemies ask before they attack: an enemy set has as many turns as its uGroupData's mAttackNum (at most 10; stock
+     * sets mostly 1 on Human, 2 above), shared by every enemy of the set, the game's own classes too. The Slot Limit and Provoke
+     * mods act on them as on the game's own.
+     * attack_turn takes one for `frames` game frames (uEmSample 180, Scarecrows 120): 1 = granted (it attacks), 0 = none free.
+     * frames 0 only asks whether one is free. -1 = it belongs to no set (spawned by code), or the set got no list (eight at
+     * most): the class decides itself. A set with mAttackNum 0 never has a free one. A turn ends by itself after its frames; attack_turn_end gives back one it holds now (none: nothing).
+     * End the old one before taking another */
+    int (*attack_turn)(void* enemy, float frames);
+    void (*attack_turn_end)(void* enemy);
 } dmc4_enemies_api;
 
 typedef struct dmc4_api {

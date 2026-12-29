@@ -1,3 +1,4 @@
+#include "../../sdk/sMediator.hpp"
 #include "PluginGame.hpp"
 #include "../../../plugin_sdk/include/dmc4_plugin.h"
 #include "../../sdk/Devil4.hpp"
@@ -245,6 +246,10 @@ void __cdecl enemy_release(void* enemy) {
     if (held_enemy::alive(enemy)) *reinterpret_cast<float*>((uintptr_t)enemy + held_enemy::kHitStopTimer) = 0.0f;
 }
 
+int __cdecl difficulty() {
+    const sMediator* mediator = devil4_sdk::get_sMediator();
+    return mediator ? static_cast<int>(mediator->gameDifficulty) : 0;
+}
 float __cdecl enemy_hit_stop(void* enemy) {
     return held_enemy::alive(enemy) ? *reinterpret_cast<const float*>((uintptr_t)enemy + held_enemy::kHitStopTimer) : -1.0f;
 }
@@ -311,6 +316,7 @@ const dmc4_game_api g_game = {
     line_next,
     enemy_slow,
     enemy_hit_stop,
+    difficulty,
 };
 
 } // namespace
