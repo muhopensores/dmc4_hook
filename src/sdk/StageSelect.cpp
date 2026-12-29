@@ -7,6 +7,7 @@
 #include "MissionMenu.hpp"
 #include "aGame.hpp"
 #include "sArea.hpp"
+#include "TestSwitch.hpp"
 #include "../utility/FunctionHook.hpp"
 #include "../mods/ArcadeMode.hpp"
 #include "../mods/AreaJump.hpp"
@@ -49,8 +50,14 @@ constexpr int kDanteMission = 18, kNeroMission = 20;   // whose missions these a
 constexpr uintptr_t kFindRoom = 0x40BDAF, kDtiFrom = 0x8B6A60, kMissionSelectDti = 0xE55E48;
 constexpr uint8_t kFindRoomBytes[5] = {0xE8, 0xAC, 0xAC, 0x4A, 0x00};
 
-constexpr int kDifficulties = 5;
-const char* const kDifficultyNames[kDifficulties] = {"Human", "Devil Hunter", "Son of Sparda", "Dante Must Die", "Legendary Dark Knight"};
+// The event scripts' interpreter (0x44A910, ebx = the cEventScript): ENEMY_SET's entry in its table of instructions, the
+// code it names, and where an instruction ends with "go on".
+constexpr uintptr_t kEnemySetEntry = 0x44DCD0 + 4 * 0x04, kEnemySetCode = 0x44AA7F, kInstructionDone = 0x44AA24;
+
+constexpr int kDifficulties = 5, kTourist = kDifficulties, kChoices = kDifficulties + 1;
+constexpr int kTouristDifficulty = 1;   // the game's own difficulty then: Devil Hunter
+const char* const kDifficultyNames[kChoices] = {"Human", "Devil Hunter", "Son of Sparda", "Dante Must Die", "Legendary Dark Knight",
+                                                "Tourist (No Enemies)"};
 
 // ---- the screen (1280 x 720) ----
 
@@ -78,6 +85,7 @@ float g_scroll = 0.0f;      // the row at the window's top, easing toward g_top
 float g_shown = 0.0f;       // the screen's fade in, 0-1
 bool g_hidden = false;      // the menu's own sprites are put away
 bool g_sprite_shown[kSpriteCount];
+bool g_tourist = false;     // the stage started in tourist mode: scripts bring no enemies, until the Mission Menu is back
 bool g_returning = false;   // a stage's exit was taken: the Mission Menu opens on this screen
 bool g_installed = false;
 
@@ -439,7 +447,12 @@ void run_screen(uintptr_t menu) {
         const int row = move_cursor(menu, kCursorVertical, row_count(), g_cursor / kColumns, all.data());
         if (row != g_cursor / kColumns) g_cursor = std::min(row * kColumns + g_cursor % kColumns, stage_count() - 1);
     }
-    if (difficulty_shown()) g_difficulty = move_cursor(menu, kCursorShoulders, kDifficulties, g_difficulty, &at<uint8_t>(menu, kEnabled));
+    if (difficulty_shown()) {
+        uint8_t unlocked[kChoices];
+        std::memcpy(unlocked, &at<uint8_t>(menu, kEnabled), kDifficulties);
+        unlocked[kTourist] = 1;
+        g_difficulty = move_cursor(menu, kCursorShoulders, kChoices, g_difficulty, unlocked);
+    }
 
     bool clicked = false;
     if (mouse_moved() || mouse_clicked())
@@ -478,6 +491,7 @@ bool prepare(int room) {
 
 // before uMissionMenu::main while it's selecting: true = our screen ran in its place
 bool before_main(uintptr_t menu) {
+    g_tourist = false;
     switch (g_phase) {
     case Phase::PromptPalace:   // cancelled: back to the pictures
     case Phase::PromptStage:
@@ -518,7 +532,7 @@ void after_main(uintptr_t menu) {
         const uintptr_t save = at<uintptr_t>(kSave, 0);
         g_difficulty = save ? std::clamp(at<int>(save, 0x98), 0, kDifficulties - 1) : 0;
     }
-    if (!unlocked[g_difficulty]) g_difficulty = 0;
+    if (g_difficulty != kTourist && !unlocked[g_difficulty]) g_difficulty = 0;
     open(menu);
     print_screen();
 }
@@ -549,6 +563,35 @@ uintptr_t __stdcall leave_stage() {
     g_hidden = false;
     spdlog::info("StageSelect: leaving room {} for the stage screen", room);
     return kMissionSelectDti;
+}
+
+// ---- tourist mode: ENEMY_SET does nothing (the set counts as beaten, so doors and exits that wait for it open) ----
+
+bool g_always_tourist = false;
+uintptr_t g_enemy_set_code = kEnemySetCode, g_instruction_done = kInstructionDone;
+
+naked void enemy_set_instruction() {   // jumped to with the interpreter's own registers
+    __asm {
+        cmp byte ptr [g_tourist], 0
+        jne none
+        cmp byte ptr [g_always_tourist], 0
+        je bring_them
+    none:
+        add dword ptr [ebx + 4], 2
+        jmp dword ptr [g_instruction_done]
+    bring_them:
+        jmp dword ptr [g_enemy_set_code]
+    }
+}
+
+bool install_tourist() {
+    g_always_tourist = test_switch("DMC4_TOURIST") != nullptr;   // test runs, which enter a room without the stage screen
+    auto* entry = reinterpret_cast<uintptr_t*>(kEnemySetEntry);
+    DWORD old = 0;
+    if (*entry != kEnemySetCode || !VirtualProtect(entry, 4, PAGE_EXECUTE_READWRITE, &old)) return false;
+    *entry = reinterpret_cast<uintptr_t>(&enemy_set_instruction);
+    VirtualProtect(entry, 4, old, &old);
+    return true;
 }
 
 naked void detour_find_room() {
@@ -586,7 +629,8 @@ void remove_stages(const void* owner, int room) {
 void on_character_decided(uintptr_t menu, bool dante_based) {
     const bool stage = g_phase == Phase::PromptStage && g_cursor < stage_count();
     if (g_phase == Phase::PromptPalace || stage) g_phase = Phase::Starting;
-    if (stage) mission_menu::start_room(menu, g_difficulty, dante_based ? kDanteMission : kNeroMission, g_stages[g_cursor].room);
+    g_tourist = stage && g_difficulty == kTourist;
+    if (stage) mission_menu::start_room(menu, g_tourist ? kTouristDifficulty : g_difficulty, dante_based ? kDanteMission : kNeroMission, g_stages[g_cursor].room);
 }
 
 bool install() {
@@ -601,6 +645,7 @@ bool install() {
         g_hook_find_room = std::make_unique<FunctionHook>(kFindRoom, reinterpret_cast<uintptr_t>(&detour_find_room));
         if (!g_hook_find_room->create()) g_hook_find_room.reset();
     }
+    if (g_installed && !install_tourist()) spdlog::error("StageSelect: ENEMY_SET isn't the game's (0x{:X}); tourist mode keeps its enemies", kEnemySetEntry);
     if (!g_hook_find_room) spdlog::error("StageSelect: couldn't hook the room change (0x{:X}); LEAVE_STAGE does nothing", kFindRoom);
     return g_installed;
 }

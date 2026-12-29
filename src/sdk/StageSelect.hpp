@@ -10,7 +10,8 @@
 // rooms that don't exist right now are left out), picture = a texture (.tex, no extension; 16:9). Files in name order,
 // read again each time the screen opens. Without any stage the row does what it always did.
 //
-// Flow: Bloody Palace decided -> this screen (d-pad / stick / mouse: the stage, LB / RB: Human .. Legendary Dark Knight)
+// Flow: Bloody Palace decided -> this screen (d-pad / stick / mouse: the stage, LB / RB: Human .. Legendary Dark Knight, then
+// Tourist: no enemies, the event scripts' ENEMY_SET does nothing until the Mission Menu is back)
 // -> the game's character prompt (sdk/CharacterPrompt, every character) -> the mission starts in the stage's room
 // (mission_menu::start_room). Cancel goes back a step. Arcade Mode's menu is left alone.
 #include <cstdint>
