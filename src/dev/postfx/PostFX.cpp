@@ -39,6 +39,7 @@ constexpr uintptr_t kDevice         = 0x34;        // sRender: IDirect3DDevice9*
 constexpr uintptr_t kDepthTexture   = 0x1700C;     // sRender: the frame's depth texture (a cTrans texture)
 constexpr uintptr_t kTexD3D         = 0x10;        // cTrans texture: IDirect3DTexture9*
 constexpr uint32_t  kMainScene      = 0x1F;        // tag key bits 24-28 of the main scene (sub-scenes count down from 31)
+constexpr uint32_t  kPassOverlap    = 5;
 constexpr uint32_t  kPassTransparent = 6;          // tag key bits 20-23: BEGIN 0, ZPASS 1, SOLID 2 ... OVERLAP 5, TRANSPARENT 6
 constexpr char kSourcePath[] = "nativePC\\shader\\postfx\\postfx.hlsl";
 
@@ -1392,11 +1393,23 @@ uintptr_t kTagContinue = 0x8F5EAB;   // dispatchCommands: ++index, back to 0x8F4
 OpaqueCallback g_opaque[4] = {};
 int            g_opaque_count = 0;
 bool           g_opaque_done = false;   // the callbacks ran in this dispatch
+bool           g_opaque_end = false;    // the main scene's opaque part is complete (this dispatch)
+
+// Where the effects on the opaque scene (AO, contact shadows, GI, outlines, FXAA, grass) go: the main scene's first tag
+// of TRANSPARENT or later, or before it the first render target command (op 5) in OVERLAP, i.e. a room's mPass 2 filter
+// (fog): what goes on after that filter is painted over the fog (snow base 960: black AO in corners white with fog, the
+// user 2026-12-29). OVERLAP's models (decals) don't end it: they need the AO on them. No stock room has such a filter.
+bool ends_opaque(uint32_t command, uint32_t key) {
+    if (((key >> 24) & 0x1F) != kMainScene) return false;
+    const uint32_t pass = (key >> 20) & 0xF;
+    return pass >= kPassTransparent || (pass == kPassOverlap && command && at<uint32_t>(command, 0) == 5);
+}
 
 int __stdcall on_tag(const uint32_t* list, uint32_t index, uint32_t count) {
     if (index == 0) {
         g_done = false;
         g_opaque_done = false;
+        g_opaque_end = false;
         ++g_diag.dispatches;
         if (g_diag.capture == 3) g_diag.capture = 2;
         if (g_diag.capture == 1) { g_diag.capture = 3; g_diag.nseq = 0; g_diag.count = count; }
@@ -1406,6 +1419,7 @@ int __stdcall on_tag(const uint32_t* list, uint32_t index, uint32_t count) {
         g_prof_main = g_prof_post = g_prof_filter = false;
         if (const uintptr_t render = *reinterpret_cast<uintptr_t*>(kRenderInstance)) prof::begin(at<IDirect3DDevice9*>(render, kDevice));
     }
+    if (!g_opaque_end) g_opaque_end = ends_opaque(list[index * 2], list[index * 2 + 1]);
     if (prof::g_state > 0) {
         const uint32_t k = list[index * 2 + 1];
         const bool main_scene = ((k >> 24) & 0x1F) == kMainScene;
@@ -1413,7 +1427,7 @@ int __stdcall on_tag(const uint32_t* list, uint32_t index, uint32_t count) {
         const uintptr_t render = *reinterpret_cast<uintptr_t*>(kRenderInstance);
         IDirect3DDevice9* dev = render ? at<IDirect3DDevice9*>(render, kDevice) : nullptr;
         if (main_scene && pass >= 1 && !g_prof_main) { g_prof_main = true; prof::mark(dev, "sub-scenes"); }
-        if (main_scene && pass >= kPassTransparent && !g_prof_post) { g_prof_post = true; prof::mark(dev, "main opaque"); }
+        if (main_scene && g_opaque_end && !g_prof_post) { g_prof_post = true; prof::mark(dev, "main opaque"); }
         if (main_scene && pass >= 9 && !g_prof_filter) { g_prof_filter = true; prof::mark(dev, "transparent+effects"); }
         if (main_scene && pass >= 10) prof::end(dev, "tonemap (filters)");   // (the HUD after it isn't timed)
     }
@@ -1439,12 +1453,12 @@ int __stdcall on_tag(const uint32_t* list, uint32_t index, uint32_t count) {
         // still hold the depth pass's, which isn't the view-projection: the second tag on), and again where the opaque
         // passes end (what the streak and temporal AO read). Until then the PBR materials trace with last frame's.
         const bool solid_range = want && main_scene && pass >= 2 && pass < 9;
-        if (solid_range && g_solid_seen && (!g_vp_fresh || (pass >= 6 && !g_vp_final))) {
+        if (solid_range && g_solid_seen && (!g_vp_fresh || (g_opaque_end && !g_vp_final))) {
             float m[16];
             if (SUCCEEDED(dev->GetVertexShaderConstantF(0, m, 4)) && (m[12] != 0.0f || m[13] != 0.0f || m[14] != 0.0f)) {
                 std::memcpy(g_solid_vp, m, sizeof m);
                 g_solid_vp_ok = g_vp_fresh = true;
-                g_vp_final = pass >= 6;
+                g_vp_final = g_opaque_end;
                 if (settings.ssr) dev->SetPixelShaderConstantF(190, g_solid_vp, 4);   // (a PBR shader may be bound already)
             }
         }
@@ -1482,8 +1496,7 @@ int __stdcall on_tag(const uint32_t* list, uint32_t index, uint32_t count) {
     }
     ++g_diag.tags;
     if (!g_opaque_done && g_opaque_count) {
-        const uint32_t k = list[index * 2 + 1];
-        if (((k >> 24) & 0x1F) == kMainScene && ((k >> 20) & 0xF) >= kPassTransparent) {
+        if (g_opaque_end && ((list[index * 2 + 1] >> 24) & 0x1F) == kMainScene) {
             g_opaque_done = true;
             const uintptr_t render = *reinterpret_cast<uintptr_t*>(kRenderInstance);
             if (IDirect3DDevice9* dev = render ? at<IDirect3DDevice9*>(render, kDevice) : nullptr) {
@@ -1504,7 +1517,7 @@ int __stdcall on_tag(const uint32_t* list, uint32_t index, uint32_t count) {
         ++g_diag.main_tags;
         g_diag.max_pass_main = (std::max)(g_diag.max_pass_main, (key >> 20) & 0xF);
     }
-    if (((key >> 24) & 0x1F) != kMainScene || ((key >> 20) & 0xF) < kPassTransparent) return 0;
+    if (((key >> 24) & 0x1F) != kMainScene || !g_opaque_end) return 0;
     g_done = true;
     ++g_diag.triggers;
     g_diag.last_key = key;
