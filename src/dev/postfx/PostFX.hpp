@@ -100,7 +100,8 @@ void on_bind(IDirect3DDevice9* dev);
 }
 
 // Other mods' drawing into the main scene once its opaque passes are done: called on the render thread at the first
-// main-scene tag of pass 6 (TRANSPARENT) or later, before PostFX's own passes and whether they're on or not, with the
+// main-scene tag of pass 6 (TRANSPARENT) or later, whether PostFX's own passes are on or not (after its AO, contact
+// shadows and GI, before its outlines and anti-aliasing), with the
 // scene's render target and depth surface bound and the last opaque draw's vertex constants still set (gXfViewProj in
 // c0-c3). The callback puts back whatever device state it changes. At most 4 (Grass).
 using OpaqueCallback = void (*)(IDirect3DDevice9* dev);

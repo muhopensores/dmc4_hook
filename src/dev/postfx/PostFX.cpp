@@ -849,6 +849,19 @@ bool invert4(const float m[16], float out[16]) {
 bool outlines_on() { return cel::settings.on && settings.outline; }
 bool highlight_on() { return settings.highlight && selection::unit() != 0; }
 
+// The callbacks into the main scene (grass), once per dispatch. After the AO, contact shadows and GI when those are on:
+// they are for what stands in the scene, and drawn first the blades got either their neighbours' AO (a dense lawn nearly
+// black) or that of the twigs hidden behind them. Grass takes the ground's colour at its roots, their AO included.
+OpaqueCallback g_opaque[4] = {};
+int            g_opaque_count = 0;
+bool           g_opaque_done = false;   // the callbacks ran in this dispatch
+void run_opaque_callbacks(IDirect3DDevice9* dev) {
+    if (g_opaque_done || !g_opaque_count) return;
+    g_opaque_done = true;
+    for (int i = 0; i < g_opaque_count; ++i) g_opaque[i](dev);
+    prof::mark(dev, "grass (opaque callbacks)");
+}
+
 void draw_post() {
     g_diag.stage = 1;
     const uintptr_t render = *reinterpret_cast<uintptr_t*>(kRenderInstance);
@@ -926,32 +939,36 @@ void draw_post() {
     dev->GetDepthStencilSurface(&scene_depth);
     g_ao_target->GetSurfaceLevel(0, &ao_surface);
 
-    dev->SetVertexShader(nullptr);
-    dev->SetFVF(D3DFVF_XYZRHW | D3DFVF_TEX1);
-    dev->SetRenderState(D3DRS_ZENABLE, FALSE);
-    dev->SetRenderState(D3DRS_ZWRITEENABLE, FALSE);
-    dev->SetRenderState(D3DRS_STENCILENABLE, FALSE);
-    dev->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
-    dev->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
-    dev->SetRenderState(D3DRS_SCISSORTESTENABLE, FALSE);
-    dev->SetRenderState(D3DRS_SRGBWRITEENABLE, FALSE);
-    dev->SetRenderState(D3DRS_FOGENABLE, FALSE);
-    dev->SetRenderState(D3DRS_CLIPPLANEENABLE, 0);
-    dev->SetRenderState(D3DRS_SEPARATEALPHABLENDENABLE, FALSE);
-    dev->SetPixelShaderConstantF(0, c0, 1);
-    dev->SetPixelShaderConstantF(1, c1, 1);
-    dev->SetPixelShaderConstantF(2, c2, 1);
-    dev->SetPixelShaderConstantF(3, c3, 1);
-    dev->SetPixelShaderConstantF(4, c4, 1);
-    dev->SetPixelShaderConstantF(5, c5, 1);
-    dev->SetPixelShaderConstantF(6, c6, 1);
-    dev->SetPixelShaderConstantF(7, c7, 1);
-    dev->SetPixelShaderConstantF(8, c8, 1);
-    dev->SetPixelShaderConstantF(9, c9, 1);
     const float c21[4] = { 2.0f, 0.5f, 0.0f, 0.0f };   // the AO / GI targets are at half resolution
-    dev->SetPixelShaderConstantF(21, c21, 1);
     const UINT half_w = (desc.Width + 1) / 2, half_h = (desc.Height + 1) / 2;
-    set_point_clamp(dev, 0, depth);
+    // the passes' state (again after the callbacks, which draw with the game's)
+    const auto set_pass_state = [&] {
+        dev->SetVertexShader(nullptr);
+        dev->SetFVF(D3DFVF_XYZRHW | D3DFVF_TEX1);
+        dev->SetRenderState(D3DRS_ZENABLE, FALSE);
+        dev->SetRenderState(D3DRS_ZWRITEENABLE, FALSE);
+        dev->SetRenderState(D3DRS_STENCILENABLE, FALSE);
+        dev->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
+        dev->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
+        dev->SetRenderState(D3DRS_SCISSORTESTENABLE, FALSE);
+        dev->SetRenderState(D3DRS_SRGBWRITEENABLE, FALSE);
+        dev->SetRenderState(D3DRS_FOGENABLE, FALSE);
+        dev->SetRenderState(D3DRS_CLIPPLANEENABLE, 0);
+        dev->SetRenderState(D3DRS_SEPARATEALPHABLENDENABLE, FALSE);
+        dev->SetPixelShaderConstantF(0, c0, 1);
+        dev->SetPixelShaderConstantF(1, c1, 1);
+        dev->SetPixelShaderConstantF(2, c2, 1);
+        dev->SetPixelShaderConstantF(3, c3, 1);
+        dev->SetPixelShaderConstantF(4, c4, 1);
+        dev->SetPixelShaderConstantF(5, c5, 1);
+        dev->SetPixelShaderConstantF(6, c6, 1);
+        dev->SetPixelShaderConstantF(7, c7, 1);
+        dev->SetPixelShaderConstantF(8, c8, 1);
+        dev->SetPixelShaderConstantF(9, c9, 1);
+        dev->SetPixelShaderConstantF(21, c21, 1);
+        set_point_clamp(dev, 0, depth);
+    };
+    set_pass_state();
 
     // GI: one bounce of last frame's picture from the surfaces around each pixel, steadied over frames, added to the scene
     // (from a copy of it) before the AO darkens it
@@ -1011,9 +1028,12 @@ void draw_post() {
 
     prof::mark(dev, "pfx gi");
     // the passes below multiply onto the scene (dest x src; the scene's alpha kept)
-    dev->SetRenderState(D3DRS_BLENDOP, D3DBLENDOP_ADD);
-    dev->SetRenderState(D3DRS_SRCBLEND, D3DBLEND_ZERO);
-    dev->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_SRCCOLOR);
+    const auto set_multiply = [&] {
+        dev->SetRenderState(D3DRS_BLENDOP, D3DBLENDOP_ADD);
+        dev->SetRenderState(D3DRS_SRCBLEND, D3DBLEND_ZERO);
+        dev->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_SRCCOLOR);
+    };
+    set_multiply();
     if (settings.ao || settings.contact) {
         // 1: occlusion into our target: AO, then contact shadows multiplied into it (both dithered in 4 x 4 cells)
         dev->SetRenderTarget(0, ao_surface);
@@ -1093,6 +1113,16 @@ void draw_post() {
     }
 
     prof::mark(dev, "pfx ao+contact");
+    // the grass, over that and under the outlines and anti-aliasing, with the game's state back as it was
+    if (g_opaque_count && !g_opaque_done) {
+        dev->SetTexture(1, nullptr);
+        dev->SetRenderTarget(0, scene);
+        dev->SetDepthStencilSurface(scene_depth);
+        g_state->Apply();
+        run_opaque_callbacks(dev);
+        set_pass_state();
+        set_multiply();
+    }
     // AfterImage's streak: the models of the players whose trail is open (their object IDs in the depth) kept in the
     // echo target every frame, carried with the camera and faded, added as a solid glow where it stands in front of what
     // is there now
@@ -1390,9 +1420,6 @@ uintptr_t jmp_ret_tag = 0;
 uintptr_t kTagContinue = 0x8F5EAB;   // dispatchCommands: ++index, back to 0x8F4460 while tags remain
 
 // returns non-zero to skip the tag (the RTX Remix bridge's filtering): the detour then jumps to the loop's continue
-OpaqueCallback g_opaque[4] = {};
-int            g_opaque_count = 0;
-bool           g_opaque_done = false;   // the callbacks ran in this dispatch
 bool           g_opaque_end = false;    // the main scene's opaque part is complete (this dispatch)
 
 // Where the effects on the opaque scene (AO, contact shadows, GI, outlines, FXAA, grass) go: the main scene's first tag
@@ -1495,16 +1522,13 @@ int __stdcall on_tag(const uint32_t* list, uint32_t index, uint32_t count) {
         if (g_diag.nseq == 0 || (g_diag.seq[g_diag.nseq - 1] & 0xFFF) != k) g_diag.seq[g_diag.nseq++] = (index << 12) | k;
     }
     ++g_diag.tags;
-    if (!g_opaque_done && g_opaque_count) {
-        if (g_opaque_end && ((list[index * 2 + 1] >> 24) & 0x1F) == kMainScene) {
-            g_opaque_done = true;
-            const uintptr_t render = *reinterpret_cast<uintptr_t*>(kRenderInstance);
-            if (IDirect3DDevice9* dev = render ? at<IDirect3DDevice9*>(render, kDevice) : nullptr) {
-                for (int i = 0; i < g_opaque_count; ++i) g_opaque[i](dev);
-                prof::mark(dev, "grass (opaque callbacks)");
-            }
-        }
-    }
+    // the grass: here, or inside draw_post after the effects it stays out of
+    const auto grass_now = [&] {
+        const uintptr_t render = *reinterpret_cast<uintptr_t*>(kRenderInstance);
+        if (IDirect3DDevice9* dev = render ? at<IDirect3DDevice9*>(render, kDevice) : nullptr) run_opaque_callbacks(dev);
+    };
+    const bool after_ao = (settings.ao || settings.contact || settings.gi) && !remix::settings.on && !g_done;
+    if (!after_ao && g_opaque_end && ((list[index * 2 + 1] >> 24) & 0x1F) == kMainScene) grass_now();
     if (remix::settings.on) {
         const uintptr_t render = *reinterpret_cast<uintptr_t*>(kRenderInstance);
         if (render && remix::on_tag(at<void*>(render, kDevice), list, index, count)) return 1;
@@ -1522,6 +1546,7 @@ int __stdcall on_tag(const uint32_t* list, uint32_t index, uint32_t count) {
     ++g_diag.triggers;
     g_diag.last_key = key;
     draw_post();
+    grass_now();   // (when draw_post stopped early)
     return 0;
 }
 

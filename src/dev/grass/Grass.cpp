@@ -32,8 +32,6 @@
 #include <unordered_map>
 #include <vector>
 
-bool Grass::mod_enabled = false;
-
 namespace {
 
 constexpr uintptr_t kRenderInstance = 0x00E552D8;  // sRender::mpInstance
@@ -92,7 +90,7 @@ struct Tuning {
     float press_bend = 1.5f;      // rad at full press (the bend stops at 1.45: flattened)
     bool  cut = true;             // swords cut it (shorter blades, growing back) and throw cut grass (effects)
     float regrow = 10.0f;         // s: about how long cut grass takes to grow back
-    bool  depth = true;           // in the frame's depth texture: PostFX's AO / outlines and soft particles see it
+    bool  depth = true;           // in the frame's depth texture: PostFX's outlines and soft particles see it
     float depth_distance = 1500.0f;   // cm: blades this near go into the depth texture
 };
 Tuning g_tune;
@@ -395,7 +393,7 @@ void make_fx(void*) {   // FRAME_END
         q.swap(g_fx_queue);
     }
     const uintptr_t owner = player_info::player(0);
-    if (!owner || !Grass::mod_enabled) return;
+    if (!owner) return;
     for (FxRequest& r : q)
         devil4_sdk::effect_generator(r.path.data(), reinterpret_cast<void*>(owner), 0x14, 0xFFFFFFFF, 0xFFFFFFFF, true, r.pos, r.quat);
 }
@@ -574,7 +572,7 @@ std::vector<uint8_t> g_code_ps_depth;                                           
 std::string          g_error;                // guarded by g_code_mutex
 int                  g_code_generation = 0;  // guarded by g_code_mutex
 bool                 g_from_file = false;    // guarded by g_code_mutex
-std::atomic<bool>    g_want_compile{ true };
+std::atomic<bool>    g_want_compile{ false };   // (asked for by the first room with grass)
 std::atomic<bool>    g_compiling{ false };
 
 std::string read_source(bool& from_file) {
@@ -1124,7 +1122,8 @@ bool ensure_copy(IDirect3DDevice9* dev, const D3DSURFACE_DESC& d) {
 // scene renders with MSAA (8x on the user's setup) and the depth texture has none, which D3D9 won't bind together. So:
 // the depth texture copied first (StretchRect, same format), a depth buffer of our own (cleared to far) so the nearest
 // blade wins, and ps_grass_depth discards a blade pixel that the copied scene depth says is hidden. Clusters within
-// depth_distance (AO and the outlines fade out nearer than that). The caller's streams and vertex constants stay.
+// depth_distance (PostFX's AO is done by then: a dense lawn's own would turn it black). The caller's streams and vertex
+// constants stay.
 IDirect3DTexture9* g_depth_copy = nullptr;   // default pool: released on reset
 IDirect3DSurface9* g_depth_ds = nullptr;     // default pool: released on reset
 UINT               g_depth_w = 0, g_depth_h = 0;
@@ -1193,7 +1192,6 @@ void draw_depth(IDirect3DDevice9* dev, IDirect3DTexture9* depth, const std::vect
 }
 
 void draw(IDirect3DDevice9* dev) {
-    if (!Grass::mod_enabled) return;
     const auto t0 = std::chrono::steady_clock::now();
     take_pending(dev);
     if (g_vbs.empty() || g_clusters.empty()) { g_drawn_clusters = 0; g_drawn_blades = 0; return; }
@@ -1361,7 +1359,15 @@ void draw(IDirect3DDevice9* dev) {
 
 } // namespace
 
+namespace {
+bool g_off = false;         // test switch DMC4_GRASS=0
+bool g_has_grass = false;   // the room's file was read (game thread)
+} // namespace
+
 std::optional<std::string> Grass::on_initialize() {
+    const char* const off_switch = test_switch("DMC4_GRASS");
+    g_off = off_switch && std::atoi(off_switch) == 0;
+    if (g_off) return Mod::on_initialize();
     post_fx::add_opaque_callback(&draw);
     if (frame_hooks::install()) frame_hooks::add(frame_hooks::FRAME_END, &make_fx, nullptr, "Grass");
     else spdlog::warn("Grass: no FRAME_END hook: cut grass effects are off");
@@ -1369,8 +1375,7 @@ std::optional<std::string> Grass::on_initialize() {
 }
 
 void Grass::on_frame(fmilliseconds& dt) {
-    if (!mod_enabled) return;
-    if (g_want_compile && !g_compiling) start_compile();
+    if (g_off) return;
     sArea* area = devil4_sdk::get_sArea();
     aRoom* room = area ? area->aRoomPtr : nullptr;
     const int room_no = room ? room->room_no : -1;
@@ -1390,6 +1395,9 @@ void Grass::on_frame(fmilliseconds& dt) {
         }
         g_room = room_no;
         std::shared_ptr<GrassFile> f = room_no >= 0 ? load_file(room_no) : std::make_shared<GrassFile>();
+        g_has_grass = room_no >= 0 && f->error.empty();
+        static bool s_compile_asked = false;
+        if (g_has_grass && !s_compile_asked) s_compile_asked = g_want_compile = true;
         if (room_no >= 0) {
             if (f->error.empty())
                 spdlog::info("Grass: {}: {} blades in {} clusters", f->path, f->vcount / 8, f->clusters.size());
@@ -1409,6 +1417,8 @@ void Grass::on_frame(fmilliseconds& dt) {
         g_pending = f;
         g_shown = f;
     }
+    if (g_want_compile && !g_compiling) start_compile();
+    if (!g_has_grass) return;
     // the characters: the players first, then the enemies nearest player 1 (uActor mPos +0x30, the feet)
     float push[kMaxPush][4] = {};
     int count = 0;
@@ -1490,15 +1500,11 @@ void Grass::on_reset() {
     g_copy_w = g_copy_h = 0;
 }
 
-void Grass::on_gui_frame(int display) {
-    if (ImGui::Checkbox(_("Grass blades (test)"), &mod_enabled) && mod_enabled) {
-        g_room = -2;   // load the room's file again
-        g_want_compile = true;
+void Grass::on_gui_frame(int display) {   // tuning, with Dev tools on (GuiFunctions); not saved
+    if (g_off) {
+        ImGui::TextDisabled(_("Off for this run (DMC4_GRASS=0)"));
+        return;
     }
-    ImGui::SameLine();
-    help_marker(_("Blades of grass from grass files (nativePC\\grass\\st<room>.grs, SE's grass format), drawn over the "
-                  "ground, moved by the wind and pushed aside by the players. A test: see Vibed\\Grass\\README.md."));
-    if (!mod_enabled) return;
     ImGui::Indent(lineIndent);
     {
         std::lock_guard lock(g_file_mutex);
@@ -1534,10 +1540,10 @@ void Grass::on_gui_frame(int display) {
         ImGui::SliderFloat(_("Stands up again in"), &g_tune.press_recover, 0.1f, 3.0f, "%.2f s");
         ImGui::TextDisabled(_("Press map: %s, %d splats last frame"), g_press_on ? _("on") : _("off"), g_press_splats.load());
     }
-    ImGui::Checkbox(_("Seen by ambient occlusion and outlines"), &g_tune.depth);
+    ImGui::Checkbox(_("Seen by outlines and soft particles"), &g_tune.depth);
     ImGui::SameLine();
-    help_marker(_("Draws the near blades into the frame's depth too, so the post effects' ambient occlusion, contact "
-                  "shadows and ink outlines, and the game's soft particles, take the grass into account."));
+    help_marker(_("Draws the near blades into the frame's depth too, so ink outlines are drawn round them and smoke fades "
+                  "softly where it meets them. Ambient occlusion and contact shadows always leave the grass out."));
     if (g_tune.depth) {
         ImGui::SliderFloat(_("Up to"), &g_tune.depth_distance, 300.0f, 4000.0f, "%.0f cm");
         if (g_depth_state.load() < 0) ImGui::TextDisabled(_("Not drawn: couldn't make its targets"));
@@ -1564,18 +1570,9 @@ void Grass::on_gui_frame(int display) {
     ImGui::Unindent(lineIndent);
 }
 
-namespace { bool g_cfg_enabled = false; }
-
-void Grass::on_config_load(const utility::Config& cfg) {
-    const bool was = mod_enabled;
-    g_cfg_enabled = mod_enabled = cfg.get<bool>("grass").value_or(false);
-    // test runs: DMC4_GRASS=1 turns it on (0 off); the cfg keeps its value
-    if (const char* v = test_switch("DMC4_GRASS")) mod_enabled = std::atoi(v) != 0;
-    if (mod_enabled && !was) g_want_compile = true;   // (a loose shader file may have changed meanwhile)
+void Grass::on_config_load(const utility::Config&) {   // (no settings: an old cfg's `grass` key isn't read)
     // test runs write the tuning through the debug server (logged here, as PbrLite does: the same line from on_initialize didn't reach the server's log)
     static bool s_logged = false;
     if (!s_logged) spdlog::info("Grass: tuning at {} ({} bytes)", static_cast<void*>(&g_tune), sizeof g_tune);
     s_logged = true;
 }
-
-void Grass::on_config_save(utility::Config& cfg) { cfg.set<bool>("grass", test_switch("DMC4_GRASS") ? g_cfg_enabled : mod_enabled); }

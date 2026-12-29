@@ -14,6 +14,7 @@
 #include "imgui/imgui_internal.h"
 #ifndef PUBLIC_BUILD
 #include "dev/shader_file.hpp"
+#include "dev/debug_server/Server.hpp"
 #include "utility/LargeAddress.hpp"
 #include "dev/netplay/SessionSettings.hpp"
 #endif
@@ -865,8 +866,10 @@ namespace gui {
                 ImGui::SeparatorText(_("Motion blur"));
                 pmods->on_draw_ui<MotionBlur>(DISPLAY_SYSTEM_A);    // the game's own motion blur in gameplay
 
-                ImGui::SeparatorText(_("Grass"));
-                pmods->on_draw_ui<Grass>(DISPLAY_SYSTEM_A);         // grass blades from grass files (test)
+                if (debug_server::dev_tools()) {
+                    ImGui::SeparatorText(_("Grass"));
+                    pmods->on_draw_ui<Grass>(DISPLAY_SYSTEM_A);     // tuning, for tests: grass itself is always on
+                }
 
                 ImGui::SeparatorText(_("Tone mapping"));
                 pmods->on_draw_ui<PbrMaterials>(DISPLAY_SYSTEM_B); // the scene buffer's format (the game's HDR option)
