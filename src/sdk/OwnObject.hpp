@@ -64,6 +64,9 @@ int form(uintptr_t player);                     // the form shown, -1 = not an o
 bool has_form(uintptr_t player, int form);      // the character file has it (0 always)
 // The coat not drawn (SE's wings out: mDevilAirAttack), as long as it's set.
 void set_coat_hidden(uintptr_t player, bool hidden);
+// A sub-model his form doesn't draw now (0 head, 1 hair, 2 coat): the model itself doesn't say so, so whoever copies the
+// player's models has to ask (AfterImage). False for anyone else's.
+bool part_hidden(uintptr_t player, int part);
 // Every model's base map factor (uDevil4Model::setBaseMapFactor 0x9F7A80 on the body, head, hair and coat): an RGB
 // multiplier, 1 1 1 = as authored (SE's DT flash; a clone's tint). Held until set again; a form change keeps it.
 void set_tint(uintptr_t player, const float rgb[3]);

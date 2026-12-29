@@ -5,6 +5,7 @@
 #include "../sdk/InputCommand.hpp"
 #include "../sdk/LocalWorld.hpp"
 #include "../sdk/MtDTI.hpp"
+#include "../sdk/OwnObject.hpp"
 #include "../sdk/Players.hpp"
 #include "../sdk/PlayerTypes.hpp"
 #include "../sdk/RimGlow.hpp"
@@ -329,6 +330,10 @@ struct Clone : CustomUnit<Clone> {
         std::vector<uintptr_t> sources;
         for (int k = 0; k < kFixed; ++k) {
             auto* src = k == 0 ? body : (uDevil4Model*)(pl + kPartModels[k - 1]);
+            if (k > 0 && own_object::part_hidden(pl, k - 1)) {   // Vergil's human hair in his DT, his coat with the wings
+                take(k, nullptr, 0, want);
+                continue;
+            }
             sources.push_back((uintptr_t)src);
             // the replacement models are Dante's / Nero's: a class on an own object (Vergil, in Dante's role) keeps its own
             const uintptr_t rep = player_types::has_base_object(pl) ? replacement(character, k) : 0;
@@ -535,7 +540,8 @@ void tick(uintptr_t pl) {
         uint8_t ids[post_fx::streak::kMaxIds];
         int n = 0;
         std::vector<uintptr_t> models = { pl };
-        for (uintptr_t off : kPartModels) models.push_back(pl + off);
+        for (int part = 0; part < kParts; ++part)
+            if (!own_object::part_hidden(pl, part)) models.push_back(pl + kPartModels[part]);
         for (size_t o = 0; o < models.size() && models.size() < 32; ++o)
             for (uintptr_t a : model_extension::attachments_of(models[o]))
                 if (std::find(models.begin(), models.end(), a) == models.end()) models.push_back(a);

@@ -453,7 +453,7 @@ void __fastcall s_draw(uintptr_t pl, void*, uintptr_t ctx) {
     const uint8_t mode = view ? at<uint8_t>(view, 0x1FC) : 0xFF;
     const bool ok = forms_ok(pl);
     for (const uintptr_t off : {kHead, kHair, kCoat}) {
-        if (ok && ((off == kHair && forms(pl).hide_hair) || (off == kCoat && forms(pl).hide_coat))) continue;
+        if (ok && ((off == kHair && forms(pl).hide_hair) || (off == kCoat && forms(pl).hide_coat))) continue;   // part_hidden
         if (at<uint8_t>(pl + off, 6) & mode) call_vslot1(pl + off, 9, ctx);
     }
 }
@@ -1235,6 +1235,10 @@ bool has_form(uintptr_t pl, int form) {
 
 void set_coat_hidden(uintptr_t pl, bool hidden) {
     if (forms_ok(pl)) forms(pl).hide_coat = hidden ? 1 : 0;
+}
+
+bool part_hidden(uintptr_t pl, int part) {
+    return forms_ok(pl) && ((part == 1 && forms(pl).hide_hair) || (part == 2 && forms(pl).hide_coat));
 }
 
 void tint_of(uintptr_t pl, float rgb[3]) {
