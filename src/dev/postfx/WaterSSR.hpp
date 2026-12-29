@@ -9,6 +9,9 @@
 // screen-space trace where it finds the scene. They're found by the hash of the game's bytecode in any technique's pixel
 // shader records, compiled with each original's registers, and bound with what the trace reads by post_fx::ssr::on_bind.
 // Follows PostFX's reflections switch (with it off, or under RTX Remix, the game's shaders are back).
+// The fourth, XfInteractiveWater's surface, has nothing to do with reflections of ours: the game's shader applies the
+// unit's scale to ripples that are in world units already, which broke up a stretched unit's picture (NG3's Tokyo canal,
+// 110 m of water). On whatever the switch says; up to a scale of 2 it computes what the game's does.
 namespace water_ssr {
 
 struct Status {
@@ -23,7 +26,7 @@ struct Status {
 };
 
 void init();                // the pixel shader bind listener (once)
-void update(bool on);       // render thread, every frame
+void update(bool reflections, bool game_renderer);  // render thread, every frame; game_renderer false: under RTX Remix
 Status status();
 
 } // namespace water_ssr

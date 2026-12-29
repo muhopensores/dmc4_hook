@@ -1676,7 +1676,7 @@ void PostFX::on_frame(fmilliseconds& dt) {
     }
     cel::update();
     tex_filter::update();
-    water_ssr::update(settings.ssr && !remix::settings.on);
+    water_ssr::update(settings.ssr, !remix::settings.on);
     tags::enabled = true;   // object IDs are cheap (a lookup per depth-pass command): always on, for pick
     tags::update();
 }

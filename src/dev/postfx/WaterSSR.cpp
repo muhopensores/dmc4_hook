@@ -3,6 +3,7 @@
 #include "../../ModFramework.hpp"
 #include "../ps_bind.hpp"
 #include "../shader_file.hpp"
+#include "sdk/Devil4.hpp"
 #include <spdlog/spdlog.h>
 #include <d3d9.h>
 #include <algorithm>
@@ -33,10 +34,14 @@ constexpr char kCacheDir[] = "nativePC\\shader\\postfx\\cache_water";
 constexpr char kCacheTag[] = "water1 ps_3_0 O3";
 
 // The game's water surface pixel shaders, by the FNV-1a 32 hash of their bytecode (header to end token) and size:
-// XfWater.bfx ps 0 (0x11E4) and ps 1 (0x1CBC), XfFlowingWater.bfx (0xA74). WATER_KIND = the index.
+// XfWater.bfx ps 0 (0x11E4) and ps 1 (0x1CBC), XfFlowingWater.bfx (0xA74), XfInteractiveWater.bfx's surface (0x1A58; no
+// reflections of ours, a fix for stretched units: always on). WATER_KIND = the index.
 struct Known { uint32_t hash; uint32_t size; const char* name; };
 constexpr Known kKnown[] = { { 0xB21C2CECu, 2776, "XfWater plain" }, { 0xF2887B86u, 5164, "XfWater sea" },
-                             { 0x06CD1D07u, 2496, "XfFlowingWater" } };
+                             { 0x06CD1D07u, 2496, "XfFlowingWater" }, { 0x8EEE2A27u, 2204, "XfInteractiveWater" } };
+constexpr int  kInteractive = 3;
+constexpr char kInteractiveTech[] = "tXfInteractiveWaterGeometory";    // (the game's spelling)
+constexpr UINT kTimeRegister = 168;                 // water.inc gMirrorTime
 
 const char kEmbedded[] =
 #include "water.inc"
@@ -143,7 +148,11 @@ int                 g_retry = 0;                    // frames to the next search
 
 constexpr int                   kMaxOurs = 16;
 IDirect3DPixelShader9* volatile g_bind_ours[kMaxOurs] = {};
+volatile bool                   g_bind_interactive[kMaxOurs] = {};
 volatile int                    g_bind_count = 0;
+uintptr_t                       g_interactive_tech = 0;     // the technique last searched for its shader
+int                             g_interactive_wait = 0;
+uint32_t                        g_ticks = 0;                // game frames, stopped on pause
 
 std::mutex          g_mutex;
 std::vector<Result> g_results;
@@ -192,6 +201,19 @@ bool techs_current() {
     for (const auto& [slot, tech] : g_techs)
         if (at<uintptr_t>(shader, kTechniques + 4 * slot) != tech) return false;
     return true;
+}
+
+// uInteractiveWater's constructor loads its shader, so it comes with a room, after the others were found: its technique
+// (0: not loaded), by name
+uintptr_t interactive_tech() {
+    const uintptr_t shader = shader_instance();
+    if (!shader) return 0;
+    const uint32_t num = std::min(at<uint32_t>(shader, kTechniqueNum), 512u);
+    for (uint32_t i = 0; i < num; ++i) {
+        const char* name = at<const char*>(shader, kTechniqueDesc + 12 * i + 4);
+        if (name && std::strcmp(name, kInteractiveTech) == 0) return at<uintptr_t>(shader, kTechniques + 4 * i);
+    }
+    return 0;
 }
 
 // Every technique's pixel shader records, matched against the known water shaders' bytecode
@@ -363,7 +385,12 @@ void __stdcall on_bind(IDirect3DDevice9* device, IDirect3DPixelShader9* ps) {
     const int n = g_bind_count;
     for (int i = 0; i < n; ++i)
         if (g_bind_ours[i] == ps) {
-            post_fx::ssr::on_bind(device);
+            if (g_bind_interactive[i]) {
+                const float time[4] = { static_cast<float>(g_ticks % 216000u) / 60.0f, 0.0f, 0.0f, 0.0f };   // (an hour)
+                device->SetPixelShaderConstantF(kTimeRegister, time, 1);
+            } else {
+                post_fx::ssr::on_bind(device);
+            }
             return;
         }
 }
@@ -374,9 +401,19 @@ const bool g_source_listed = shader_file::add({ "Water reflections", kSourcePath
 
 void init() { ps_bind::add(&on_bind); }
 
-void update(bool on) {
+void update(bool reflections, bool game_renderer) {
+    if (!devil4_sdk::is_paused()) ++g_ticks;
     if (!g_targets.empty() && !techs_current()) forget();
-    if (!on) {
+    if (!g_compiling && g_interactive_wait-- <= 0) {
+        g_interactive_wait = 30;
+        const uintptr_t tech = interactive_tech();
+        if (tech && tech != g_interactive_tech) {   // new: search again (once per technique)
+            forget();
+            g_retry = 0;
+        }
+        g_interactive_tech = tech;
+    }
+    if (!game_renderer) {
         for (Target& t : g_targets) restore(t);
         g_bind_count = 0;
         return;
@@ -393,8 +430,13 @@ void update(bool on) {
     if (g_want_compile && !g_compiling && !g_targets.empty()) start_compile();
     int n = 0;
     for (Target& t : g_targets) {
+        const bool interactive = t.kind == kInteractive;
+        if (!reflections && !interactive) { restore(t); continue; }
         install(t);
-        if (t.ours && n < kMaxOurs) g_bind_ours[n++] = t.ours;
+        if (t.ours && n < kMaxOurs) {
+            g_bind_interactive[n] = interactive;
+            g_bind_ours[n++] = t.ours;
+        }
     }
     g_bind_count = n;
 }

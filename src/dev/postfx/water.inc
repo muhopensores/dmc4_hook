@@ -2,7 +2,8 @@ R"hlsl(// water.hlsl: dmc4_hook PostFX's reflections on water (Vibed\PostFX\READ
 // water surface pixel shaders, ported line by line from XfWater.bfx (ps 0, the plain surface; ps 1, the sea with
 // refraction, scattering and caustics) and XfFlowingWater.bfx, each with the reflection's cube lookup replaced by the
 // screen-space trace where it finds the scene. WATER_KIND picks the port (0 plain, 1 sea, 2 flowing); every parameter's
-// register comes from the replaced shader's constant table (REG_<name>). With WATER_SSR 0 each computes exactly what the
+// register comes from the replaced shader's constant table (REG_<name>). Kind 3 (XfInteractiveWater) isn't about
+// reflections: a fix for stretched units, on whatever the reflections switch says. With WATER_SSR 0 each computes exactly what the
 // game's shader does (checked with an interpreter over 1,000 random inputs each: scratch validate_water.py).
 #ifndef WATER_SSR
 #define WATER_SSR 1
@@ -410,6 +411,114 @@ float4 main(PS_IN i) : COLOR0 {
     fog = max(min(gXfFogColor.w, fog), 0.0);
     fog = gXfFogEnable > 0.0 ? fog : 0.0;
     return float4(lerp(col, gXfFogColor.rgb, fog) * 0.5 + gXfLDR2Offset, gXfFlowingWaterColor.w * i.col.a);
+}
+
+)hlsl" R"hlsl(#elif WATER_KIND == 3
+// water_mirror.hlsl: XfInteractiveWater.bfx's surface shader (tXfInteractiveWaterGeometory, 0x1A58): a flat square with its
+// own mirror and refraction pictures, both shifted by the normals of its 512 x 512 ripple map. The game's shader builds the
+// world normal and the mirror's shift from the unit's axes with their scale in them, although the ripple map's slopes are
+// in world units already: at mScale 1 (the game's own water) nothing, at 5.5 (NG3's Tokyo canal, 110 m) every tilt x 5.5
+// and the mirror's shift x 5.5 twice more, so the picture broke into hard patches along the map's 21 cm texels ("water has
+// squarish texture", the user 2026-12-28). A stretched unit (scale over 2, all of it from 3) gets unit axes, the map read
+// smoothly, and small moving waves the map can't hold. Up to scale 2: exactly the game's shader.
+float4 gXfViewProj[4]                 : register(REG_gXfViewProj);
+float3 gXfEyePos                      : register(REG_gXfEyePos);
+float  gXfLDR2Offset                  : register(REG_gXfLDR2Offset);
+float  gXfFogEnable                   : register(REG_gXfFogEnable);
+float4 gXfFogFactor                   : register(REG_gXfFogFactor);
+float4 gXfFogPlane                    : register(REG_gXfFogPlane);
+float4 gXfFogColor                    : register(REG_gXfFogColor);
+float4 gXfFresnelFactor               : register(REG_gXfFresnelFactor);
+float  XfInteractiveWaterReflectScale : register(REG_XfInteractiveWaterReflectScale);
+float  XfInteractiveWaterRefractScale : register(REG_XfInteractiveWaterRefractScale);
+float  XfInteractiveWaterBias         : register(REG_XfInteractiveWaterBias);
+sampler2D SamplerMaskMap         : register(REG_SamplerMaskMap);
+sampler2D SamplerNormalMapFilter : register(REG_SamplerNormalMapFilter);
+sampler2D SamplerReflectionMap   : register(REG_SamplerReflectionMap);
+sampler2D SamplerRefractionMap   : register(REG_SamplerRefractionMap);
+float4 gMirrorTime                    : register(c168);   // x seconds of game time (WaterSSR's bind hook)
+
+struct PS_IN {
+    float4 col  : COLOR0;      // x how much of the ripples show (0 at the square's rim)
+    float2 uv   : TEXCOORD0;
+    float3 wpos : TEXCOORD1;
+    float3 up   : TEXCOORD2;   // the unit's axes in the world, their lengths its scale
+    float3 ax   : TEXCOORD3;
+    float3 az   : TEXCOORD4;
+};
+
+#ifndef WATER_EXACT
+// The ripple map (512 x 512, linear filter) through a cubic B-spline, four bilinear taps: no creases along its texels
+float3 ripples_smooth(float2 uv) {
+    const float2 p = uv * 512.0 - 0.5;
+    const float2 f = frac(p), c = p - f;
+    const float2 g = 1.0 - f;
+    const float2 w0 = g * g * g / 6.0, w3 = f * f * f / 6.0;
+    const float2 w1 = 2.0 / 3.0 - f * f * (1.0 - 0.5 * f), w2 = 1.0 - w0 - w1 - w3;
+    const float2 s0 = w0 + w1, s1 = w2 + w3;
+    const float2 u0 = (c - 0.5 + w1 / s0) / 512.0, u1 = (c + 1.5 + w3 / s1) / 512.0;
+    return (tex2Dlod(SamplerNormalMapFilter, float4(u0.x, u0.y, 0, 0)).xyz * s0.x
+          + tex2Dlod(SamplerNormalMapFilter, float4(u1.x, u0.y, 0, 0)).xyz * s1.x) * s0.y
+         + (tex2Dlod(SamplerNormalMapFilter, float4(u0.x, u1.y, 0, 0)).xyz * s0.x
+          + tex2Dlod(SamplerNormalMapFilter, float4(u1.x, u1.y, 0, 0)).xyz * s1.x) * s1.y;
+}
+
+// One small wave's slope (world x, z): `k` its direction x 2 pi / length (1 / cm), at the speed water waves of that length
+// have; gone where it would be under two pixels long
+float2 wave(float2 p, float2 k, float slope, float pixel) {
+    const float n = length(k);
+    return k / n * (slope * saturate(1.5 - n * pixel) * cos(dot(k, p) - sqrt(981.0 * n) * gMirrorTime.x));
+}
+float2 small_waves(float2 p, float pixel) {
+    p += 9.0 * sin(p.yx * 0.021 + float2(0.0, 1.7)) + 5.0 * sin(p.yx * 0.047 + float2(2.1, 0.4));   // no straight crests
+    float2 s = wave(p, float2(-0.058, 0.021), 0.050, pixel);
+    s += wave(p, float2(-0.071, -0.043), 0.045, pixel);
+    s += wave(p, float2(-0.034, 0.102), 0.040, pixel);
+    s += wave(p, float2(-0.139, 0.037), 0.036, pixel);
+    s += wave(p, float2(0.061, 0.151), 0.032, pixel);
+    s += wave(p, float2(-0.167, -0.121), 0.028, pixel);
+    s += wave(p, float2(0.093, -0.243), 0.024, pixel);
+    return s;
+}
+#endif
+
+float2 screen(float3 p) {
+    const float4 v = float4(p, 1.0);
+    const float2 ndc = float2(dot(v, gXfViewProj[0]), dot(v, gXfViewProj[1])) / dot(v, gXfViewProj[3]);
+    const float2 s = ndc * XfInteractiveWaterBias * 0.5 + 0.5;
+    return float2(s.x, 1.0 - s.y);
+}
+
+float4 main(PS_IN i) : COLOR0 {
+    const float alpha = 1.0 - tex2D(SamplerMaskMap, i.uv).z;
+    float3 n = tex2D(SamplerNormalMapFilter, i.uv).xyz;
+    float3 ax = i.ax, az = i.az;
+#ifndef WATER_EXACT
+    const float lx = length(i.ax), lz = length(i.az);
+    const float stretched = saturate(max(lx, lz) - 2.0);
+    n = lerp(n, ripples_smooth(i.uv), stretched);
+    ax /= lerp(1.0, lx, stretched);
+    az /= lerp(1.0, lz, stretched);
+#endif
+    n = n * 2.0 - 1.0;
+    float3 N = n.z * i.up + n.x * ax + n.y * az;
+    N = normalize(N);
+#ifndef WATER_EXACT
+    const float2 fine = small_waves(i.wpos.xz, max(length(ddx(i.wpos)), length(ddy(i.wpos))));
+    N = normalize(N - float3(fine.x, 0.0, fine.y) * stretched);
+#endif
+    N = i.up + i.col.x * (N - i.up);
+    const float3 mirrored = i.wpos + (dot(N, az) * az + dot(N, ax) * ax) * XfInteractiveWaterReflectScale;
+    const float3 refl = tex2D(SamplerReflectionMap, screen(mirrored)).rgb * 2.0;
+    const float3 refr = tex2D(SamplerRefractionMap, screen(i.wpos - N * XfInteractiveWaterRefractScale)).rgb * 2.0;
+    const float3 view = i.wpos - gXfEyePos;
+    const float dist = length(view);
+    const float x = 1.0 - dot(N, view / dist), x2 = x * x;
+    const float3 col = lerp(refl, refr, saturate(x * (x2 * x2) * gXfFresnelFactor.x + gXfFresnelFactor.y));
+    float fog = max((dist - gXfFogFactor.x) * gXfFogFactor.z, dot(gXfFogPlane, float4(i.wpos, 1.0)) * gXfFogFactor.w);
+    fog = max(min(gXfFogColor.w, fog), 0.0);
+    fog = gXfFogEnable > 0.0 ? fog : 0.0;
+    return float4(lerp(col, gXfFogColor.rgb, fog) * 0.5 + gXfLDR2Offset, alpha);
 }
 #endif
 )hlsl"
