@@ -528,6 +528,18 @@ int wall_check(uintptr_t enemy, int on) {
     return was;
 }
 
+// what the stage stops of it (sub_513B60; uCollisionMgr::checkGround stands it on the lower end): a capsule from +0x140 to +0x150,
+// radius +0x160, from its position. uEmSample's setup gives every enemy 150 - 250 cm up with a radius of 150, a body 3 m
+// wide and 4 m tall: a human-sized enemy stayed 1.2 m off walls and couldn't pass under a bridge 3.3 m up (2026-12-29)
+constexpr uintptr_t kStageCapsule = 0x140, kStageCapsuleEnd = 0x150, kStageCapsuleRadius = 0x160;
+bool stage_body(uintptr_t enemy, float radius, float height) {
+    if (!registered_of(enemy) || !(radius >= 10.0f) || !(height >= radius * 2.0f)) return false;
+    at<MtVector3>(enemy, kCollisionMgr + kStageCapsule) = {0.0f, radius, 0.0f};
+    at<MtVector3>(enemy, kCollisionMgr + kStageCapsuleEnd) = {0.0f, height - radius, 0.0f};
+    at<float>(enemy, kCollisionMgr + kStageCapsuleRadius) = radius;
+    return true;
+}
+
 // mFall +0x3C: the stage step (sub_513B60) skips the ledge walls (.sbc special 0x10000000) while it's on. uEm010 / uEm012
 // set it in their blown states (damageBlown 0x5A8F8A) and clear it on landing; uEmSample never does
 constexpr uintptr_t kOverLedges = 0x3C;

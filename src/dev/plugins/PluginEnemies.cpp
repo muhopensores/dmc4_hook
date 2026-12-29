@@ -2,6 +2,7 @@
 #include "PluginHost.hpp"
 #include "../../../plugin_sdk/include/dmc4_plugin.h"
 #include "../../sdk/EnemyClasses.hpp"
+#include "../../sdk/NavGrid.hpp"
 #include <cstring>
 #include <deque>
 #include <string>
@@ -143,6 +144,13 @@ int __cdecl set_hit_points(void* enemy, float points) { return enemy_classes::se
 // version 65
 int __cdecl attack_turn(void* enemy, float frames) { return enemy_classes::attack_turn((uintptr_t)enemy, frames); }
 void __cdecl attack_turn_end(void* enemy) { enemy_classes::attack_turn_end((uintptr_t)enemy); }
+// version 68
+int __cdecl way_to(void* enemy, const float* target3, uint32_t abilities, float* out3) {
+    return nav_grid::way_to((uintptr_t)enemy, target3, abilities, out3);
+}
+int __cdecl stage_body(void* enemy, float radius, float height) {
+    return enemy_classes::stage_body((uintptr_t)enemy, radius, height) ? 1 : 0;
+}
 
 const dmc4_enemies_api g_enemies = {
     sizeof(dmc4_enemies_api),
@@ -173,6 +181,8 @@ const dmc4_enemies_api g_enemies = {
     set_hit_points,
     attack_turn,
     attack_turn_end,
+    way_to,
+    stage_body,
 };
 
 } // namespace

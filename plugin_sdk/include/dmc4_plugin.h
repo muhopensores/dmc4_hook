@@ -43,7 +43,7 @@ extern "C" {
 #endif
 
 #define DMC4_PLUGIN_ABI 1          /* breaking changes: a plugin built for another ABI isn't loaded */
-#define DMC4_PLUGIN_API_VERSION 67 /* additions: functions appended to dmc4_api (and to the tables it points to) */
+#define DMC4_PLUGIN_API_VERSION 68 /* additions: functions appended to dmc4_api (and to the tables it points to) */
 
 #define DMC4_PLUGIN_EXPORT DMC4_EXTERN_C __declspec(dllexport)
 #define DMC4_PLUGIN_ABI_EXPORT() DMC4_PLUGIN_EXPORT uint32_t dmc4_plugin_abi(void) { return DMC4_PLUGIN_ABI; }
@@ -1409,7 +1409,28 @@ typedef struct dmc4_enemies_api {
      * End the old one before taking another */
     int (*attack_turn)(void* enemy, float frames);
     void (*attack_turn_end)(void* enemy);
+    /* ---- version 68: finding the way ----
+     * the way over the room's floor from an enemy (any unit) to target3 (game cm; a player in the air: the floor under him).
+     * The hook finds the floor itself from the stage collision while the room runs, so it works in every room and needs no
+     * files (path_goal above only follows the room's .rut, where there is one). Ask every frame the enemy is under way: it
+     * also notices an enemy that gets nowhere, and finds it another way.
+     * abilities: DMC4_WAY_CAN_LEAP = it can leap 10 m up, any way down, and a few metres across.
+     * Returns DMC4_WAY_DIRECT = open floor all the way, go as you like; DMC4_WAY_WALK = head for out3 now (a corner on the
+     * way); DMC4_WAY_LEAP = leap to out3 from here (the stage's ledge walls: over_ledges); DMC4_WAY_NONE = nothing leads
+     * there; DMC4_WAY_UNKNOWN = not known (yet), the floor takes a second or two to find */
+    int (*way_to)(void* enemy, const float* target3, uint32_t abilities, float* out3);
+    /* the body the stage stops (walls, ledges, ceilings) of a class enemy: a capsule from its feet to `height` cm, `radius`
+     * cm thick. Without it a uEmSample is 3 m wide and 4 m tall for the stage. Call it from setup. 0 = refused (radius
+     * under 10, height under twice the radius, not a class enemy) */
+    int (*stage_body)(void* enemy, float radius, float height);
 } dmc4_enemies_api;
+
+#define DMC4_WAY_CAN_LEAP 1u
+#define DMC4_WAY_NONE (-1)
+#define DMC4_WAY_UNKNOWN 0
+#define DMC4_WAY_DIRECT 1
+#define DMC4_WAY_WALK 2
+#define DMC4_WAY_LEAP 3
 
 typedef struct dmc4_api {
     uint32_t abi;             /* DMC4_PLUGIN_ABI of the hook */

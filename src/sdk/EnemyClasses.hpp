@@ -75,6 +75,7 @@ bool path_goal(uintptr_t enemy, float* out3);
 // its uCollisionMgr's ground check (mCheckGroundEnable): on 0 / 1, -1 = unchanged; returns the old value, -1 = not ours
 int ground_check(uintptr_t enemy, int on);
 int wall_check(uintptr_t enemy, int on);   // mCheckWallEnable, the same way
+bool stage_body(uintptr_t enemy, float radius, float height);   // the capsule the stage stops, from its feet up
 int over_ledges(uintptr_t enemy, int on);  // mFall: the ledge walls don't stop it, the same way
 bool set_hit_points(uintptr_t enemy, float points);   // life and maximum; false: not ours, or dead
 // DMC4's attack turns (sEnemyCtrl's permits, Vibed\RE\think_mgr.md): one of its set's for `frames` (0 = only asks whether one is
