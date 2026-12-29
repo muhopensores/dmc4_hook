@@ -127,6 +127,14 @@ void compact(const uint8_t* v, const Cluster& c, uint8_t* o) {
     o[14] = static_cast<uint8_t>(clamp_round(f[4] * 255.0, 0, 255));                         // lightmap
     o[15] = static_cast<uint8_t>(clamp_round(f[10] * 255.0, 0, 255));                        // ao
 }
+// one height the grass grows at in a 1 m cell (a cell has several where grass lies under a roof, a bridge or a ledge)
+struct GrassLevel {
+    float low = 0.0f, high = 0.0f;   // the roots there (cm)
+    float height_sum = 0.0f;
+    uint32_t blades = 0;
+    float height() const { return height_sum / static_cast<float>(blades); }
+};
+using GrassCells = std::unordered_map<int64_t, std::vector<GrassLevel>>;
 struct GrassFile {
     int room = -1;
     std::string path, error;
@@ -135,7 +143,7 @@ struct GrassFile {
         std::vector<uint8_t> blades;     // count x kBladeStride; freed once uploaded
     };
     std::vector<Piece> pieces;
-    std::unordered_map<int64_t, uint16_t> cells;   // blades per 1 m cell (game x, z): where the grass is (cuts, effects)
+    GrassCells cells;                // per 1 m cell (game x, z): where the grass is (cuts, effects)
     uint32_t vcount = 0;
     float max_len = 0.0f;
     std::vector<Cluster> clusters;
@@ -267,7 +275,22 @@ int64_t cell_key(float x, float z) {
     return (static_cast<int64_t>(std::floor(x / 100.0f)) << 32) ^ static_cast<uint32_t>(static_cast<int32_t>(std::floor(z / 100.0f)));
 }
 
-// blades per 1 m cell, from the records' roots (decoded in their clusters' boxes)
+// roots this near in height are one level (cm)
+constexpr float kLevelGap = 60.0f;
+
+void add_root(std::vector<GrassLevel>& levels, float height) {
+    for (GrassLevel& level : levels) {
+        if (height < level.low - kLevelGap || height > level.high + kLevelGap) continue;
+        level.low = std::min(level.low, height);
+        level.high = std::max(level.high, height);
+        level.height_sum += height;
+        ++level.blades;
+        return;
+    }
+    levels.push_back({ height, height, height, 1 });
+}
+
+// the grass per 1 m cell, from the records' roots (decoded in their clusters' boxes)
 void build_cells(GrassFile* f) {
     for (const Cluster& c : f->clusters) {
         if (c.vcount == 0 || c.piece >= f->pieces.size()) continue;
@@ -276,9 +299,9 @@ void build_cells(GrassFile* f) {
             int16_t q[3];
             std::memcpy(q, rec + size_t(k) * kBladeStride, sizeof q);
             const float x = c.box[0] + (q[0] + 32768.0f) / 65535.0f * c.box[4];
+            const float y = c.box[1] + (q[1] + 32768.0f) / 65535.0f * c.box[5];
             const float z = c.box[2] + (q[2] + 32768.0f) / 65535.0f * c.box[6];
-            uint16_t& n = f->cells[cell_key(x, z)];
-            if (n < 65535) ++n;
+            add_root(f->cells[cell_key(x, z)], y);
         }
     }
 }
@@ -354,20 +377,35 @@ bool press_log() { static const bool on = test_switch("DMC4_GRASS_LOG") != nullp
 constexpr float kLandFall = 10.0f;            // cm a frame falling, then stopped = a landing
 constexpr int   kGustFrames = 12;
 
-// cutting: a sword shape whose lowest point is under kCutReach cm above the feet, over grass
+// cutting: a sword shape whose lowest point is under kCutReach cm above the grass's roots (not the attacker's feet:
+// a jump's or a roof's swing cut the grass below and threw its effect up there)
 constexpr float kCutReach = 80.0f;   // (the blades are drawn at 2x their file height: up to ~70 cm)
+constexpr float kCutMaxRadius = 120.0f;   // a wider shape doesn't reach further down (a big one on a roof)
+constexpr float kLevelBelow = 50.0f;      // cm: how far under a level's roots a point still belongs to it (slopes)
+constexpr float kLandNear = 50.0f;        // cm: feet this near the roots stand on that grass
+constexpr uint32_t kLevelBlades = 10;     // fewer in a cell are strays (a ledge over a lawn had 6; the lawn has hundreds)
 constexpr int   kCutFxFrames = 10;            // frames between one attacker's cut effects
 constexpr char  kFxCut[] = "effect\\efl\\grass\\grass_cut";
 constexpr char  kFxBurst[] = "effect\\efl\\grass\\grass_burst";
-std::unordered_map<int64_t, uint16_t> g_cells;   // the room's grass (game thread)
+GrassCells g_cells;                              // the room's grass (game thread)
 std::unordered_map<uintptr_t, uint32_t> g_cut_fx;   // attacker -> frame of its last cut effect
 bool g_fx_cut = false, g_fx_burst = false;       // the loose .efl files exist (looked at on a room change)
 std::string g_fx_override;                       // test switch DMC4_GRASS_FX=<efl path>: both spawn that instead
 uint32_t g_cut_count = 0, g_fx_count = 0;        // test log
 
-bool has_grass(float x, float z) {
-    const auto it = g_cells.find(cell_key(x, z));
-    return it != g_cells.end() && it->second >= 3;
+// the highest grass at or below a point (nullptr: none)
+const GrassLevel* grass_under(float x, float y, float z) {
+    const auto cell = g_cells.find(cell_key(x, z));
+    if (cell == g_cells.end()) return nullptr;
+    const GrassLevel* found = nullptr;
+    for (const GrassLevel& level : cell->second)
+        if (level.blades >= kLevelBlades && level.low <= y + kLevelBelow && (!found || level.low > found->low)) found = &level;
+    return found;
+}
+
+bool stands_on_grass(const float feet[3]) {
+    const GrassLevel* level = grass_under(feet[0], feet[1], feet[2]);
+    return level && feet[1] <= level->high + kLandNear;
 }
 
 // placed effects (owner player 1, so they outlive the attacker), turned yaw rad about up. Queued here and made at
@@ -453,20 +491,21 @@ void gather_press(const std::vector<std::pair<uintptr_t, bool>>& actors) {
                      0.35f, pos[1], dx, dz);
                 ++g_attack_splats;
                 // low enough to cut: the blades there lose up to 85 % of their height
-                if (g_tune.cut && p[1] - pos[1] - sg.radius < kCutReach && has_grass(p[0], p[2])) {
+                const GrassLevel* level = g_tune.cut ? grass_under(p[0], p[1], p[2]) : nullptr;
+                if (level && p[1] - std::min(sg.radius, kCutMaxRadius) - level->height() < kCutReach) {
                     Splat c{};
                     c.a[0] = c.b[0] = p[0];
                     c.a[1] = c.b[1] = p[2];
                     c.radius = std::max(30.0f, 1.6f * sg.radius);   // a swath that reads at gameplay distance
                     c.strength = std::min(0.9f, 0.5f + 0.02f * sg.speed);
                     c.radial = 1.0f;
-                    c.height = pos[1];
+                    c.height = level->height();
                     cuts.push_back(c);
                     ++g_cut_count;
                     if (!cut_here && ml > 0.5f) {
                         cut_here = true;
                         cut_at[0] = p[0];
-                        cut_at[1] = pos[1];
+                        cut_at[1] = level->height();
                         cut_at[2] = p[2];
                         cut_yaw = std::atan2(dx, dz);   // the effect's local +z along the swing
                     }
@@ -491,7 +530,7 @@ void gather_press(const std::vector<std::pair<uintptr_t, bool>>& actors) {
                 g_gusts.push_back({ pos[0], pos[2], pos[1], 0.6f * r, 2.5f * r, 0.6f * s, 0 });
                 if (press_log())
                     spdlog::info("Grass: landing at {:.0f} cm a frame: impact {:.0f} cm, strength {:.2f}", f.vy, r, s);
-                if (s >= 0.9f && has_grass(pos[0], pos[2])) {   // a hard landing tears the grass up
+                if (s >= 0.9f && stands_on_grass(pos)) {   // a hard landing tears the grass up
                     if (g_fx_burst) spawn_fx(kFxBurst, pos[0], pos[1], pos[2], 0.0f);
                     if (g_tune.cut) {
                         Splat c{};
