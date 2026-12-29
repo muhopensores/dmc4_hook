@@ -55,7 +55,7 @@ CollParam line_param(uint32_t filter) {
 
 // __usercall: the registers and the stack pointer are saved around the call, whoever cleans the arguments.
 bool find_intersection(CollParam* param, MtLineSegment* segment, bool both_sides, LineResult* out) {
-    bool hit = false;
+    uint8_t hit = 0;   // the game's al: a hit can be 4, which is no valid bool
     _asm {
         push ebx
         mov ebx, esp
@@ -73,7 +73,7 @@ bool find_intersection(CollParam* param, MtLineSegment* segment, bool both_sides
         mov esp, ebx
         pop ebx
     }
-    return hit;
+    return hit != 0;
 }
 
 MtVector3 tri_normal(const LineResult* hit) {
@@ -94,7 +94,7 @@ MtVector3 tri_normal(const LineResult* hit) {
 
 bool line_hits(const MtLineSegment& segment, uint32_t filter, uint32_t type_mask) {
     const MtLineSegment* segm = &segment;
-    bool hit = false;
+    uint8_t hit = 0;   // the game's al: a hit can be 4, which is no valid bool
     _asm {
         push ebx
         mov ebx, esp
@@ -110,7 +110,7 @@ bool line_hits(const MtLineSegment& segment, uint32_t filter, uint32_t type_mask
         mov esp, ebx
         pop ebx
     }
-    return hit;
+    return hit != 0;
 }
 
 int sphere_contact(const MtSphere& world, uint32_t filter, MtVector3* out_pos, float* out_plane, uint32_t type_mask) {
@@ -138,7 +138,7 @@ int sphere_contact(const MtSphere& world, uint32_t filter, MtVector3* out_pos, f
 
 bool sphere_overlap(CollParam* param, const MtSphere& world) {
     const MtSphere* sph = &world;
-    bool hit = false;
+    uint8_t hit = 0;   // the game's al: a hit can be 4, which is no valid bool
     _asm {
         push ebx
         mov ebx, esp
@@ -153,7 +153,7 @@ bool sphere_overlap(CollParam* param, const MtSphere& world) {
         mov esp, ebx
         pop ebx
     }
-    return hit;
+    return hit != 0;
 }
 
 int sphere_slide(CollParam* param, MtVector3* pos, const MtVector3& old, const MtSphere& offset) {
@@ -230,7 +230,7 @@ bool capsule_overlap(const MtCapsule& world, uint32_t filter, uint32_t type_mask
     const MtCapsule* cp = &world;
     CallbackStruct cbs = make_callbacks(kNarrowCapsule, kBoundsCapsule, kStoreCapsule, nullptr, filter);   // ctx: the function sets it
     CallbackStruct* cb = &cbs;
-    bool hit = false;
+    uint8_t hit = 0;   // the game's al: a hit can be 4, which is no valid bool
     _asm {
         push ebx
         mov ebx, esp
@@ -248,7 +248,7 @@ bool capsule_overlap(const MtCapsule& world, uint32_t filter, uint32_t type_mask
         mov esp, ebx
         pop ebx
     }
-    return hit;
+    return hit != 0;
 }
 
 bool capsule_push_out(MtCapsule* cap, const MtCapsule& ref, uint32_t filter, bool both_sides, uint32_t type_mask) {
