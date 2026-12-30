@@ -11,7 +11,10 @@
 //   state 4 by itself. So aGame's room_id / init_jump are set (AreaJump), the menu is put on a difficulty row at that
 //   step, and the mission start takes the jump: the room loads instead of the mission's first room. Done in the menu's
 //   own frame (a thunk on uMissionMenu::main, vtable 0xBDFD88 slot 17), while it's selecting.
-//   Checked: Mission Menu -> room 900 through Mission 20's mission-start screen (needs a press) and its first room.
+//   By itself the jump is only taken once the mission's first room has loaded (two loading screens; Checked: Mission Menu ->
+//   room 900 through Mission 20's first room). So the room is put in the mission's checkpoint, which its start enters
+//   (0x406270, 2026-12-30); Retry Mission and Mission Continue enter it too, and in a stage they come back to the stage.
+//   A stage's game over has no Mission Continue row.
 //   The mission-start screen is skipped (2026-11-21): aMissionTitle::move's step 2 (0x4077A2) goes straight to its
 //   "screen ended on Mission Start" path (0x4078C9) for a mission the menu started into a room (ArcadeMode ends the
 //   screen at once instead).

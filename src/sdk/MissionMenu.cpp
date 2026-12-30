@@ -1,7 +1,10 @@
 #include "MissionMenu.hpp"
 #include "Devil4.hpp"
+#include "DtiNodes.hpp"
 #include "Menus.hpp"
 #include "RoomClasses.hpp"
+#include "aGame.hpp"
+#include "sArea.hpp"
 #include "sMediator.hpp"
 #include "../mods/AreaJump.hpp"
 #include "../utility/FunctionHook.hpp"
@@ -9,6 +12,7 @@
 #include <windows.h>
 #include <atomic>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <memory>
 #include <mutex>
@@ -37,6 +41,16 @@ constexpr uintptr_t kTitleStart = 0x4078C9;         // step 3's "no screen" path
 constexpr int kRow = kRowMyHistory;
 constexpr int kNormalSprite = 7 + kRow, kLitSprite = 65 + kRow;   // its label images (normal / selected)
 constexpr int kInfoX = 638, kInfoY = 475;            // the description box (the font entries' position)
+// aMission's entry into its checkpoint room (0x406270, vtable +0x50, thiscall): the room class at mission +0x3C, the entry
+// position at +0x40. A mission's start, Retry Mission and Mission Continue all end here (the start's is its first room).
+// mov eax, [sArea::mpInstance] (5 bytes).
+constexpr uintptr_t kEnterSite = 0x406270;
+constexpr uint8_t kEnterBytes[5] = {0xA1, 0xC8, 0x52, 0xE5, 0x00};
+constexpr int kBloodyPalaceMission = 80;             // its rooms have names of their own (aBmRoom%03d)
+// the game over menu (vtable 0xBDA1F8): +0x40 the row, +0xC8 a byte a row (1 = can be picked), +0x1C its sprites. Rows: 0 Mission
+// Continue, 1 Retry Mission, 2, 3 Save / Load, 4 Quit; row n's sprites are 6 + n, 11 + n (picked) and 16 + n, its text n
+constexpr uintptr_t kGameOverMainSlot = 0xBDA1F8 + 6 * 4, kGameOverMain = 0x741070;
+
 constexpr int kPrio = 100;                           // sMessage::printf priority: over the menu's layers
 
 uintptr_t g_main_original = kMain, g_result_original = kResult, g_draw_original = kDraw;
@@ -47,6 +61,9 @@ std::unique_ptr<FunctionHook> g_hook_result;
 uintptr_t g_ret_title = kTitleSite + 5;
 uintptr_t g_title_start = kTitleStart;
 std::unique_ptr<FunctionHook> g_hook_title;
+std::unique_ptr<FunctionHook> g_hook_enter;
+uintptr_t g_enter_original = 0;
+uintptr_t g_game_over_original = kGameOverMain;
 volatile bool g_skip_start = false;                  // the menu went into a room: no mission-start screen
 int g_stage_room = -1, g_stage_mission = -1;         // start_room's, until the Mission Menu is back: Retry Mission goes there again
 std::atomic<int> g_room_request{-1};
@@ -243,6 +260,71 @@ int __stdcall skip_title() {
     return AreaJump::jump_to_room_id(g_stage_room) ? 1 : 0;
 }
 
+// the mission is about to enter its checkpoint room: with a jump waiting, that room at once (else the game loads the mission's
+// first room, and only then ours); without one, in a stage, the stage's room again (its checkpoint is still the mission's own)
+void __stdcall before_enter(uintptr_t mission) {
+    sArea* area = devil4_sdk::get_sArea();
+    const sMediator* mediator = devil4_sdk::get_sMediator();
+    if (!area || !area->aGamePtr || !mediator || mediator->missionID == kBloodyPalaceMission) return;
+    const bool jump = area->aGamePtr->init_jump != 0;
+    const bool stage = g_stage_room >= 0 && mediator->missionID == g_stage_mission;
+    if (!jump && !stage) return;
+    const int room = jump ? area->aGamePtr->room_id : g_stage_room;
+    char name[16];
+    std::snprintf(name, sizeof name, "aRoom%03d", room);
+    dti_nodes::Node* node = dti_nodes::find(name);
+    if (!node) return;                                // the jump runs as it did, from the first room
+    at<dti_nodes::Node*>(mission, 0x3C) = node;
+    if (stage) at<int>(mission, 0x40) = 0;
+    area->aGamePtr->init_jump = 0;
+    spdlog::info("MissionMenu: into room {} at once", room);
+}
+
+naked void detour_enter() {   // thiscall (ecx = the mission)
+    __asm {
+        pushad
+        push ecx
+        call before_enter
+        popad
+        jmp dword ptr [g_enter_original]
+    }
+}
+
+bool in_stage() {
+    const sMediator* mediator = devil4_sdk::get_sMediator();
+    return g_stage_room >= 0 && mediator && mediator->missionID == g_stage_mission;
+}
+
+// the game over menu's main, in a stage: no Mission Continue (a stage has no checkpoints; Retry Mission starts it over)
+void __stdcall before_game_over(uintptr_t menu) {
+    if (!in_stage()) return;
+    at<uint8_t>(menu, 0xC8) = 0;
+    if (at<int>(menu, 0x40) == 0) at<int>(menu, 0x40) = 1;
+}
+
+void __stdcall after_game_over(uintptr_t menu) {
+    if (!in_stage()) return;
+    for (uint32_t index : {6u, 11u, 16u}) if (sprMap* image = sprite(menu, index)) at<uint8_t>(reinterpret_cast<uintptr_t>(image), 4) = 0;
+    if (fontMap* text = font(menu, 0)) at<uint8_t>(reinterpret_cast<uintptr_t>(text), 4) = 0;
+}
+
+naked void game_over_thunk() {   // thiscall (ecx = the menu)
+    __asm {
+        pushad
+        push ecx
+        call before_game_over
+        popad
+        push ecx
+        call dword ptr [g_game_over_original]
+        pop ecx
+        pushad
+        push ecx
+        call after_game_over
+        popad
+        ret
+    }
+}
+
 naked void detour_title() {   // ebp = aMissionTitle; ebx, esi, edi, ebp pushed by move
     __asm {
         pushad
@@ -282,6 +364,19 @@ bool install() {
         if (!g_hook_title->create()) g_hook_title.reset();
     }
     if (!g_hook_title) spdlog::warn("MissionMenu: couldn't hook aMissionTitle (0x{:X}); rooms keep the mission-start screen", kTitleSite);
+    if (std::memcmp(reinterpret_cast<const void*>(kEnterSite), kEnterBytes, sizeof kEnterBytes) == 0) {
+        g_hook_enter = std::make_unique<FunctionHook>(kEnterSite, reinterpret_cast<uintptr_t>(&detour_enter));
+        if (g_hook_enter->create()) g_enter_original = g_hook_enter->get_original();
+        else g_hook_enter.reset();
+    }
+    if (!g_hook_enter) spdlog::warn("MissionMenu: couldn't hook aMission (0x{:X}); stages load after the mission's first room", kEnterSite);
+    auto* game_over = reinterpret_cast<uintptr_t*>(kGameOverMainSlot);
+    if (*game_over == kGameOverMain && VirtualProtect(game_over, sizeof *game_over, PAGE_READWRITE, &old)) {
+        *game_over = reinterpret_cast<uintptr_t>(&game_over_thunk);
+        VirtualProtect(game_over, sizeof *game_over, old, &old);
+    } else {
+        spdlog::warn("MissionMenu: the game over menu's main isn't the game's (0x{:X}); Mission Continue stays in stages", *game_over);
+    }
     g_installed = true;
     return true;
 }
