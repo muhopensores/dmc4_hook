@@ -1037,7 +1037,9 @@ float4 main(PSIn i) : COLOR0 {
 #endif
 #if LIGHTMAP == 5
     amb += to_lin(i.vcol * lms) * (1.0 + ao_bias * (tw - 1.0));
-    spec_occ = i.vcol.r;
+    // the stock shaders' reading: the vertex colour as occlusion. A material with its own cube (a negative strength, see the
+    // reflections) has the stage's baked light there instead, which says nothing about what the surface can see
+    spec_occ = knobs.w < 0.0 ? 1.0 : i.vcol.r;
 #elif LIGHTMAP == 1 || LIGHTMAP == 2
     const float4 lm = tex2D(XfSamplerLightMap, i.uv3);
     amb += to_lin(lm.rgb * lm.a * lms) * (1.0 + ao_bias * (tw - 1.0));
@@ -1121,9 +1123,19 @@ R"hlsl(
 #else
     const float ssr_noise = 0.5;
 #endif
-    // (not traced where the reflection is too faint to see: under 1 % of the light it reflects)
-    float4 ssr = max(envf.r, max(envf.g, envf.b)) * abs(knobs.w) * so > 0.01 ? ssr_trace(i.wpos, R, rough_aa, ssr_noise, ssr_ofs)
-                                                                             : float4(0, 0, 0, 0);
+    // (not traced where the reflection is too faint to see: under 1 % of the light it reflects. A whole stage with a cube of its
+    // own: under 8 %, the cube does for the rest. Tracing every wall was over half of the NG4 rooftops' frame)
+#if LIGHTMAP == 5
+    const float ssr_least = knobs.w < 0.0 ? 0.08 : 0.01;
+#else
+    const float ssr_least = 0.01;
+#endif
+    // (a real branch: `?:` works out both sides, and until 2026-12-30 every PBR pixel traced)
+    float4 ssr = 0;
+    const float ssr_share = max(envf.r, max(envf.g, envf.b)) * abs(knobs.w) * so * saturate((0.75 - rough_aa) / 0.3);  // (ssr_trace's own fade)
+    [branch] if (ssr_share > ssr_least) {
+        ssr = ssr_trace(i.wpos, R, rough_aa, ssr_noise, ssr_ofs);
+    }
 #if HAIR_ON
     if (s.hair > 0.5) ssr = 0;
 #endif
