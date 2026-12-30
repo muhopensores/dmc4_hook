@@ -17,9 +17,9 @@
 namespace grip_lockon {
 
 // a character (sdk/PlayerTypes) may lock onto and use grips; `snatch_action` = its action that counts as snatching one
-// (-1 none). Installs the hooks
-bool allow(int character, int snatch_action);
-bool allowed(uintptr_t player);         // that player's character was allowed
+// (-1 none). Installs the hooks. `when` (optional): asked for each player, false = he is as before
+bool allow(int character, int snatch_action, bool (*when)(uintptr_t player) = nullptr);
+bool allowed(uintptr_t player);         // that player's character was allowed (and `when` says yes)
 
 // a coded move of an allowed player's catches `grip` (a uStageSetSnatch), as Nero's arm does: the grip's grabMessage (its
 // effect and sound; one with a pad starts its scripted jump: the camera, no stage or object hits until the landing area,

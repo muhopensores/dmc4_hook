@@ -25,7 +25,8 @@ constexpr uintptr_t kSnatchStart = 0x88EF28;    // the grip's snatch state 1
 constexpr uintptr_t kSnatchNot = 0x88EF53;
 constexpr uintptr_t kAction = 0x14F0;
 
-std::map<int, int> g_characters;   // character -> its snatch action (-1 none)
+struct Allowed { int snatch_action; bool (*when)(uintptr_t); };   // -1 = no snatch action; when = nullptr: always
+std::map<int, Allowed> g_characters;
 // players snatching by a coded move (snatch()): the action and attack they were in, over as soon as either changes
 struct Snatcher { int action, attack; };
 std::map<uintptr_t, Snatcher> g_snatchers;
@@ -48,7 +49,7 @@ extern "C" int __cdecl player_snatching(uintptr_t player) {
     const int attack = *reinterpret_cast<const int*>(player + kAttack);
     const auto character = g_characters.find(player_types::of(player));
     if (character == g_characters.end()) return action == 12 && attack == 3 ? 1 : 0;
-    if (character->second >= 0 && action == character->second) return 1;
+    if (character->second.snatch_action >= 0 && action == character->second.snatch_action) return 1;
     const auto snatcher = g_snatchers.find(player);
     if (snatcher == g_snatchers.end()) return 0;
     if (snatcher->second.action == action && snatcher->second.attack == attack) return 1;
@@ -208,9 +209,9 @@ bool install() {
 
 } // namespace
 
-bool allow(int character, int snatch_action) {
+bool allow(int character, int snatch_action, bool (*when)(uintptr_t player)) {
     if (character < 0) return false;
-    g_characters[character] = snatch_action;
+    g_characters[character] = {snatch_action, when};
     return install();
 }
 
@@ -230,7 +231,8 @@ bool snatch(uintptr_t player, uintptr_t grip) {
 
 bool allowed(uintptr_t player) {
     if (!player || g_characters.empty()) return false;
-    return g_characters.count(player_types::of(player)) != 0;
+    const auto character = g_characters.find(player_types::of(player));
+    return character != g_characters.end() && (!character->second.when || character->second.when(player));
 }
 
 } // namespace grip_lockon

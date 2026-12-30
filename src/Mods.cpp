@@ -74,6 +74,7 @@ Mods::Mods() {
     ADD_MOD(InfTrickRange);
     ADD_MOD(LiveMoveTableSwaps);
     ADD_MOD(TrickDown);
+    ADD_MOD(GrimTrick);
     ADD_MOD(HpInOrbsDisplay);
     ADD_MOD(InfDT);
     ADD_MOD(BerialDaze);

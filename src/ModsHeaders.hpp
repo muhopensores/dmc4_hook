@@ -42,6 +42,7 @@
 #include "mods/LiveMoveTableSwaps.hpp"
 #include "mods/TrackingFullHouse.hpp"
 #include "mods/TrickDown.hpp"
+#include "mods/GrimTrick.hpp"
 #include "mods/WorkRate.hpp"
 #include "mods/BerialDaze.hpp"
 #include "mods/BpPortal.hpp"

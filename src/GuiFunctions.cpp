@@ -529,6 +529,8 @@ namespace gui {
                         pmods->on_draw_ui<WitchTime>(DISPLAY_DANTE_A);
 
                         pmods->on_draw_ui<BackForwardQuickDrive>(DISPLAY_DANTE_A);
+                        ImGui::SameLine(sameLineWidth);
+                        pmods->on_draw_ui<GrimTrick>(DISPLAY_DANTE_A);
 
                         pmods->on_draw_ui<DanteJdc>(DISPLAY_DANTE_A); // keep on the last line, it has a download button
                         ImGui::SameLine(sameLineWidth);

@@ -230,6 +230,8 @@ set(MODS_SRC
   mods/LiveMoveTableSwaps.hpp
   mods/TrickDown.cpp
   mods/TrickDown.hpp
+  mods/GrimTrick.cpp
+  mods/GrimTrick.hpp
   mods/HpInOrbsDisplay.cpp
   mods/HpInOrbsDisplay.hpp
   mods/InfDT.cpp

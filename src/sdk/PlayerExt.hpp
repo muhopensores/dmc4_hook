@@ -91,7 +91,17 @@ struct DanteExt {
     int32_t jdc_hits_left = 5;     // +0x14 the cut's hits still to land
     float jdc_offset = 0.0f;       // +0x18 the shell timer the next hit waits for
 
-    uint8_t reserved[0x100 - 0x1C] = {};
+    // GrimTrick: his Air Trick to a Grim Grip (no asm reads these)
+    uint8_t grim_on = 0;           // +0x1C this Air Trick's target is a grip
+    uint8_t pad_1d[3] = {};
+    uintptr_t grim_grip = 0;       // +0x20 the uStageSetSnatch
+    float grim_point[3] = {};      // +0x24 its lock-on point
+    float grim_velocity[3] = {};   // +0x30 the flight, cm a tick
+    float grim_time = 0.0f;        // +0x3C ticks flown
+    float grim_held = 0.0f;        // +0x40 ticks something has been in his way
+    float grim_last[3] = {};       // +0x44 his place last tick
+
+    uint8_t reserved[0x100 - 0x50] = {};
 };
 static_assert(sizeof(DanteExt) == 0x100, "DanteExt: take new fields out of reserved, keep the size");
 constexpr uintptr_t kJdcFlag = 0x00, kJdcReady = 0x01, kJdcPos = 0x04, kJdcHitsLeft = 0x14, kJdcOffset = 0x18;
