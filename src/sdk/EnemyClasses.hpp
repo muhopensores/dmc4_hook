@@ -101,6 +101,9 @@ struct Hit {
     float knock_direction[3];   // uActor::mDamageVec +0x12F0 as the message came
 };
 bool last_hit(uintptr_t enemy, Hit& out);
+// where that hit landed, how far the attacking shape came to it there in the last tick, and the struck joint's number (-1 = none)
+bool last_hit_point(uintptr_t enemy, float* point3, float* swing3, int* joint);
+bool body_spray(uintptr_t enemy, bool on);        // the Scarecrow's straw on every hit (uEmSample's damage effects)
 int action_status(uintptr_t enemy);               // +0xEA8
 void set_action_status(uintptr_t enemy, int status);
 

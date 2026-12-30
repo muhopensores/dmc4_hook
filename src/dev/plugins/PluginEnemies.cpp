@@ -151,6 +151,11 @@ int __cdecl way_to(void* enemy, const float* target3, uint32_t abilities, float*
 int __cdecl stage_body(void* enemy, float radius, float height) {
     return enemy_classes::stage_body((uintptr_t)enemy, radius, height) ? 1 : 0;
 }
+// version 69
+int __cdecl last_hit_point(void* enemy, float* point3, float* swing3, int* joint) {
+    return enemy_classes::last_hit_point((uintptr_t)enemy, point3, swing3, joint) ? 1 : 0;
+}
+int __cdecl body_spray(void* enemy, int on) { return enemy_classes::body_spray((uintptr_t)enemy, on != 0) ? 1 : 0; }
 
 const dmc4_enemies_api g_enemies = {
     sizeof(dmc4_enemies_api),
@@ -183,6 +188,8 @@ const dmc4_enemies_api g_enemies = {
     attack_turn_end,
     way_to,
     stage_body,
+    last_hit_point,
+    body_spray,
 };
 
 } // namespace

@@ -1,4 +1,6 @@
 #include "EnemyClasses.hpp"
+#include "BladePath.hpp"
+#include "../dev/decals/Decals.hpp"
 #include "Devil4.hpp"
 #include "DtiNodes.hpp"
 #include "sMediator.hpp"
@@ -138,14 +140,19 @@ struct AttackCopy {
     int kind;          // 0 hit, 1 interrupt, 2 blown, 3 the Snatch reached it, 4 a Buster's grab reached it (no damage)
     uint32_t serial;   // counts its hits
     float knock[3];    // the victim's mDamageVec as the message came
+    float point[3], swing[3];   // last_hit_point
+    int joint;
 };
 std::unordered_map<uintptr_t, AttackCopy> g_attacks;
 // uActor::mDamageVec: the knock direction uActor::calcDamageVec 0x4A9BD0 works out before the damage messages (by the
 // attack's blown angle type: 0 from the attacker's position to the victim, 1 the attacker's facing), unit length
 constexpr uintptr_t kDamageVec = 0x12F0;
+// where a group was struck (world; uDamage reads it, and uEnemy::damageMessage 0x7334C0 copies it onto the enemy, but only after
+// these messages) and the shape struck: +0x4 its .col entry, +0x4 there the joint's number
+constexpr uintptr_t kGroupContact = 0x30, kGroupStruck = 0x40;
 
 // a contact message: the hit remembered for last_hit (the attacker's group comes first)
-void __cdecl record_hit(uintptr_t enemy, uintptr_t attacker_group, int kind) {
+void __cdecl record_hit(uintptr_t enemy, uintptr_t attacker_group, uintptr_t own_group, int kind) {
     if (!registered_of(enemy) || !attacker_group) return;
     AttackCopy& copy = g_attacks[enemy];
     std::memcpy(copy.status, reinterpret_cast<const void*>(attacker_group + kGroupAttackStatus), kAttackStatusSize);
@@ -153,17 +160,25 @@ void __cdecl record_hit(uintptr_t enemy, uintptr_t attacker_group, int kind) {
     copy.attacker = owner ? at<uintptr_t>(owner, kOwnerActor) : 0;
     copy.kind = kind;
     ++copy.serial;
-    for (int axis = 0; axis < 3; ++axis) copy.knock[axis] = at<float>(enemy, kDamageVec + 4 * axis);
+    for (int axis = 0; axis < 3; ++axis) {
+        copy.knock[axis] = at<float>(enemy, kDamageVec + 4 * axis);
+        copy.point[axis] = own_group ? at<float>(own_group, kGroupContact + 4 * axis) : 0.0f;
+    }
+    const uintptr_t struck = own_group ? at<uintptr_t>(own_group, kGroupStruck) : 0;
+    const uintptr_t entry = struck ? at<uintptr_t>(struck, 4) : 0;
+    copy.joint = entry ? at<int32_t>(entry, 4) : -1;
+    blade_path::through(attacker_group, copy.point, copy.swing);
 }
 // the three messages: the hit recorded, then uEmSample's own with every register as it came
 __declspec(naked) void s_hit_message() {
     __asm {
         pushad
         push 0
-        push dword ptr [esp + 0x28]
+        push dword ptr [esp + 0x2C]             // its own group
+        push dword ptr [esp + 0x2C]             // the attacker's
         push ecx
         call record_hit
-        add esp, 12
+        add esp, 16
         popad
         jmp dword ptr [g_sample + 4 * 48]
     }
@@ -172,10 +187,11 @@ __declspec(naked) void s_interrupt_message() {
     __asm {
         pushad
         push 1
-        push dword ptr [esp + 0x28]
+        push dword ptr [esp + 0x2C]             // its own group
+        push dword ptr [esp + 0x2C]             // the attacker's
         push ecx
         call record_hit
-        add esp, 12
+        add esp, 16
         popad
         jmp dword ptr [g_sample + 4 * 49]
     }
@@ -184,10 +200,11 @@ __declspec(naked) void s_blown_message() {
     __asm {
         pushad
         push 2
-        push dword ptr [esp + 0x28]
+        push dword ptr [esp + 0x2C]             // its own group
+        push dword ptr [esp + 0x2C]             // the attacker's
         push ecx
         call record_hit
-        add esp, 12
+        add esp, 16
         popad
         jmp dword ptr [g_sample + 4 * 50]
     }
@@ -203,10 +220,11 @@ __declspec(naked) void s_snatch_message() {
     __asm {
         pushad
         push 3
-        push dword ptr [esp + 0x2C]
+        push dword ptr [esp + 0x30]
+        push dword ptr [esp + 0x30]
         push ecx
         call record_hit
-        add esp, 12
+        add esp, 16
         popad
         jmp dword ptr [g_sample + 4 * 88]
     }
@@ -215,10 +233,11 @@ __declspec(naked) void s_buster_message() {
     __asm {
         pushad
         push 4
-        push dword ptr [esp + 0x2C]
+        push dword ptr [esp + 0x30]
+        push dword ptr [esp + 0x30]
         push ecx
         call record_hit
-        add esp, 12
+        add esp, 16
         popad
         jmp dword ptr [g_sample + 4 * 87]
     }
@@ -235,6 +254,7 @@ void __fastcall s_attack_message(uintptr_t enemy, void*, uintptr_t attacker_grou
             enemy, nullptr, attacker_group, own_group);
 }
 void* __fastcall s_destructor(uintptr_t enemy, void*, int flags) {
+    decals::forget_model(enemy);
     const Registered* entry = registered_of(enemy);
     g_attacks.erase(enemy);
     if (entry && entry->cls.destroy) entry->cls.destroy(enemy, reinterpret_cast<void*>(enemy + kSampleSize), entry->cls.user);
@@ -283,6 +303,7 @@ bool install() {
     static int state = 0;
     if (state) return state > 0;
     state = -1;
+    blade_path::install();
     std::memcpy(g_sample, reinterpret_cast<const void*>(kSampleVtable), sizeof g_sample);
     if (!resource_hooks::install() || !resource_hooks::add_before(&redirect_paths)) {
         spdlog::error("EnemyClasses: no resource hook: enemy classes' files can't be redirected");
@@ -668,6 +689,31 @@ bool last_hit(uintptr_t enemy, Hit& out) {
     out.kind = landed->second.kind;
     out.serial = landed->second.serial;
     for (int axis = 0; axis < 3; ++axis) out.knock_direction[axis] = landed->second.knock[axis];
+    return true;
+}
+
+bool last_hit_point(uintptr_t enemy, float* point3, float* swing3, int* joint) {
+    const auto landed = registered_of(enemy) ? g_attacks.find(enemy) : g_attacks.end();
+    if (landed == g_attacks.end()) return false;
+    if (point3) std::copy(landed->second.point, landed->second.point + 3, point3);
+    if (swing3) std::copy(landed->second.swing, landed->second.swing + 3, swing3);
+    if (joint) *joint = landed->second.joint;
+    return true;
+}
+
+// uEnemy::mpEmDamageEffect +0x1418: what a hit plays (cUtil::setDamageEffect 0x460430), 14 pairs of effect list and number, 0xFFFF
+// none. uEmSample's own (0xC791B0): (0, 0) the flash, (0, 1) the line of the cut, (5, 2) and (5, 3) the Scarecrow's straw
+bool body_spray(uintptr_t enemy, bool on) {
+    constexpr uintptr_t kDamageEffects = 0x1418, kSampleEffects = 0xC791B0;
+    constexpr int kPairs = 14, kStraw = 2, kStrawPairs = 2;
+    if (!registered_of(enemy)) return false;
+    static uint32_t clean[kPairs * 2];
+    static const bool made = [] {
+        std::memcpy(clean, reinterpret_cast<const void*>(kSampleEffects), sizeof clean);
+        std::fill(clean + kStraw * 2, clean + (kStraw + kStrawPairs) * 2, 0xFFFFu);
+        return true;
+    }();
+    at<uintptr_t>(enemy, kDamageEffects) = on || !made ? kSampleEffects : reinterpret_cast<uintptr_t>(clean);
     return true;
 }
 

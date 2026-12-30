@@ -37,6 +37,12 @@ void on_dispatch_start();                      // render thread, the first tag o
 // the unit an ID belongs to, and a unit's ID (0 = none); any thread
 uintptr_t unit_of(uint8_t id);
 uint8_t id_of(uintptr_t unit);
+// Which draw of a model is on the screen: every uModel::draw has a number (rising), told to `fn` on the thread that builds it
+// (the model's pose is that draw's then); replayed = the number of the draw this frame's depth pass showed last for an ID
+// (render thread). What hangs on a model takes the pose of that number: the game is a tick ahead of the picture
+using DrawnFn = void (*)(uintptr_t unit, uint32_t number);
+void on_drawn(DrawnFn fn);                     // one listener (Decals)
+uint32_t replayed(uint8_t id);
 // the unit drew (lit) within the last few frames: alive, for models that aren't on a move line (a player's coat, weapons)
 bool drawn_lately(uintptr_t unit);
 

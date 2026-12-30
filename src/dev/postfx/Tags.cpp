@@ -51,6 +51,8 @@ constexpr uint32_t kScan = 2048;           // the latest entries looked at (a fr
 Entry g_ring[kRing];
 std::atomic<uint32_t> g_head{ 0 };         // entries written so far (the next slot = g_head % kRing)
 std::mutex g_push;                         // draws may come from several threads
+std::atomic<DrawnFn> g_drawn{ nullptr };
+uint32_t g_replayed[256] = {};             // render thread: by ID, the ring's number of the draw replayed last
 
 struct Slot {
     uintptr_t unit = 0;
@@ -97,13 +99,17 @@ void __fastcall draw_detour(void* self, void* edx, void* trans) {
     if (!t) return;
     const uintptr_t after = at<uintptr_t>(t, kTransAlloc);
     if (after >= before) return;   // nothing drawn
-    std::lock_guard lock(g_push);
-    ++g_draws;
     const uintptr_t unit = reinterpret_cast<uintptr_t>(self);
-    const uint8_t id = id_for(unit);
-    const uint32_t h = g_head.load(std::memory_order_relaxed);
-    g_ring[h % kRing] = { after, before, unit, id };
-    g_head.store(h + 1, std::memory_order_release);
+    uint32_t number;
+    {
+        std::lock_guard lock(g_push);
+        ++g_draws;
+        const uint8_t id = id_for(unit);
+        number = g_head.load(std::memory_order_relaxed);
+        g_ring[number % kRing] = { after, before, unit, id };
+        g_head.store(number + 1, std::memory_order_release);
+    }
+    if (const DrawnFn drawn = g_drawn.load(std::memory_order_acquire)) drawn(unit, number);
 }
 
 // ---- render thread ----
@@ -117,7 +123,10 @@ uint8_t find(uintptr_t cmd) {
     // buffers are reused) with other models, so "the smallest range" picked wrong ones. uModel::draw doesn't nest.
     for (uint32_t k = 1; k <= n; ++k) {
         const Entry& e = g_ring[(h - k) % kRing];
-        if (cmd >= e.lo && cmd < e.hi) return e.id;
+        if (cmd >= e.lo && cmd < e.hi) {
+            g_replayed[e.id] = h - k;
+            return e.id;
+        }
     }
     return 0;
 }
@@ -310,6 +319,9 @@ void on_other_tag(void* device) {
     static_cast<IDirect3DDevice9*>(device)->SetPixelShaderConstantF(kTagRegister, v, 1);
     g_set = 0;
 }
+
+void on_drawn(DrawnFn fn) { g_drawn.store(fn, std::memory_order_release); }
+uint32_t replayed(uint8_t id) { return g_replayed[id]; }
 
 uintptr_t unit_of(uint8_t id) {
     std::lock_guard lock(g_push);

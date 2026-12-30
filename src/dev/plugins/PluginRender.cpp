@@ -2,6 +2,7 @@
 #include "PluginHost.hpp"
 #include "../../../plugin_sdk/include/dmc4_plugin.h"
 #include "../postfx/PostFX.hpp"
+#include "../decals/Decals.hpp"
 #include "../../ModFramework.hpp"
 #include "../../sdk/Cam.hpp"
 #include <d3d9.h>
@@ -154,9 +155,30 @@ int __cdecl api_camera(float view[16], float proj[16]) {
     return 1;
 }
 
+int __cdecl api_decal_add(dmc4_plugin* self, const dmc4_decal* in) {
+    if (!self || !in || in->size < sizeof(dmc4_decal) || !in->texture) return 0;
+    decals::Decal decal;
+    decal.texture = in->texture;
+    std::copy(in->uv, in->uv + 4, decal.uv);
+    std::copy(in->pos, in->pos + 3, decal.pos);
+    std::copy(in->normal, in->normal + 3, decal.normal);
+    std::copy(in->along, in->along + 3, decal.along);
+    std::copy(in->half, in->half + 2, decal.half);
+    std::copy(in->colour, in->colour + 3, decal.colour);
+    decal.depth = in->depth > 1.0f ? in->depth : 25.0f;
+    decal.opacity = in->opacity;
+    decal.grow = in->grow;
+    decal.start_size = in->start_size;
+    decal.life = in->life;
+    decal.fade = in->fade;
+    decal.model = reinterpret_cast<uintptr_t>(in->model);
+    decal.joint = in->joint;
+    return decals::add(decal);
+}
+
 const dmc4_render_api g_render = {
     api_device, api_on_device, api_on_reset, api_on_opaque, api_on_present, api_remove,
-    api_depth_texture, api_view_proj, api_camera,
+    api_depth_texture, api_view_proj, api_camera, api_decal_add,
 };
 
 } // namespace
@@ -174,6 +196,7 @@ void render_present(IDirect3DDevice9* dev) {
 }
 
 void render_reset() {
+    decals::on_reset();
     if (IDirect3DDevice9* dev = current_device()) run(kReset, dev);
     std::lock_guard<std::mutex> lock(g_mutex);
     g_vp_valid = false;

@@ -496,6 +496,8 @@ set(DEV_SRC
   dev/lights/LightSwitches.cpp
   dev/water/WaterWakes.hpp
   dev/water/WaterWakes.cpp
+  dev/decals/Decals.hpp
+  dev/decals/Decals.cpp
   dev/grass/Grass.hpp
   dev/grass/Grass.cpp
   dev/renderer/RendererSwitch.hpp
@@ -690,6 +692,8 @@ set(SDK_SRC
     sdk/MissionMenu.cpp
     sdk/NavGrid.hpp
     sdk/NavGrid.cpp
+    sdk/BladePath.hpp
+    sdk/BladePath.cpp
     sdk/EnemyWay.hpp
     sdk/EnemyWay.cpp
     sdk/StageSelect.hpp

@@ -43,7 +43,7 @@ extern "C" {
 #endif
 
 #define DMC4_PLUGIN_ABI 1          /* breaking changes: a plugin built for another ABI isn't loaded */
-#define DMC4_PLUGIN_API_VERSION 68 /* additions: functions appended to dmc4_api (and to the tables it points to) */
+#define DMC4_PLUGIN_API_VERSION 69 /* additions: functions appended to dmc4_api (and to the tables it points to) */
 
 #define DMC4_PLUGIN_EXPORT DMC4_EXTERN_C __declspec(dllexport)
 #define DMC4_PLUGIN_ABI_EXPORT() DMC4_PLUGIN_EXPORT uint32_t dmc4_plugin_abi(void) { return DMC4_PLUGIN_ABI; }
@@ -829,6 +829,27 @@ typedef struct dmc4_rooms_api {
  *   - on_present: the frame is complete, before dmc4_hook's menu and Present. */
 typedef void (*dmc4_render_callback)(void* user, void* device);
 
+/* a mark on the drawn floor or a wall (version 69; render->decal_add): blood, a scorch, a bullet hole. The hook draws it onto the
+ * finished solid scene (its surface multiplied by the colour where the picture's alpha is whole), so it keeps the scene's
+ * light and shadow and follows whatever is drawn there, steps included; characters stay clean. Game cm, frames at 60 */
+typedef struct dmc4_decal {
+    uint32_t size;             /* sizeof(dmc4_decal) */
+    const char* texture;       /* a .tex by its game path, no extension; its alpha is the shape */
+    float uv[4];               /* the part of it: u0 v0 u1 v1 */
+    float pos[3], normal[3];   /* where, and out of the surface */
+    float along[3];            /* the picture's top points this way (made square to the normal) */
+    float half[2];             /* half its width and height */
+    float depth;               /* how far it reaches before and behind the surface (25) */
+    float colour[3];           /* the surface is multiplied by this (0 to 2) */
+    float opacity;
+    float grow, start_size;    /* frames it spreads over, from this share of its size (0 = whole at once) */
+    float life, fade;          /* frames it stays, the last `fade` of them fading out */
+    /* NULL = on the stage. A model (an enemy, a player): the mark lies on it alone and follows the joint of that number, with
+     * pos / normal / along given in the world as it stands now. 14 a model at most; they go with it */
+    void* model;
+    int joint;
+} dmc4_decal;
+
 typedef struct dmc4_render_api {
     /* the IDirect3DDevice9*, NULL before the window exists */
     void* (*device)(void);
@@ -850,6 +871,10 @@ typedef struct dmc4_render_api {
     /* the main view's camera as sCamera holds it (view and projection, D3D row-vector matrices, 16 floats each; the
      * next frame's while the drawing thread draws this one). 1 = filled. */
     int (*camera)(float view[16], float proj[16]);
+    /* ---- version 69 ---- */
+    /* leaves a mark (above). Game thread. > 0 = its number, 0 = no such texture. 160 at most, the oldest go first, and
+     * all go with the room */
+    int (*decal_add)(dmc4_plugin* self, const dmc4_decal* decal);
 } dmc4_render_api;
 
 /* ---- the hook's mods (api->mods, version 5): read their settings, hold one for a while ----
@@ -1423,6 +1448,14 @@ typedef struct dmc4_enemies_api {
      * cm thick. Without it a uEmSample is 3 m wide and 4 m tall for the stage. Call it from setup. 0 = refused (radius
      * under 10, height under twice the radius, not a class enemy) */
     int (*stage_body)(void* enemy, float radius, float height);
+    /* ---- version 69 ----
+     * where the hit of last_hit landed (game cm, world), how the attacking shape came to that point: its movement there in
+     * the last tick, cm (a blade's path through the wound; 0 0 0 = a shape that only just appeared), and the joint number
+     * struck (-1 = none). Any out pointer may be NULL. 1 = filled, 0 = no hit yet / not a class enemy */
+    int (*last_hit_point)(void* enemy, float* point3, float* swing3, int* joint);
+    /* what comes out of it when it is hit: 1 = a Scarecrow's straw, as every class enemy (uEmSample) starts, 0 = nothing, for
+     * one that bleeds an effect of its own. The flash and the line of the cut stay. Call it from setup. 0 = not a class enemy */
+    int (*body_spray)(void* enemy, int on);
 } dmc4_enemies_api;
 
 #define DMC4_WAY_CAN_LEAP 1u
