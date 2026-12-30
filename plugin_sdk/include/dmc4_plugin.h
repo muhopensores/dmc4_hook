@@ -43,7 +43,7 @@ extern "C" {
 #endif
 
 #define DMC4_PLUGIN_ABI 1          /* breaking changes: a plugin built for another ABI isn't loaded */
-#define DMC4_PLUGIN_API_VERSION 69 /* additions: functions appended to dmc4_api (and to the tables it points to) */
+#define DMC4_PLUGIN_API_VERSION 70 /* additions: functions appended to dmc4_api (and to the tables it points to) */
 
 #define DMC4_PLUGIN_EXPORT DMC4_EXTERN_C __declspec(dllexport)
 #define DMC4_PLUGIN_ABI_EXPORT() DMC4_PLUGIN_EXPORT uint32_t dmc4_plugin_abi(void) { return DMC4_PLUGIN_ABI; }
@@ -1439,7 +1439,8 @@ typedef struct dmc4_enemies_api {
      * The hook finds the floor itself from the stage collision while the room runs, so it works in every room and needs no
      * files (path_goal above only follows the room's .rut, where there is one). Ask every frame the enemy is under way: it
      * also notices an enemy that gets nowhere, and finds it another way.
-     * abilities: DMC4_WAY_CAN_LEAP = it can leap 10 m up, any way down, and a few metres across.
+     * abilities: DMC4_WAY_CAN_LEAP = it can leap 10 m up, any way down, and a few metres across; with DMC4_WAY_FAR_LEAP also
+     * up to 28 m across where nothing else leads on, from roof to roof (hooks older than that flag ignore it).
      * Returns DMC4_WAY_DIRECT = open floor all the way, go as you like; DMC4_WAY_WALK = head for out3 now (a corner on the
      * way); DMC4_WAY_LEAP = leap to out3 from here (the stage's ledge walls: over_ledges); DMC4_WAY_NONE = nothing leads
      * there; DMC4_WAY_UNKNOWN = not known (yet), the floor takes a second or two to find */
@@ -1456,9 +1457,14 @@ typedef struct dmc4_enemies_api {
     /* what comes out of it when it is hit: 1 = a Scarecrow's straw, as every class enemy (uEmSample) starts, 0 = nothing, for
      * one that bleeds an effect of its own. The flash and the line of the cut stay. Call it from setup. 0 = not a class enemy */
     int (*body_spray)(void* enemy, int on);
+    /* ---- version 70 ---- */
+    /* kills one of the plugins' enemies outright (one that fell off the stage): no hit, no points, whatever the infinite
+     * health switch says; its dying state (17) starts. 1 = done, 0 = not one of yours or already dead */
+    int (*kill)(void* enemy);
 } dmc4_enemies_api;
 
 #define DMC4_WAY_CAN_LEAP 1u
+#define DMC4_WAY_FAR_LEAP 0x40u
 #define DMC4_WAY_NONE (-1)
 #define DMC4_WAY_UNKNOWN 0
 #define DMC4_WAY_DIRECT 1

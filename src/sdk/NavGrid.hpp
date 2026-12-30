@@ -9,7 +9,8 @@
 // opened or walls that came down.
 //
 // Links between cells: walking (no wall at knee and chest height, no step or drop an enemy can't take), and leaps, for enemies
-// that can: down from an edge, over a railing or a gap, and up the same way back (at most 10 m).
+// that can: down from an edge, over a railing or a gap, and up the same way back (at most 10 m). Between floors nothing joins
+// (two roofs), for those with FAR_LEAP: over the narrowest gaps, at most 28 m.
 //
 // Nothing runs until something asks, and it stops when nothing has asked for a while. Game thread.
 namespace nav_grid {
@@ -22,6 +23,7 @@ enum Ability : uint32_t {
     TALL = 0x20,       // up to 4 m tall: not under low roofs if there is another way
     FLIES = 0x10,      // it may be up to 6 m over the floor: the way below it
     STANDS = 0x100,    // it isn't under way now: standing still is no sign of a closed way
+    FAR_LEAP = 0x40,   // with LEAP: over a gap of up to 28 m, where no floor and no other leap leads on
     PAUSES = 0x200,    // it stops between its steps (Scarecrows): getting nowhere shows later
 };
 

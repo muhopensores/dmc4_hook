@@ -78,6 +78,7 @@ int wall_check(uintptr_t enemy, int on);   // mCheckWallEnable, the same way
 bool stage_body(uintptr_t enemy, float radius, float height);   // the capsule the stage stops, from its feet up
 int over_ledges(uintptr_t enemy, int on);  // mFall: the ledge walls don't stop it, the same way
 bool set_hit_points(uintptr_t enemy, float points);   // life and maximum; false: not ours, or dead
+bool kill(uintptr_t enemy);   // outright, no hit: its dying state starts
 // DMC4's attack turns (sEnemyCtrl's permits, Vibed\RE\think_mgr.md): one of its set's for `frames` (0 = only asks whether one is
 // free): 1 granted, 0 none free, -1 it has no set or no list of turns
 int attack_turn(uintptr_t enemy, float frames);

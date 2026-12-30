@@ -581,6 +581,14 @@ bool set_hit_points(uintptr_t enemy, float points) {
     return true;
 }
 
+bool kill(uintptr_t enemy) {   // as uDamage::calc and dieMessage 0x72F280 do it
+    if (!registered_of(enemy) || dead(enemy)) return false;
+    at<float>(enemy, kHitPoint) = 0.0f;
+    at<uint8_t>(enemy, kDead) = 1;
+    at<uint32_t>(enemy, kStateRequest) = kDyingState;
+    return true;
+}
+
 // ---- attack turns ---- uEnemy +0x1400 = its uEnemySetCtrl (written by the set at 0x738345), whose +0x5C is its list of
 // sEnemyCtrl's (sEnemyCtrl::getPermitAttack 0x48AD00: 0-7, -1 = all eight taken). The calls go to the functions' entries, so
 // EnemyAI's hooks there (Provoke, no attacks) count for these enemies too

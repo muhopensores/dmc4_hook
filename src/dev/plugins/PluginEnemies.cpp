@@ -157,6 +157,9 @@ int __cdecl last_hit_point(void* enemy, float* point3, float* swing3, int* joint
 }
 int __cdecl body_spray(void* enemy, int on) { return enemy_classes::body_spray((uintptr_t)enemy, on != 0) ? 1 : 0; }
 
+// version 70
+int __cdecl kill(void* enemy) { return enemy_classes::kill((uintptr_t)enemy) ? 1 : 0; }
+
 const dmc4_enemies_api g_enemies = {
     sizeof(dmc4_enemies_api),
     register_class,
@@ -190,6 +193,7 @@ const dmc4_enemies_api g_enemies = {
     stage_body,
     last_hit_point,
     body_spray,
+    kill,
 };
 
 } // namespace
