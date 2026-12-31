@@ -27,6 +27,8 @@ namespace slow_time {
 bool universal_enabled = true;
 bool world_enabled = true;
 
+bool start_phases(uintptr_t player, bool freeze_only);
+
 namespace {
 
 enum Phase { kOff, kUniversal, kWorld };
@@ -307,7 +309,7 @@ bool install_hooks();
 void test_start() {
     const int frame = frame_hooks::tick_frame();
     if (g_test_every <= 0 || frame <= 0 || frame % g_test_every) return;
-    if (const uintptr_t player = player_info::player(g_test_player)) start(player);
+    if (const uintptr_t player = player_info::player(g_test_player)) start_phases(player, false);   // (with others in too)
 }
 
 void tick_start(void*) {
@@ -379,8 +381,10 @@ bool start_phases(uintptr_t player, bool freeze_only) {
     return true;
 }
 
-bool start(uintptr_t player) { return start_phases(player, false); }
-bool start_freeze(uintptr_t player) { return start_phases(player, true); }
+// one player's dodge would slow the others too (co-op and PvP)
+bool alone() { return player_info::count() <= 1; }
+bool start(uintptr_t player) { return alone() && start_phases(player, false); }
+bool start_freeze(uintptr_t player) { return alone() && start_phases(player, true); }
 
 void install_test() {
     const char* value = test_switch("DMC4_TEST_SLOW");

@@ -20,7 +20,9 @@
 // normal speed). Normal play is untouched. About 70 other readers of mSequence weren't classified.
 // The rates it found at the start are put back at the end, on a room change or when the dodger goes. A new start while
 // one runs starts the phases again (one at a time, whoever started it last). Frames are game ticks, not slowed ones.
-// Netplay (the user, 2026-12-13: one player's dodge slows everyone's world): the simulation (phases, the speed rates, the
+// Not with other players in (co-op, PvP, netplay; the user, 2026-12-31: "should also not slow down on perfect dodge"): start
+// and start_freeze return false then, the dodge itself and what it pays stay.
+// Netplay (only the test switch DMC4_TEST_SLOW starts one there now): the simulation (phases, the speed rates, the
 // shells' speed) runs once per simulated tick (TICK_START while frame_hooks::ticks_driven, re-simulated ticks too, else
 // FRAME_END) and goes back with the frames (rollback, with the three rates it writes); the grade and the after-images
 // are presentation (FRAME_END). The two settings must be the same on every machine: netplay writes the host's into
@@ -40,7 +42,7 @@ constexpr float kGradeEase = 15.0f;
 extern bool universal_enabled;   // the universal phase (default on)
 extern bool world_enabled;       // the world phase (default on)
 
-bool start(uintptr_t player);    // false when both phases are off, netplay runs or no frame hook
+bool start(uintptr_t player);    // false when both phases are off, others play too or no frame hook
 bool start_freeze(uintptr_t player);   // the universal phase alone (no world phase after it); false when it's off
 void stop();                     // ends it now (rates back)
 void install_test();             // DMC4_TEST_SLOW=<ticks>[:<player>] (dev builds): a start every <ticks> session ticks
