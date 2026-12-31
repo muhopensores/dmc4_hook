@@ -779,6 +779,9 @@ void construct(uintptr_t pl, bool dante) {
     at<uintptr_t>(pl, 0x1DAC) = (uintptr_t)kNoWeapons;
     at<uintptr_t>(pl, 0x1DB0) = (uintptr_t)kNoWeapons;
     at<int32_t>(pl, 0x3060) = dante ? 1 : 0;                  // effect group (the .efl GroupFlag variant)
+    // mJump.type / mode, the jump table's column and row: uPlayer's constructor leaves them as the memory was, and a
+    // move that enters the jump without the game's own start read far outside the table (a crash at 0x7ACD34)
+    at<int32_t>(pl, 0x16B8) = at<int32_t>(pl, 0x16BC) = 0;
 }
 
 void setup(uintptr_t pl, const character_files::Files& f, bool dante) {
