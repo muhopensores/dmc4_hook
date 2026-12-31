@@ -3,6 +3,7 @@
 #include "../../sdk/RoomClasses.hpp"
 #include "../../sdk/Collision.hpp"
 #include "../../sdk/sArea.hpp"
+#include "../../sdk/StageSelect.hpp"
 #include "../../mods/AreaJump.hpp"
 #include "../../sdk/MissionMenu.hpp"
 #include <spdlog/spdlog.h>
@@ -18,6 +19,7 @@ constexpr uint8_t kAreaBytes[7] = {0xC7, 0x40, 0x04, 0xDC, 0xF6, 0xBF, 0x00};
 uintptr_t jmp_ret_area = 0;
 
 void __stdcall on_area_info() {
+    stage_select::add_manifest_rooms();
     room_classes::create_all();
     enemy_classes::create_nodes();   // before any room's .pla is read
 }

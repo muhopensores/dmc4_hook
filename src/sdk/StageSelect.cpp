@@ -5,6 +5,7 @@
 #include "LoadedFiles.hpp"
 #include "Menus.hpp"
 #include "MissionMenu.hpp"
+#include "RoomClasses.hpp"
 #include "aGame.hpp"
 #include "sArea.hpp"
 #include "TestSwitch.hpp"
@@ -212,10 +213,9 @@ void list_stage(const Stage& stage, const char* source) {
     else spdlog::info("StageSelect: {}: {} left out, there is no room {}", source, stage.name, stage.room);
 }
 
-void read_stages() {
+// the manifests in name order: `each`(file name, document)
+template <typename Each> void read_manifests(const Each& each) {
     namespace fs = std::filesystem;
-    g_stages.clear();
-    g_stages.push_back({-1, "Bloody Palace", ""});
     std::error_code error;
     std::vector<fs::path> files;
     for (const fs::directory_entry& entry : fs::directory_iterator("nativePC\\stage_select", error))
@@ -230,6 +230,14 @@ void read_stages() {
             continue;
         }
         loaded_files::note("nativePC\\stage_select\\" + name);
+        each(name, document);
+    }
+}
+
+void read_stages() {
+    g_stages.clear();
+    g_stages.push_back({-1, "Bloody Palace", ""});
+    read_manifests([](const std::string& name, const pugi::xml_document& document) {
         for (const pugi::xml_node node : document.child("stages").children("stage")) {
             Stage stage{node.attribute("room").as_int(-1), node.attribute("name").as_string(), node.attribute("picture").as_string()};
             if (stage.room < 0 || stage.name.empty()) {
@@ -238,9 +246,76 @@ void read_stages() {
             }
             list_stage(stage, name.c_str());
         }
-    }
+    });
     std::lock_guard<std::mutex> lock(g_plugin_mutex);
     for (const PluginStage& added : g_plugin_stages) list_stage(added.stage, "a plugin");
+}
+
+// The event scripts of a manifest's room, from the files the map has. Volume 1 of its .evh = a fall into the void: fade, back
+// to where he last landed. Volume 0 = the way out, open once the enemies are beaten; he has to be off the spot first, which
+// is where he came in.
+constexpr char kRoomEnterScript[] = "ROOM_FLAG 0 1\nROOM_FLAG 0 2\nROOM_FLAG 0 3\nEND";
+constexpr char kVoidScript[] =
+    "IF CK_PL_EXIST\n"
+    "  AND_IF CK_PL_IN_BOX 1\n"
+    "  EVENT_ONLY 1\n"
+    "  FADE 4\n"
+    "  WAIT_FADE\n"
+    "  PLACE_PLAYER -2\n"
+    "  ROOM_FLAG 0 3\n"
+    "  EVENT_ONLY 0\n"
+    "  FADE 2\n"
+    "END_IF\n";
+constexpr char kEnemiesScript[] =
+    "NIF CK_ROOM_FLAG 1\n"
+    "  ROOM_FLAG 1 1\n"
+    "  ENEMY_SET 0\n"
+    "END_IF\n";
+constexpr char kExitScript[] =
+    "NIF CK_ROOM_FLAG 2\n"
+    "  IF CK_EMPTY_EM 0\n"
+    "    WAIT 60\n"
+    "    WAIT_TICK\n"
+    "    PLACEMENT 0 0\n"
+    "    ROOM_FLAG 1 2\n"
+    "  END_IF\n"
+    "ELSE\n"
+    "  IF CK_ROOM_FLAG 3\n"
+    "    IF CK_WARP 0\n"
+    "      PLAYER_CONTROL 1\n"
+    "      LEAVE_STAGE\n"
+    "    END_IF\n"
+    "  ELSE\n"
+    "    NIF CK_PL_IN_BOX 0\n"
+    "      ROOM_FLAG 1 3\n"
+    "    END_IF\n"
+    "  END_IF\n"
+    "END_IF\n";
+
+void add_manifest_room(const std::string& manifest, const pugi::xml_node node) {
+    room_classes::ClassDesc room;
+    room.owner = manifest;
+    room.room = node.attribute("room").as_int(-1);
+    room.stage = node.attribute("files").as_int(-1);
+    char stage[16];
+    std::snprintf(stage, sizeof stage, "st%03d", room.stage);
+    const std::string folder = std::string("scr\\") + stage + "\\", exit = folder + "etc\\" + stage + "_exit";
+    const auto there = [](const std::string& file) {
+        std::error_code error;
+        return std::filesystem::exists("nativePC\\" + file, error);
+    };
+    room.script_text = node.child("enter").text().as_string(kRoomEnterScript);
+    const bool volumes = there(folder + "etc\\" + stage + ".evh");
+    std::string script = volumes ? kVoidScript : "";
+    if (there(folder + "data\\emset" + (stage + 2) + ".pla")) script += kEnemiesScript;
+    if (volumes && there(exit + ".pla")) {
+        script += kExitScript;
+        room.names = {exit};
+    }
+    room.after_script_text = node.child("frame").text().as_string((script + "END").c_str());
+    std::string why;
+    if (room_classes::add(room, &why)) spdlog::info("StageSelect: {}: room {} made for the files of stage {}", manifest, room.room, room.stage);
+    else spdlog::warn("StageSelect: {}: room {} can't be made: {}", manifest, room.room, why);
 }
 
 int stage_count() { return static_cast<int>(g_stages.size()); }
@@ -610,6 +685,13 @@ naked void detour_find_room() {
 }
 
 } // namespace
+
+void add_manifest_rooms() {
+    read_manifests([](const std::string& name, const pugi::xml_document& document) {
+        for (const pugi::xml_node node : document.child("stages").children("stage"))
+            if (node.attribute("files")) add_manifest_room(name, node);
+    });
+}
 
 void add_stage(const void* owner, const Stage& stage) {
     std::lock_guard<std::mutex> lock(g_plugin_mutex);

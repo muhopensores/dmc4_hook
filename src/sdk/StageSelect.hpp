@@ -5,6 +5,13 @@
 //   <stages>
 //     <stage room="960" name="Snow Base" picture="stage_select\snow_base"/>
 //   </stages>
+//     <stage room="970" files="970" name="My Map"/>
+//   </stages>
+//   With files= the room is made too (sdk/RoomClasses, as the game starts), so a map needs no plugin: files = the stage
+//   number its files are under (nativePC\scr\st970\...). It runs the arena script: a fall into volume 1 of its .evh puts the
+//   player back, enemy set 0 comes when there is an emset file (scr\st970\data\emset970.pla), and once it's beaten (or
+//   at once without one) scr\st970\etc\st970_exit.pla is placed and volume 0 is the way out. <enter> / <frame> in the
+//   <stage> hold event scripts of its own instead (Vibed/RE/event_script.md's text form; names[0] = the exit file).
 //   a plugin, api->menus->stage (add_stage here), listed after the manifests' stages.
 // room = any room number the game has (the stock rooms of Area Jump, or a room class a plugin registered: entries of
 // rooms that don't exist right now are left out), picture = a texture (.tex, no extension; 16:9). Files in name order,
@@ -25,6 +32,8 @@ struct Stage {
 };
 void add_stage(const void* owner, const Stage& stage);   // a plugin's (the same room again replaces it); any thread
 void remove_stages(const void* owner, int room = -1);    // one of its stages, or all of them
+
+void add_manifest_rooms();           // the manifests' own rooms: before room_classes::create_all
 
 bool install();                      // once (idempotent); false if the menu isn't the game's
 
