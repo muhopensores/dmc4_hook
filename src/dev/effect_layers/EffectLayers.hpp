@@ -20,8 +20,8 @@
 //     (slot, stock pixel shader). cTrans::newMaterial reads the table without a bound check on the permutation.
 //   The record's D3D shader is created by the game on first use; when it is bound (PbrMaterials' bind hook, ps_bind) the
 //     slot's constants go to c176-c187.
-// Always on (the user, 2026-12-28: no toggle, no config key). The environment variable DMC4_EFFECT_LAYERS_OFF=1 turns it
-// off for debugging (records with HIDE_STOCK then draw nothing, the rest stock).
+// Always on (no toggle, no config key). The environment variable DMC4_EFFECT_LAYERS_OFF=1 turns it off for debugging
+// (records with HIDE_STOCK then draw nothing, the rest stock).
 class EffectLayers : public Mod {
 public:
     EffectLayers() = default;

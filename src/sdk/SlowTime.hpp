@@ -10,23 +10,21 @@
 //   kTrailInterval frames.
 // A colour grade comes with it (the game's uHSVFilter + uColorSpaceFilter on the filter line): a strong cool, washed
 // out grade at the freeze (its impact), easing to a lighter blue tint over the world phase's first kGradeEase frames,
-// fading out over its last kGradeEase frames.
-// Enemy effects: some spawns test an LMT event bit's level, not its rising edge (uModel::updateFrame keeps
-// mSequence = the runs under the tick's span), so at a low rate they fire on every tick the bit stays on (about 21 x
-// per event at 0.05, 8 x at 0.15; the stock time slow's 0.2 already gives ~6): uEnemy::setFootEffect (20 callers, a
-// line cast each: the user's stutter), uEmAngelo::setEffectFromMotSeq's bits 29-31 (Angelo Bianco / Alto, Credo's
-// ground slam), uEm018's bit 31. While slow time runs
-// they fire only on ticks where the enemy's motion crosses a whole frame (a run of n frames then fires n times, as at
-// normal speed). Normal play is untouched. About 70 other readers of mSequence weren't classified.
-// The rates it found at the start are put back at the end, on a room change or when the dodger goes. A new start while
-// one runs starts the phases again (one at a time, whoever started it last). Frames are game ticks, not slowed ones.
-// Not with other players in (co-op, PvP, netplay; the user, 2026-12-31: "should also not slow down on perfect dodge"): start
-// and start_freeze return false then, the dodge itself and what it pays stay.
-// Netplay (only the test switch DMC4_TEST_SLOW starts one there now): the simulation (phases, the speed rates, the
-// shells' speed) runs once per simulated tick (TICK_START while frame_hooks::ticks_driven, re-simulated ticks too, else
-// FRAME_END) and goes back with the frames (rollback, with the three rates it writes); the grade and the after-images
-// are presentation (FRAME_END). The two settings must be the same on every machine: netplay writes the host's into
-// universal_enabled / world_enabled for the session.
+// fading out over its last kGradeEase frames. Enemy effects: some spawns test an LMT event bit's level, not its rising
+// edge (uModel::updateFrame keeps mSequence = the runs under the tick's span), so at a low rate they fire on every tick
+// the bit stays on (about 21 x per event at 0.05, 8 x at 0.15; the stock time slow's 0.2 already gives ~6):
+// uEnemy::setFootEffect (20 callers, a line cast each: it stuttered), uEmAngelo::setEffectFromMotSeq's bits 29-31
+// (Angelo Bianco / Alto, Credo's ground slam), uEm018's bit 31. While slow time runs they fire only on ticks where the
+// enemy's motion crosses a whole frame (a run of n frames then fires n times, as at normal speed). Normal play is
+// untouched. About 70 other readers of mSequence weren't classified. The rates it found at the start are put back at
+// the end, on a room change or when the dodger goes. A new start while one runs starts the phases again (one at a time,
+// whoever started it last). Frames are game ticks, not slowed ones. Not with other players in (co-op, PvP, netplay):
+// start and start_freeze return false then, the dodge itself and what it pays stay. Netplay (only the test switch
+// DMC4_TEST_SLOW starts one there now): the simulation (phases, the speed rates, the shells' speed) runs once per
+// simulated tick (TICK_START while frame_hooks::ticks_driven, re-simulated ticks too, else FRAME_END) and goes back
+// with the frames (rollback, with the three rates it writes); the grade and the after-images are presentation
+// (FRAME_END). The two settings must be the same on every machine: netplay writes the host's into universal_enabled /
+// world_enabled for the session.
 #include <cstdint>
 
 namespace slow_time {

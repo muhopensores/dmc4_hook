@@ -15,8 +15,7 @@
 #include <thread>
 #include <vector>
 
-// move_to and camera (the user, 2026-11-30: "a helper for pathing the character independent of the camera ... same for
-// camera, just give yourself free cam"; a free camera might misbehave under RTX Remix).
+// move_to walks the character whatever the camera does; camera is a free camera (it might misbehave under RTX Remix).
 //
 // move_to walks player 1 through world points with the game's own movement (animations, collision, slopes): every
 // game frame the left stick is the way to the next point in the frame of the main view's camera (its forward on the

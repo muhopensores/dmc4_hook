@@ -38,5 +38,9 @@ bool add_provider(Provider provider, void* user);   // installs the hooks on fir
 // follow (0-1): how much of the game's own move of the camera it keeps (0 = still; 0.5 = half way toward where the game
 // would put it, each update). 0 frames = off now. false = no hooks
 bool hold(uintptr_t player, int frames, float follow = 0.0f);
+// while `player`'s camera is held: it glides sideways, up or down, its direction and distance kept, until `point3` (game cm)
+// is in its middle, closing `share` (0-1) of the gap each update. For this frame's hold only: renew it with hold(), which
+// drops it
+bool hold_centre(uintptr_t player, const float* point3, float share);
 
 } // namespace camera_focus

@@ -43,7 +43,7 @@ extern "C" {
 #endif
 
 #define DMC4_PLUGIN_ABI 1          /* breaking changes: a plugin built for another ABI isn't loaded */
-#define DMC4_PLUGIN_API_VERSION 72 /* additions: functions appended to dmc4_api (and to the tables it points to) */
+#define DMC4_PLUGIN_API_VERSION 73 /* additions: functions appended to dmc4_api (and to the tables it points to) */
 
 #define DMC4_PLUGIN_EXPORT DMC4_EXTERN_C __declspec(dllexport)
 #define DMC4_PLUGIN_ABI_EXPORT() DMC4_PLUGIN_EXPORT uint32_t dmc4_plugin_abi(void) { return DMC4_PLUGIN_ABI; }
@@ -771,6 +771,11 @@ typedef struct dmc4_players_api {
     /* ends the hold: thrown = 1 he flies along `yaw`, lands and gets up (12 frames of super armor first, so the throw's own
      * hits only hurt); 0 = back on his feet, or falling when he's in the air */
     void (*hold_release)(void* victim, int thrown, float yaw);
+    /* ---- version 73: a held camera's middle ---- */
+    /* after camera_hold for `player`, each time it is renewed: the held camera glides (its direction and distance kept)
+     * until point3 (game cm) is in the middle of the view, closing `share` (0-1) of the gap each camera update, about two
+     * a frame. 1 = taken, 0 = his camera isn't held */
+    int (*camera_hold_centre)(void* player, const float* point3, float share);
 } dmc4_players_api;
 
 #define DMC4_TAUNT_START 0

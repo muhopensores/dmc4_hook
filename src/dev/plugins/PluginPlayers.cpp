@@ -556,6 +556,10 @@ int __cdecl afterimage_shaped(void* player, const float* rgb3, float alpha, cons
 int __cdecl camera_hold(void* player, int frames, float follow) {
     return camera_focus::hold((uintptr_t)player, frames, follow) ? 1 : 0;
 }
+// version 73
+int __cdecl camera_hold_centre(void* player, const float* point3, float share) {
+    return camera_focus::hold_centre((uintptr_t)player, point3, share) ? 1 : 0;
+}
 
 // version 40: uDevilCamera::vibReq_2 0x531A80 (this in edi; kind, strength, frames, axis, MtVector3* at; retn 14h), the
 // call NeroGunslinger's shot shake makes: kind 3, the x axis (1), no position
@@ -1471,6 +1475,7 @@ const dmc4_players_api g_players = {
     hold_opponent,
     held_motion,
     hold_release,
+    camera_hold_centre,
 };
 
 } // namespace

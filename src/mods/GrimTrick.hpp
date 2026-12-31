@@ -2,8 +2,8 @@
 
 #include "../mod.hpp"
 
-// Trickster's Air Trick to a Grim Grip (the user, 2026-12-30: "should also give dante grim trick", for grips that join
-// the platforms of added rooms). The move and its input are the game's; a grip as the target is ours, and takes no trick.
+// Trickster's Air Trick to a Grim Grip (for grips that join the platforms of added rooms). The move and its input are
+// the game's; a grip as the target is ours, and takes no trick.
 class GrimTrick : public Mod {
 public:
     GrimTrick() = default;

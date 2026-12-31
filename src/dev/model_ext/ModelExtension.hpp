@@ -4,11 +4,11 @@
 #include <string>
 #include <vector>
 
-// ModelExtension: extends the game's models from lists of the user's, on whichever models the lists name, when those
+// ModelExtension: extends the game's models from the modder's lists, on whichever models the lists name, when those
 // models appear: physics chains (.clt: coats, hair, tails) through runtime uCnsChain units (sdk/CnsChain.hpp; RE note
-// chain_cnschain.md section 6) and extra models (hats, coats, accessories) attached to them (sdk/ModelAttach.hpp; RE note
-// model_attachments.md). The game's own chains and parts are hard-coded per owner and their file names follow no scheme,
-// so the lists say everything:
+// chain_cnschain.md section 6) and extra models (hats, coats, accessories) attached to them (sdk/ModelAttach.hpp; RE
+// note model_attachments.md). The game's own chains and parts are hard-coded per owner and their file names follow no
+// scheme, so the lists say everything:
 //
 //   nativePC\model_ext\*.xml, game paths without extension (models are .mod paths as the models were loaded, e.g.
 //   model\game\pl000\pl000_03 = Nero's coat, model\game\pl000\pl000 = his body):

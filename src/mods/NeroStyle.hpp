@@ -15,9 +15,9 @@
 //
 // Input: the four style buttons. uPlayer::getInterfaceBtnInfo 0x7A96D0 maps them into mInterface.mBtnTrg for both
 // characters, always from Dante's bindings (Trickster 0x1000, Royal Guard 0x2000, Gunslinger 0x4000, Swordmaster
-// 0x8000; d-pad left / down / right / up by default), and only uPlayerDante::checkStyleChange reads them, so on Nero they
-// are free. Each button is a slot with a name and an on / off; slot n is style value BASE + n (5-8: Dante's own values
-// 0-4 are also what GuardTimer and PinProperties test, which don't check the character). The user's order: slot 0 (up)
+// 0x8000; d-pad left / down / right / up by default), and only uPlayerDante::checkStyleChange reads them, so on Nero
+// they are free. Each button is a slot with a name and an on / off; slot n is style value BASE + n (5-8: Dante's own
+// values 0-4 are also what GuardTimer and PinProperties test, which don't check the character). The order: slot 0 (up)
 // is the **Devil Bringer** (the vanilla Snatch / Buster rows, attr 4 / 5 of Nero's table, are switched off outside it,
 // so the grab belongs to that style), slot 1 (right) is **Gerbera** (Gerb's rows), slot 3 (down) is **Gunslinger** (the
 // Gunslinger mod's rows); these assignments are fixed. The selection starts as the Devil Bringer, so the vanilla moves

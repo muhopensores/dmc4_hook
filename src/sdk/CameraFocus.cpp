@@ -125,6 +125,8 @@ struct Hold {
     uintptr_t camera;
     bool held;                 // the snapshot is in use
     float follow;              // share of the game's move kept (0 = still)
+    float centre[3];           // hold_centre: the point it glides to ...
+    float centre_share;        // ... by this much of the gap an update (0 = none)
     float target[3], position[3];
 };
 Hold g_hold = {};
@@ -151,6 +153,13 @@ void hold_camera(uintptr_t camera) {
             for (int axis = 0; axis < 3; ++axis) {
                 g_hold.target[axis] = last ? last->target[axis] : end_target[axis];
                 g_hold.position[axis] = last ? last->position[axis] : end_position[axis];
+            }
+        }
+        if (g_hold.centre_share > 0.0f) {   // the point into the middle: both move alike, so it doesn't turn
+            for (int axis = 0; axis < 3; ++axis) {
+                const float glide = (g_hold.centre[axis] - g_hold.target[axis]) * g_hold.centre_share;
+                g_hold.target[axis] += glide;
+                g_hold.position[axis] += glide;
             }
         }
         // the held values follow the game's by `follow` of the gap each update (0: they stay)
@@ -231,7 +240,15 @@ bool hold(uintptr_t player, int frames, float follow) {
     if (g_hold.player != player) g_hold.held = false;
     g_hold.player = player;
     g_hold.follow = follow < 0.0f ? 0.0f : follow > 1.0f ? 1.0f : follow;
+    g_hold.centre_share = 0.0f;
     g_hold.until_ms = GetTickCount64() + (uint64_t)frames * 1000 / 60 + 1;
+    return true;
+}
+
+bool hold_centre(uintptr_t player, const float* point3, float share) {
+    if (!player || !point3 || g_hold.player != player || g_hold.until_ms <= GetTickCount64()) return false;
+    for (int axis = 0; axis < 3; ++axis) g_hold.centre[axis] = point3[axis];
+    g_hold.centre_share = share < 0.0f ? 0.0f : share > 1.0f ? 1.0f : share;
     return true;
 }
 
