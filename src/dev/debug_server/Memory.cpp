@@ -4,6 +4,7 @@
 #include "../../sdk/RoomClasses.hpp"
 #include <windows.h>
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cmath>
 #include <cstdio>
@@ -41,6 +42,7 @@ bool copy_seh(void* dst, uintptr_t src, size_t n) {
 }
 
 bool safe_read(uintptr_t a, void* dst, size_t n) { return readable(a, n) && copy_seh(dst, a, n); }
+bool quick_read(uintptr_t a, void* dst, size_t n) { return a >= 0x10000 && a + n > a && copy_seh(dst, a, n); }
 
 uintptr_t rd_ptr(uintptr_t a) {
     uintptr_t v = 0;
@@ -54,7 +56,7 @@ json safe_cstr(uintptr_t a, size_t max) {
     char buf[64];
     while (s.size() < max) {
         const size_t n = std::min<size_t>(sizeof(buf), 0x1000 - ((a + s.size()) & 0xFFF));   // stay within a page
-        if (!safe_read(a + s.size(), buf, n)) return s.empty() ? json() : json(s);
+        if (!quick_read(a + s.size(), buf, n)) return s.empty() ? json() : json(s);
         const void* z = std::memchr(buf, 0, n);
         if (z) {
             s.append(buf, static_cast<const char*>(z) - buf);
@@ -113,7 +115,13 @@ uintptr_t dti_of(uintptr_t obj) {
     const uintptr_t vt = rd_ptr(obj);
     if (!vt) return 0;
     const uintptr_t fn = rd_ptr(vt + 0x10);
-    if (!fn || !executable(fn)) return 0;
+    if (!fn) return 0;
+    static std::atomic<uintptr_t> known[1024];                // getDTIs already seen to be code (one a class)
+    std::atomic<uintptr_t>& seen = known[(fn >> 4) % 1024];
+    if (seen.load(std::memory_order_relaxed) != fn) {
+        if (!executable(fn)) return 0;
+        seen.store(fn, std::memory_order_relaxed);
+    }
     return call_get_dti(fn, obj);
 }
 

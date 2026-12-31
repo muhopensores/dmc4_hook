@@ -12,9 +12,12 @@ namespace debug_server::mem {
 
 using json = nlohmann::json;
 
-bool safe_read(uintptr_t a, void* dst, size_t n);
+bool safe_read(uintptr_t a, void* dst, size_t n);           // for any address a tool is given
+// The same under SEH alone, for what runs every frame: VirtualQuery walks the whole region an address is in, and the game's
+// heaps are up to 160 MB of one (2026-12-31: decals and grass asking it per model and per unit took half of two threads)
+bool quick_read(uintptr_t a, void* dst, size_t n);
 bool safe_write(uintptr_t a, const void* src, size_t n);   // makes read-only / code pages writable for the copy
-template <typename T> bool rd(uintptr_t a, T& v) { return safe_read(a, &v, sizeof(T)); }
+template <typename T> bool rd(uintptr_t a, T& v) { return quick_read(a, &v, sizeof(T)); }
 uintptr_t rd_ptr(uintptr_t a);                              // 0 on a bad read
 json safe_cstr(uintptr_t a, size_t max = 256);              // null on a bad pointer
 bool executable(uintptr_t a);
