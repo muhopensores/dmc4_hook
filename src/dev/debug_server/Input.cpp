@@ -5,6 +5,7 @@
 #include "../../sdk/sArea.hpp"
 #include "../../sdk/FrameHooks.hpp"
 #include "../../utility/FunctionHook.hpp"
+#include "../coop/CoopPads.hpp"
 #include <spdlog/spdlog.h>
 #include <algorithm>
 #include <atomic>
@@ -90,10 +91,14 @@ struct Step {
 };
 
 std::mutex g_mutex;
-std::deque<Step> g_queue;
-int g_left_in_step = 0;          // frames still to run of g_queue.front()
-uint32_t g_prev = 0;             // the buttons injected last frame (for edges)
-std::atomic<long long> g_queued_frames{0};
+struct Lane {                    // one player's queued input (0 = player 1's pad, 1-3 = co-op's stand-in pads)
+    std::deque<Step> queue;
+    int left_in_step = 0;        // frames still to run of queue.front()
+    uint32_t prev = 0;           // the buttons injected last frame (for edges)
+    std::atomic<long long> queued_frames{0};
+};
+constexpr int kLanes = 4;
+Lane g_lanes[kLanes];
 std::atomic<long long> g_pad_frames{0};
 
 std::atomic<bool> g_ov_on{false};            // move_to's stick (Drive.cpp), when no queued step gives one
@@ -103,8 +108,12 @@ std::unique_ptr<FunctionHook> g_hook;
 using PadMove = int(__fastcall*)(void* self, void* edx);
 PadMove g_original = nullptr;
 
-void apply(uintptr_t pad) {
+void apply(uintptr_t pad, int player = 0) {
     std::lock_guard<std::mutex> lock(g_mutex);
+    Lane& lane = g_lanes[player];
+    std::deque<Step>& g_queue = lane.queue;
+    int& g_left_in_step = lane.left_in_step;
+    uint32_t& g_prev = lane.prev;
     uint32_t now = 0;
     const Step* s = nullptr;
     if (!g_queue.empty()) {
@@ -139,7 +148,7 @@ void apply(uintptr_t pad) {
             }
         }
     }
-    if (g_ov_on.load() && !(s && s->has_left)) {
+    if (player == 0 && g_ov_on.load() && !(s && s->has_left)) {
         float anlg[2];
         if (rd(pad + kAnlg, anlg)) {
             anlg[0] = g_ov_x.load();
@@ -152,8 +161,11 @@ void apply(uintptr_t pad) {
         g_queue.pop_front();
         g_left_in_step = 0;
     }
-    if (g_queued_frames.load() > 0) g_queued_frames--;
-    if (g_queue.empty()) g_queued_frames = 0;
+    if (lane.queued_frames.load() > 0) lane.queued_frames--;
+    if (g_queue.empty()) lane.queued_frames = 0;
+}
+void coop_pad_filled(int player, uintptr_t pad) {
+    if (player > 0 && player < kLanes) apply(pad, player);
 }
 
 int __fastcall pad_move(void* self, void* edx) {
@@ -164,6 +176,7 @@ int __fastcall pad_move(void* self, void* edx) {
 }
 
 bool install_hook() {
+    coop_pads::after_fill = &coop_pad_filled;
     if (g_hook) return g_hook->is_valid();
     g_hook = std::make_unique<FunctionHook>(kPadMove, &pad_move);
     if (!g_hook->create()) {
@@ -209,21 +222,24 @@ json input_tool(const json& a) {
     } else if (!a.value("release", false)) {
         steps.push_back(parse_step(a));
     }
+    const int player = a.value("player", 1);
+    if (player < 1 || player > kLanes) throw std::runtime_error("player: 1-4");
+    Lane& lane = g_lanes[player - 1];
     long long frames = 0;
     for (const Step& s : steps) frames += s.frames;
     {
         std::lock_guard<std::mutex> lock(g_mutex);
         if (a.value("release", false) || !a.value("append", false)) {
-            g_queue.clear();
-            g_left_in_step = 0;
-            g_queued_frames = 0;
+            lane.queue.clear();
+            lane.left_in_step = 0;
+            lane.queued_frames = 0;
         }
-        for (const Step& s : steps) g_queue.push_back(s);
-        g_queued_frames += frames;
+        for (const Step& s : steps) lane.queue.push_back(s);
+        lane.queued_frames += frames;
     }
     json out{{"steps", steps.size()}, {"frames", frames}, {"pad_frame", g_pad_frames.load()}};
     if (a.value("wait", false) && frames > 0) {
-        const bool done = wait_for([] { return g_queued_frames.load() <= 0; }, std::min(60.0, frames / 20.0 + 5.0));
+        const bool done = wait_for([&lane] { return lane.queued_frames.load() <= 0; }, std::min(60.0, frames / 20.0 + 5.0));
         out["finished"] = done;
         out["frame"] = (long long)frame_hooks::frames();
     }
@@ -348,7 +364,7 @@ void input_frame() {
 
 json input_status() {
     std::lock_guard<std::mutex> lock(g_mutex);
-    return json{{"input_frames_queued", g_queued_frames.load()}, {"paused", g_paused}, {"stepping", g_step_left.load()}};
+    return json{{"input_frames_queued", g_lanes[0].queued_frames.load()}, {"paused", g_paused}, {"stepping", g_step_left.load()}};
 }
 
 void register_input() {
@@ -362,6 +378,7 @@ void register_input() {
     json props = step_props;
     props["sequence"] = json{{"type", "array"}, {"items", json{{"type", "object"}, {"properties", step_props}}},
                              {"description", "steps one after another (a step without buttons = a gap)"}};
+    props["player"] = prop("integer", "whose pad: 1 (default), 2-4 = local co-op's players");
     props["append"] = prop("boolean", "add after what's queued (default: replace it)");
     props["release"] = prop("boolean", "drop everything queued");
     props["wait"] = prop("boolean", "return when the input has run (default false)");

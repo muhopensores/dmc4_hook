@@ -70,5 +70,7 @@ void detour_kb_cam_y2();
 void detour_vib();
 void detour_vib_stop();
 void __stdcall game_tick();
+// each stand-in pad after a frame's fill (game thread): the debug server's input tool adds a player's queued input there
+extern void (*after_fill)(int control, uintptr_t pad);
 
 } // namespace coop_pads

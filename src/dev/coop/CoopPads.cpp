@@ -403,6 +403,8 @@ void stop_all() {
     }
 }
 
+void (*after_fill)(int control, uintptr_t pad) = nullptr;
+
 void __stdcall game_tick() {
     LARGE_INTEGER now, freq;
     QueryPerformanceCounter(&now);
@@ -434,6 +436,7 @@ void __stdcall game_tick() {
         }
         stand_in_connected[c] = ok;
         fill_stand_in(c, pad, ok ? &st.Gamepad : nullptr);
+        if (after_fill) after_fill(c, (uintptr_t)pad);
 
         if (!ok) {
             continue;
