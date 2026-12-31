@@ -44,7 +44,12 @@ uintptr_t unit(uint32_t shell);                // the game unit, 0 when gone
 void set_speed(uint32_t shell, float rate);    // its cWorkRate multiplier (1 = normal)
 void* fields(uint32_t shell);                  // the class's state, nullptr when gone
 uintptr_t owner(uint32_t shell);
-uintptr_t owner_of_unit(uintptr_t unit);       // by the game unit: 0 when it isn't one of these shells
+uintptr_t owner_of_unit(uintptr_t unit);       // by the game unit: 0 when it isn't one of these shells, nor adopted
+// other hit shapes of the hook's own (attack_sphere, MoveDef's <shell>): whose they are, for owner_of_unit. Until 2026-12-31
+// nobody's: in co-op their hits counted for player 1, and in PvP they passed through players
+void adopt(uintptr_t unit, uintptr_t owner);
+void disown(uintptr_t unit);                   // in its destructor
+bool adopted(uintptr_t unit);
 int class_of(uint32_t shell);                  // -1 when gone
 bool get_pos(uint32_t shell, float* pos3);
 void set_pos(uint32_t shell, const float* pos3);

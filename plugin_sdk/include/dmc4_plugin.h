@@ -43,7 +43,7 @@ extern "C" {
 #endif
 
 #define DMC4_PLUGIN_ABI 1          /* breaking changes: a plugin built for another ABI isn't loaded */
-#define DMC4_PLUGIN_API_VERSION 71 /* additions: functions appended to dmc4_api (and to the tables it points to) */
+#define DMC4_PLUGIN_API_VERSION 72 /* additions: functions appended to dmc4_api (and to the tables it points to) */
 
 #define DMC4_PLUGIN_EXPORT DMC4_EXTERN_C __declspec(dllexport)
 #define DMC4_PLUGIN_ABI_EXPORT() DMC4_PLUGIN_EXPORT uint32_t dmc4_plugin_abi(void) { return DMC4_PLUGIN_ABI; }
@@ -569,7 +569,7 @@ typedef struct dmc4_players_api {
     /* slow time (dmc4_hook sdk/SlowTime, a witch time; a perfect dodge is the usual reason, but any will do): a short
      * slow of everything, the player included, then the enemies and the stage stay slow while the player runs at full
      * speed, his own shells slowed, with after-images. Each phase has a hook setting (the Plugins panel). 1 = started,
-     * 0 = both phases off or netplay */
+     * 0 = both phases off, or more than one player in (co-op, PvP, netplay) */
     int (*slow_time)(void* player);
     /* ---- version 27: player 1's pick, rollback ----
      * (character numbers follow plugin load order: between machines or runs, name characters by character_name) */
@@ -696,7 +696,7 @@ typedef struct dmc4_players_api {
     /* slow time's freeze alone (slow_time's first phase: everything, the player included, slowed for a moment, with its
      * grade), without the world phase after it: for a character whose dodge shouldn't give a witch time (Ryu's just
      * dodge, the user 2026-12-21). Follows the freeze's own setting ("Slow time: everything"). 1 = started, 0 = that
-     * setting off or netplay */
+     * setting off, or more than one player in */
     int (*slow_freeze)(void* player);
     /* ---- version 49 ---- */
     /* any unit's hit points and maximum (into *max, may be NULL): a player's (hit_points), or an enemy's on the enemy
@@ -759,6 +759,18 @@ typedef struct dmc4_players_api {
     /* render->camera for the view of this player (a clone: its owner's): in a split screen each has his own. 0 = he has
      * none now */
     int (*view_camera)(void* player, float view[16], float proj[16]);
+    /* ---- version 72: holding another player (co-op's PvP) ----
+     * a coded grab on an opponent (is_opponent), as enemy_hold is for enemies. Call it every tick from the holder's side:
+     * he stands at pos3 (his feet, game cm) turned to `yaw` (body_tilt turns him further), can't act, takes damage without
+     * flinching, isn't pushed or stopped by the stage. It starts only when a hit of the holder's got through to him within
+     * the last `within` ticks (one he dodged or guarded doesn't count), and not while he is invincible, held by someone, or
+     * for 2 s after his last grab. Not called for 4 ticks: he drops. 1 = held now, 0 = refused */
+    int (*hold_opponent)(void* victim, void* holder, int within, const float* pos3, float yaw);
+    /* the motion he plays while held (a motion word for him: motion_set_word); the pose he had until the first */
+    void (*held_motion)(void* victim, int motion, float interp, float start, float speed);
+    /* ends the hold: thrown = 1 he flies along `yaw`, lands and gets up (12 frames of super armor first, so the throw's own
+     * hits only hurt); 0 = back on his feet, or falling when he's in the air */
+    void (*hold_release)(void* victim, int thrown, float yaw);
 } dmc4_players_api;
 
 #define DMC4_TAUNT_START 0

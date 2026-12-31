@@ -64,6 +64,15 @@ inline constexpr float grab_window = 0.5f;   // seconds after a hit reaction end
 inline constexpr int flinch[3][5] = {{-1, -1, 3, 2, 1}, {-1, -1, -1, 3, 2}, {-1, -1, 1, 1, 1}};
 inline constexpr int blow[3][5]   = {{-1, -1, -1, 2, 1}, {-1, -1, -1, 3, 1}, {-1, -1, -1, 2, 1}};
 
+// Holds by a coded move (plugins: Ryu's Izuna Drop, Guillotine Throw, water prison, tornado; players->hold_opponent):
+// the held player is a victim like Nero's Buster's (damage action, type 0x20, super armor, no pushes, the grab grace
+// after it), but the holder's code places him every tick and picks his motions. A hold needs a hit of the holder's that got
+// through within the last `within` ticks (counted where uDamage::calc runs: a dodged or guarded hit never gets there), so
+// whatever guards or dodges the hit escapes the grab. Not renewed for a few ticks, he drops.
+bool hold(uintptr_t player, uintptr_t holder, int within, const float* pos3, float yaw);
+void held_motion(uintptr_t player, int motion, float interp, float start, float speed);
+void hold_release(uintptr_t player, bool thrown, float yaw);   // thrown: he flies along yaw; else footwork (falls when in the air)
+
 std::optional<std::string> install();   // the hooks; an error text on failure
 void sim_tick();                        // each game tick (Coop's tick, re-simulated ones too): the players' targets, the holds
 void tick();                            // game thread, once a frame: the em_dante rows in while PvP hits is on

@@ -73,6 +73,11 @@ const Data* data_for(const std::string& col, const std::string& atk) {
     return d.col_res && d.atk_res ? &g_data.back() : nullptr;
 }
 
+struct Adopted { uintptr_t unit, owner; };
+constexpr int kMostAdopted = 64;
+Adopted g_adopted[kMostAdopted] = {};
+uint32_t g_next_adopted = 0;
+
 bool alive(uintptr_t u) {                       // a unit still moving (states 3 / 4 = dying, its memory still there)
     const uint32_t s = u ? at<uint32_t>(u, 4) & 7 : 0;
     return s == 1 || s == 2;
@@ -385,7 +390,32 @@ uintptr_t owner_of_unit(uintptr_t unit) {
     Lock lock;
     for (const Slot& slot : g_slots)
         if (slot.unit == unit) return reinterpret_cast<const Shell*>(unit)->owner;
+    for (const Adopted& shape : g_adopted)
+        if (shape.unit == unit) return shape.owner;
     return 0;
+}
+void adopt(uintptr_t unit, uintptr_t owner) {
+    if (!unit || !owner) return;
+    init_lock();
+    Lock lock;
+    Adopted* place = &g_adopted[g_next_adopted++ % kMostAdopted];   // (all taken: the oldest)
+    for (Adopted& shape : g_adopted)
+        if (!shape.unit) { place = &shape; break; }
+    *place = {unit, owner};
+}
+void disown(uintptr_t unit) {
+    init_lock();
+    Lock lock;
+    for (Adopted& shape : g_adopted)
+        if (shape.unit == unit) shape = {};
+}
+bool adopted(uintptr_t unit) {
+    if (!unit) return false;
+    init_lock();
+    Lock lock;
+    for (const Adopted& shape : g_adopted)
+        if (shape.unit == unit) return true;
+    return false;
 }
 int class_of(uint32_t h) { Shell* s = get(h); return s ? s->cls : -1; }
 

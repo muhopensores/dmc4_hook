@@ -1,6 +1,7 @@
 #include "../../sdk/Clones.hpp"
 #include "../../sdk/NoPush.hpp"
 #include "CoopPvp.hpp"
+#include "../../sdk/PlayerShells.hpp"
 #include "Coop.hpp"
 #include "CoopContext.hpp"
 #include "../../mod.hpp"
@@ -76,6 +77,7 @@ constexpr uintptr_t kHandCtrlNero    = 0x1B84;     // its Nero (uPlWpRightHand::
 constexpr uintptr_t kHandCtrlMode    = 0x137C;     // 1 Snatch, 3 Buster
 constexpr int       kModeSnatch      = 1;
 constexpr int       kModeBuster      = 3;
+constexpr int       kModeCoded       = 5;          // ours: held by a coded move (coop_pvp::hold)
 constexpr int       kReactSnatch     = 3;          // what uPlayerDanteBoss::grabMessage 0x7C5BC0 returns: Nero pulls the target
 constexpr int       kReactBuster     = 9;          // the boss's first Buster reaction: Nero's mvAtckSGScare / SGAScare
 
@@ -507,6 +509,12 @@ struct Victim {
     uint32_t armor = 0;         // the victim's own uDamage mState bits 0-2, put back on release
     bool armored = false;
     bool near_pull = false;     // Snatch: pulled from within 300 cm (onto Nero, landing without the slide)
+    // kModeCoded
+    Vec3 place = {};
+    float yaw = 0.0f;
+    float renewed = 0.0f;       // ticks left before a hold nobody renews ends
+    float armor_left = 0.0f;    // frames of super armor after the throw: its hits hurt without changing his flight
+    bool stage_off = false;     // his stage collision is off (he may be upside down, his feet under the floor)
 };
 
 // Super armor while thrown, as the boss: uPlayerDanteBoss::damageMessage 0x7C54A0 -> setStatusSuperArmor 0x7C5B10 sets
@@ -531,11 +539,32 @@ void armor_off(uintptr_t player, Victim& v) {
     }
 }
 
+// mEnableScrHitForce (0 = the stage doesn't stop him), off while a coded move places him
+constexpr uintptr_t kStageHits = 0x150D;
+
+void stage_hits_off(uintptr_t player, Victim& v) {
+    v.stage_off = true;
+    at<uint8_t>(player, kStageHits) = 0;
+}
+
+void stage_hits_on(uintptr_t player, Victim& v) {
+    if (v.stage_off) {
+        at<uint8_t>(player, kStageHits) = 1;
+        v.stage_off = false;
+    }
+}
+
+// The last hit of another player that got through on each player (damage calc ran: not dodged, not guarded).
+struct Landed { uintptr_t attacker = 0; uint32_t tick = 0; };
+Landed last_landed[coop::kMaxPlayers];
+uint32_t hold_tick = 0;
+
 // Why the last hold ended (Diagnostics): the reason, how long it lasted, and the grabbing Nero's state then.
 enum HoldEnd { HOLD_NONE, HOLD_NO_MOTION, HOLD_NO_GRABBER, HOLD_PVP_OFF, HOLD_LET_GO, HOLD_MOTION_END, HOLD_LANDED,
-               HOLD_FELL, HOLD_THROWN };
+               HOLD_FELL, HOLD_THROWN, HOLD_CODED };
 const char* kHoldEndNames[] = {"-", "victim motion didn't load", "grabber gone", "PvP off", "Nero let go",
-                               "victim motion ended", "landed (Snatch)", "airborne end (Snatch)", "thrown (Buster done)"};
+                               "victim motion ended", "landed (Snatch)", "airborne end (Snatch)", "thrown (Buster done)",
+                               "a coded move's hold ran out"};
 constexpr uintptr_t kReactionFn = 0xD66C;   // uPlayerNero: the grab reaction function (mvAtckSGScare ...), 0 = none
 constexpr uintptr_t kActPhase   = 0x1504;   // uPlayer::mBdyAction[1].phase
 struct HoldDiag {
@@ -639,7 +668,7 @@ bool stunned(uintptr_t player) {
     }
 }
 
-// A Gerb jump's hitbox (dmc4_hook's GerbShell) builds its attack group itself, so setVsAttr never runs on it, and it
+// A Gerb jump's hitbox (dmc4_hook's GerbShell), attack_sphere's and MoveDef's <shell>: each builds its attack group itself, so setVsAttr never runs on it, and it
 // writes its kind's mask back every tick (its unit line runs before the collision pass): the attacks-players bit goes
 // on here, at the start of the attack pass (checkAttackMain 0x47BC53, before its eight checkAttackProcess calls), for
 // its groups in the attack chains of sides 0 and 1.
@@ -655,7 +684,8 @@ void __stdcall arm_gerb_shells(uintptr_t game) {
     for (int kind = 0; kind < 2; kind++) {
         for (uintptr_t g = chains[kind * 4 + 0]; g; g = at<uintptr_t>(g, kGroupNext)) {
             const uintptr_t mgr = at<uintptr_t>(g, kGroupMgr);
-            if (mgr && gerb::shell_owner(at<uintptr_t>(mgr, kMgrReport))) {
+            const uintptr_t reported = mgr ? at<uintptr_t>(mgr, kMgrReport) : 0;
+            if (reported && (gerb::shell_owner(reported) || player_shells::adopted(reported))) {
                 at<uint32_t>(g, kGroupVsAttr) |= kAttacksPlayers;
             }
         }
@@ -1046,6 +1076,20 @@ bool victim_move_impl(uintptr_t player) {
         release_blown(player, v);
         return true;
     }
+    if (v.kind == kModeCoded) {
+        v.renewed -= 1.0f;
+        if (v.renewed < 0.0f) {
+            note_hold_end(v, player, HOLD_CODED);
+            release_blown(player, v);
+            return true;
+        }
+        at<float>(player, kDelta) = at<float>(g, kDelta);
+        stop(player);
+        at<Vec3>(player, kPos) = v.place;
+        face(player, v.yaw);
+        set_coll_init_pos(player);
+        return true;
+    }
     const float dt = at<float>(player, kDelta);
     Vec3& pos = at<Vec3>(player, kPos);
     const Vec3 gpos = at<Vec3>(g, kPos);
@@ -1399,6 +1443,7 @@ void __stdcall defend_begin(uintptr_t damage, uintptr_t attack_group, uintptr_t 
     pvp_attacker = coop::players[attacker].unit;
     pvp_attack_group = attack_group;
     pvp_victim = player;
+    last_landed[victim] = {pvp_attacker, hold_tick};
     const uintptr_t entry = at<uintptr_t>(damage, kDefendStatus);
     if (!entry || _strnicmp((const char*)entry, "no-deffend", 10) == 0) {
         return;
@@ -1805,6 +1850,8 @@ std::optional<std::string> install() {
     // search read its model, null: a crash), and the holds, grab timers, bombs and banks decide what the next frames do.
     rollback::add_range("Coop PvP lock-on targets", lock_targets, sizeof lock_targets);
     rollback::add_range("Coop PvP holds", victims, sizeof victims);
+    rollback::add_range("Coop PvP landed hits", last_landed, sizeof last_landed);
+    rollback::add_range("Coop PvP hold tick", &hold_tick, sizeof hold_tick);
     rollback::add_range("Coop PvP grabbed", was_grabbed, sizeof was_grabbed);
     rollback::add_range("Coop PvP grab grace", grace_left, sizeof grace_left);
     rollback::add_range("Coop PvP grab window", window_left, sizeof window_left);
@@ -1816,6 +1863,7 @@ std::optional<std::string> install() {
 
 // A held player who left the grab another way (died, a stage change, the action changed) gets his own armor bits back.
 void victims_tick() {
+    ++hold_tick;
     for (int i = 0; i < coop::kMaxPlayers; i++) {
         Victim& v = victims[i];
         const uintptr_t unit = i < (int)Coop::player_num ? coop::players[i].unit : 0;
@@ -1841,10 +1889,90 @@ void victims_tick() {
             v = {};
             continue;
         }
+        if (!v.active && v.armor_left > 0.0f && at<int>(pl, kActionNo) == kActionDamage) {   // just thrown by a coded move
+            v.armor_left -= at<float>(pl, kDelta);
+            continue;
+        }
         if (!v.active || at<int>(pl, kActionNo) != kActionDamage || at<int>(pl, kDamageType) != kDmgPvpGrab) {
             armor_off(pl, v);
+            stage_hits_on(pl, v);
             v.active = false;
         }
+    }
+}
+
+bool hold(uintptr_t player, uintptr_t holder, int within, const float* pos3, float yaw) {
+    const int i = active() && player ? body_player(player) : -1;
+    const int h = i >= 0 && holder ? body_player(holder) : -1;
+    if (i < 0 || h < 0 || i == h || !pos3) {
+        return false;
+    }
+    Victim& v = victims[i];
+    const bool held = v.active && at<int>(player, kActionNo) == kActionDamage && at<int>(player, kDamageType) == kDmgPvpGrab;
+    if (held && (v.kind != kModeCoded || v.grabber != holder)) {
+        return false;   // somebody else's
+    }
+    if (!held) {
+        const Landed& hit = last_landed[i];
+        if (grace_left[i] > 0.0f || grab_refused(player) || victims[h].active ||
+            hit.attacker != holder || hold_tick - hit.tick > (uint32_t)std::max(within, 0)) {
+            return false;
+        }
+        armor_off(player, v);
+        v = {};
+        v.active = true;
+        v.kind = kModeCoded;
+        v.grabber = holder;
+        armor_on(player, v);
+        stage_hits_off(player, v);
+        hold_diag.holds++;
+        at<int>(player, kDamageType) = kDmgPvpGrab;
+        set_action_damage(player);
+        at<uintptr_t>(player, kDamageActor) = holder;
+    }
+    constexpr float kUnrenewed = 4.0f;
+    v.renewed = kUnrenewed;
+    v.place = {pos3[0], pos3[1], pos3[2]};
+    v.yaw = std::remainder(yaw, 2.0f * kPi);
+    stop(player);
+    at<Vec3>(player, kPos) = v.place;
+    face(player, v.yaw);
+    set_coll_init_pos(player);
+    return true;
+}
+
+void held_motion(uintptr_t player, int motion, float interp, float start, float speed) {
+    const int i = player ? body_player(player) : -1;
+    if (i < 0 || !victims[i].active || victims[i].kind != kModeCoded || motion < 0) {
+        return;
+    }
+    devil4_sdk::borrow_ctn((void*)player, 0, 0);   // for the request; the end-only script replaces it next tick (play)
+    victims[i].script = true;
+    devil4_sdk::indexed_anim_call((uint32_t)motion, (uPlayer_old*)player, 0, speed, start, interp);
+}
+
+void hold_release(uintptr_t player, bool thrown, float yaw) {
+    const int i = player ? body_player(player) : -1;
+    if (i < 0 || !victims[i].active || victims[i].kind != kModeCoded) {
+        return;
+    }
+    Victim& v = victims[i];
+    note_hold_end(v, player, HOLD_THROWN);
+    stage_hits_on(player, v);
+    if (!thrown && landed(player)) {
+        release_footwork(player, v);
+        return;
+    }
+    constexpr float kThrownArmor = 12.0f;
+    if (thrown) {
+        face(player, std::remainder(yaw + kPi, 2.0f * kPi));   // he flies away from where he faces
+    }
+    const uint32_t own_armor = v.armor;
+    release_blown(player, v);
+    if (thrown) {
+        armor_on(player, v);
+        v.armor = own_armor;
+        v.armor_left = kThrownArmor;
     }
 }
 
@@ -1896,6 +2024,7 @@ void stage_end() {
     rows_tried = false;
     for (uintptr_t& b : victim_bank) b = 0;
     for (Victim& v : victims) v = {};
+    for (Landed& hit : last_landed) hit = {};
 }
 
 bool grabs_ready() {

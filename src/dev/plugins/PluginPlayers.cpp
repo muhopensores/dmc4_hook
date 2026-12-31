@@ -27,6 +27,7 @@
 #include "../../sdk/CameraFocus.hpp"
 #include "../../sdk/SlowTime.hpp"
 #include "../../sdk/ShellOwner.hpp"
+#include "../../sdk/PlayerShells.hpp"
 #include "../../sdk/CharacterSelect.hpp"
 #include "../../sdk/Rollback.hpp"
 #include "../../sdk/MotionRegistry.hpp"
@@ -38,6 +39,7 @@
 #include "../../sdk/NoPush.hpp"
 #include "../../sdk/SpineAim.hpp"
 #include "../coop/CoopContext.hpp"
+#include "../coop/CoopPvp.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -709,6 +711,7 @@ struct PointShell : CustomUnit<PointShell> {
         mt_yaw_quat(0.0f, this->mQuat);
     }
     void destructor(uint32_t flag) {
+        player_shells::disown(reinterpret_cast<uintptr_t>(this));
         if (rsrc) devil4_sdk::release_resource((cResource*)rsrc);
         ((void(__fastcall*)(uCollisionMgr*, int))kCollMgrDtor)(&coll, 0);
         CustomActor::destructor(flag);
@@ -752,10 +755,12 @@ int __cdecl attack_sphere(void* player, const float* pos3, float radius, const c
         devil4_sdk::release_resource((cResource*)rsrc);
         return 0;
     }
-    if (!PointShell::spawn(0x12, pos3, radius, rsrc, a, life)) {   // unit line 18: shells
+    const PointShell* made = PointShell::spawn(0x12, pos3, radius, rsrc, a, life);   // unit line 18: shells
+    if (!made) {
         devil4_sdk::release_resource((cResource*)rsrc);   // the shell holds the reference only once it exists
         return 0;
     }
+    player_shells::adopt(reinterpret_cast<uintptr_t>(made), reinterpret_cast<uintptr_t>(player));
     return 1;
 }
 
@@ -1334,6 +1339,16 @@ int __cdecl camera_focus_add(dmc4_plugin* self, int (*fn)(void*, float*, int, vo
 
 // version 71
 int __cdecl is_opponent(void* player, void* unit) { return player_info::is_opponent((uintptr_t)player, (uintptr_t)unit) ? 1 : 0; }
+// version 72
+int __cdecl hold_opponent(void* victim, void* holder, int within, const float* pos3, float yaw) {
+    return actor(victim) && actor(holder) && coop_pvp::hold((uintptr_t)victim, (uintptr_t)holder, within, pos3, yaw) ? 1 : 0;
+}
+void __cdecl held_motion(void* victim, int motion, float interp, float start, float speed) {
+    if (actor(victim)) coop_pvp::held_motion((uintptr_t)victim, motion, interp, start, speed);
+}
+void __cdecl hold_release(void* victim, int thrown, float yaw) {
+    if (actor(victim)) coop_pvp::hold_release((uintptr_t)victim, thrown != 0, yaw);
+}
 int __cdecl view_camera(void* player, float view[16], float proj[16]) {
     const uintptr_t owner = clones::owner_of((uintptr_t)player);
     const int index = player_info::index_of(owner ? owner : (uintptr_t)player);
@@ -1453,6 +1468,9 @@ const dmc4_players_api g_players = {
     enemy_drain,
     is_opponent,
     view_camera,
+    hold_opponent,
+    held_motion,
+    hold_release,
 };
 
 } // namespace

@@ -3,6 +3,7 @@
 #include "../../sdk/Devil4.hpp"
 #include "../../sdk/sMediator.hpp"
 #include "../../sdk/DebugDraw.hpp"
+#include "../../sdk/PlayerShells.hpp"
 #include <cmath>
 #include <cstring>
 
@@ -82,6 +83,7 @@ AttackShell::AttackShell(const xmlmove::Shell& def_, uintptr_t owner_, const glm
 
 void AttackShell::destructor(uint32_t flag) {
     --g_alive;
+    player_shells::disown(reinterpret_cast<uintptr_t>(this));
     coll_mgr_dtor(&coll);              // releases the groups and the .atk reference init_0 took
     CustomActor::destructor(flag);
 }
@@ -161,7 +163,9 @@ bool spawn_shell(const xmlmove::Shell& def, uintptr_t player, const glm::vec3& d
     if (def.knock == 1) yaw = at<float>(player, pl::mRotateNow);                          // facing
     else yaw = glm::length(level) > 1e-3f ? yaw_of(level) : at<float>(player, pl::mRotateNow);   // vertical: the facing
     yaw += def.knock_angle * 3.14159265f / 180.0f;
-    return AttackShell::spawn(def.unit_line, def, player, dir, yaw, move_id, serial) != nullptr;
+    const AttackShell* made = AttackShell::spawn(def.unit_line, def, player, dir, yaw, move_id, serial);
+    if (made) player_shells::adopt(reinterpret_cast<uintptr_t>(made), player);
+    return made != nullptr;
 }
 
 int shells_alive() { return g_alive; }
