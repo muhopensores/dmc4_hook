@@ -260,8 +260,11 @@ void __fastcall cockpit_move(uintptr_t cockpit, void*) {
 }
 
 int __fastcall cockpit_draw(uintptr_t cockpit, void*, uintptr_t draw) {
+    const Instance* instance = g_instances.empty() ? nullptr : find(cockpit);
+    // a character's own units are drawn over the pause menu (the game's HUD lies dimmed under it): nothing of it while paused
+    if (instance && devil4_sdk::is_paused()) return 0;
     const int result = reinterpret_cast<DrawFn>(g_original[kSlotDraw])(cockpit, nullptr, draw);
-    if (const Instance* instance = g_instances.empty() ? nullptr : find(cockpit)) {
+    if (instance) {
         for (int unit_index = 0; unit_index < instance->unit_count; ++unit_index) {
             const uintptr_t unit = instance->units[unit_index];
             __asm {
