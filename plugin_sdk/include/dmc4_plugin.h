@@ -43,7 +43,7 @@ extern "C" {
 #endif
 
 #define DMC4_PLUGIN_ABI 1          /* breaking changes: a plugin built for another ABI isn't loaded */
-#define DMC4_PLUGIN_API_VERSION 70 /* additions: functions appended to dmc4_api (and to the tables it points to) */
+#define DMC4_PLUGIN_API_VERSION 71 /* additions: functions appended to dmc4_api (and to the tables it points to) */
 
 #define DMC4_PLUGIN_EXPORT DMC4_EXTERN_C __declspec(dllexport)
 #define DMC4_PLUGIN_ABI_EXPORT() DMC4_PLUGIN_EXPORT uint32_t dmc4_plugin_abi(void) { return DMC4_PLUGIN_ABI; }
@@ -251,6 +251,11 @@ typedef struct dmc4_game_api {
      * Die, 4 Legendary Dark Knight. The damage between players and enemies follows it by itself (uDamage::calcEmPlCorrect /
      * calcPlEmCorrect); an enemy class reads it for how it fights */
     int (*difficulty)(void);
+    /* ---- version 71 ---- */
+    /* who hit this actor last (an enemy or a player): the player or the enemy behind the attack, a clone's owner for a
+     * clone's. With several players: whose kill it was. NULL = nobody known, or over 10 seconds ago. The first call starts
+     * the watch, so ask once early */
+    void* (*last_attacker)(void* actor);
 } dmc4_game_api;
 
 /* ---- player classes (api->players, version 10): new characters made from the game's ----
@@ -747,6 +752,13 @@ typedef struct dmc4_players_api {
      * most: it doesn't kill (least > 0). Nothing is taken while the hook's infinite health is on for enemies. Returns the
      * hit points left, -1 = not known (unit_hit_points) or a player */
     float (*enemy_drain)(void* enemy, float points, float least);
+    /* ---- version 71: several players ----
+     * `unit` is another player this one can hurt now: co-op's PvP is on and he is up. Enemies are on the enemy line (15);
+     * code that walks that line for targets asks this about the other players too (get(0) .. get(count() - 1)). 0 = no */
+    int (*is_opponent)(void* player, void* unit);
+    /* render->camera for the view of this player (a clone: its owner's): in a split screen each has his own. 0 = he has
+     * none now */
+    int (*view_camera)(void* player, float view[16], float proj[16]);
 } dmc4_players_api;
 
 #define DMC4_TAUNT_START 0
@@ -1273,6 +1285,13 @@ typedef struct dmc4_hud_api {
     /* the gold orbs the HUD shows (0-3, the game's own count), -1 in a game mode without them (not Heaven or Hell /
      * Hell and Hell: Dante's cockpit shows none then) */
     int (*gold_orbs)(void);
+
+    /* ---- version 71 ---- */
+
+    /* puts a sprite of this HUD on a point of the world (game cm) as its player's view shows it: writes the sprite's x / y
+     * and marks it, so that in a split screen it stays on that point (the other elements keep to the view's edges). Move x / y
+     * after it as you like, e.g. a bar under the mark. 0 = behind the camera: hide it */
+    int (*place_world)(void* hud, dmc4_hud_sprite* sprite, const float* point3);
 } dmc4_hud_api;
 
 /* ---- enemies (api->enemies, version 39): enemy classes on the exe's sample enemy uEmSample ----

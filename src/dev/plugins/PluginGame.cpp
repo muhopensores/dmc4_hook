@@ -7,6 +7,7 @@
 #include "PluginPlayers.hpp"
 #include "../../sdk/MtDTI.hpp"
 #include "../../sdk/HitSlow.hpp"
+#include "../../sdk/LastHit.hpp"
 #include <cstring>
 
 // Thin __cdecl wrappers: devil4_sdk's functions are mostly __stdcall and take C++ types; plugins get C types and NULL
@@ -254,6 +255,9 @@ float __cdecl enemy_hit_stop(void* enemy) {
     return held_enemy::alive(enemy) ? *reinterpret_cast<const float*>((uintptr_t)enemy + held_enemy::kHitStopTimer) : -1.0f;
 }
 
+// version 71
+void* __cdecl last_attacker(void* actor) { return reinterpret_cast<void*>(last_hit::attacker_of((uintptr_t)actor)); }
+
 float __cdecl model_transparency(void* model, const float* set) {
     constexpr uintptr_t kTransparency = 0xE20;   // uDevil4Model::mTransparency (draw 0x522DC0 skips it at <= 0)
     if (!model || !is_kind_of(model, "uDevil4Model")) return -1.0f;
@@ -317,6 +321,7 @@ const dmc4_game_api g_game = {
     enemy_slow,
     enemy_hit_stop,
     difficulty,
+    last_attacker,
 };
 
 } // namespace

@@ -4,6 +4,7 @@
 #include "../../sdk/Cam.hpp"
 #include "../../mod.hpp"
 #include <algorithm>
+#include <cmath>
 #include <memory>
 
 #pragma push_macro("naked")
@@ -72,8 +73,27 @@ thread_local Box boxes[kMaxBoxes];
 thread_local int box_count = 0;
 thread_local int box_cur = -1;   // the group the sprites go to now
 
+// A sprite a plugin put on a point of the world (place_world): its element isn't fitted to an edge of the view but to its
+// own point, which scales with the view. Marked in the sprite itself (the layout's padding after its blend words), so the
+// draw threads need no list.
+constexpr uintptr_t kSpriteWorldMark = 0x1E, kSpriteX = 0x28, kSpriteY = 0x2C;
+constexpr uint16_t kWorldMark = 0x5750;
+constexpr float kHudWidth = 1280.0f, kHudHeight = 720.0f;   // the layouts' pixels
+thread_local uint8_t world_element = 0;                     // the element drawing now is one
+thread_local float world_x = 0.0f, world_y = 0.0f;          // its point (HUD units)
+
 void __stdcall mark_group() {
     group_new = 1;
+    world_element = 0;
+}
+
+void __stdcall mark_element(uintptr_t sprite) {
+    group_new = 1;
+    world_element = scaling && *reinterpret_cast<const uint16_t*>(sprite + kSpriteWorldMark) == kWorldMark ? 1 : 0;
+    if (world_element) {
+        world_x = (float)*reinterpret_cast<const int32_t*>(sprite + kSpriteX) * kSubpixel;
+        world_y = (float)*reinterpret_cast<const int32_t*>(sprite + kSpriteY) * kSubpixel;
+    }
 }
 
 // Readout of the last fitted draw of each player's HUD pieces (Coop > Diagnostics).
@@ -279,6 +299,14 @@ void __stdcall scale_corners(float* corners) {
     if (!scaling) {
         return;
     }
+    if (world_element) {
+        const float place_x = world_x * view_w / full_w, place_y = world_y * view_h / full_h;
+        for (int v = 0; v < 4; v++) {
+            corners[v * 4 + 0] = place_x + (corners[v * 4 + 0] - world_x) * active_scale;
+            corners[v * 4 + 1] = place_y + (corners[v * 4 + 1] - world_y) * active_scale;
+        }
+        return;
+    }
     float x0 = corners[0], x1 = corners[0], y0 = corners[1], y1 = corners[1];
     for (int v = 1; v < 4; v++) {
         x0 = std::min(x0, corners[v * 4 + 0]);
@@ -335,12 +363,13 @@ void __stdcall scale_corners(float* corners) {
     }
 }
 
-// Entries of an element and a text: the next sprite starts a group.
+// Entries of an element (esi = its sprMap) and a text: the next sprite starts a group.
 naked_extern void detour_element() {
     __asm {
         pushfd
         pushad
-        call mark_group
+        push esi              // the element's sprMap
+        call mark_element
         popad
         popfd
         jmp dword ptr [element_original]
@@ -383,6 +412,33 @@ void draw_diag() {
         ImGui::Text(_("   sprites x %.0f..%.0f y %.0f..%.0f, anchors x L%d M%d R%d y T%d M%d B%d"), d.min_x, d.max_x, d.min_y,
                     d.max_y, d.anchors_x[0], d.anchors_x[1], d.anchors_x[2], d.anchors_y[0], d.anchors_y[1], d.anchors_y[2]);
     }
+}
+
+bool place_world(uintptr_t hud, uintptr_t sprite, const float* point) {
+    const sCamera* cams = *reinterpret_cast<sCamera* const*>(kCameraSystem);
+    if (!hud || !sprite || !point || !cams) {
+        return false;
+    }
+    const sCamera_ViewPort& vp = cams->viewports[piece_slot(hud)];
+    if (!vp.mpCamera) {
+        return false;
+    }
+    const float* v = &vp.mViewMat.m1.x;
+    const float* p = &vp.mProjMat.m1.x;
+    float view[4], clip[4];
+    for (int c = 0; c < 4; c++) {
+        view[c] = point[0] * v[c] + point[1] * v[4 + c] + point[2] * v[8 + c] + v[12 + c];
+    }
+    for (int c = 0; c < 4; c++) {
+        clip[c] = view[0] * p[c] + view[1] * p[4 + c] + view[2] * p[8 + c] + view[3] * p[12 + c];
+    }
+    if (clip[3] <= 1.0f) {   // behind the camera
+        return false;
+    }
+    *reinterpret_cast<int32_t*>(sprite + kSpriteX) = (int32_t)std::lround((clip[0] / clip[3] * 0.5f + 0.5f) * kHudWidth);
+    *reinterpret_cast<int32_t*>(sprite + kSpriteY) = (int32_t)std::lround((0.5f - clip[1] / clip[3] * 0.5f) * kHudHeight);
+    *reinterpret_cast<uint16_t*>(sprite + kSpriteWorldMark) = kWorldMark;
+    return true;
 }
 
 void after_update(uintptr_t unit) {

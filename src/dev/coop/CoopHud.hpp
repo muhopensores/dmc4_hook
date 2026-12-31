@@ -28,6 +28,10 @@ extern bool split_shown;  // the views are split now (Coop's update_split; the H
 std::optional<std::string> install();   // the hooks; an error text on failure
 // Called after a unit's update, still in its player's context.
 void after_update(uintptr_t unit);
+// Puts a HUD piece's sprite (a layout's sprMap) on a point of the world (game cm) as the view it draws in shows it, and
+// marks it so: in a shared view it keeps to that point, shrunk round it, where other elements keep to an edge. Its x / y
+// may be moved after (a bar under the mark). False = behind the camera, or no view: nothing changed.
+bool place_world(uintptr_t hud, uintptr_t sprite, const float* point);
 // Readout (Coop > Diagnostics): sizes, the cockpit sprites' range, the anchors picked.
 void draw_diag();
 

@@ -10,6 +10,7 @@
 #include "../../sdk/MoveRegistry.hpp"
 #include "../../sdk/OwnObject.hpp"
 #include "../../sdk/Clones.hpp"
+#include "../../sdk/Cam.hpp"
 #include "../../sdk/Bindings.hpp"
 #include "../../sdk/uPlayer.hpp"
 #include "../../sdk/ModelCns.hpp"
@@ -1331,6 +1332,18 @@ int __cdecl camera_focus_add(dmc4_plugin* self, int (*fn)(void*, float*, int, vo
     return (int)g_camera_focus_callbacks.size();
 }
 
+// version 71
+int __cdecl is_opponent(void* player, void* unit) { return player_info::is_opponent((uintptr_t)player, (uintptr_t)unit) ? 1 : 0; }
+int __cdecl view_camera(void* player, float view[16], float proj[16]) {
+    const uintptr_t owner = clones::owner_of((uintptr_t)player);
+    const int index = player_info::index_of(owner ? owner : (uintptr_t)player);
+    const sCamera* cameras = *reinterpret_cast<const sCamera* const*>(0x00E552D4);   // sCamera::mpInstance
+    if (index < 0 || !cameras || !cameras->viewports[index].mpCamera) return 0;      // (player i's view is viewport i)
+    if (view) std::memcpy(view, &cameras->viewports[index].mViewMat, 16 * sizeof(float));
+    if (proj) std::memcpy(proj, &cameras->viewports[index].mProjMat, 16 * sizeof(float));
+    return 1;
+}
+
 const dmc4_players_api g_players = {
     sizeof(dmc4_players_api),
     count,
@@ -1438,6 +1451,8 @@ const dmc4_players_api g_players = {
     taunt,
     foot_ik_sole,
     enemy_drain,
+    is_opponent,
+    view_camera,
 };
 
 } // namespace

@@ -3,6 +3,8 @@
 #include "../dev/coop/Coop.hpp"
 #include "../dev/coop/CoopPads.hpp"
 #include "../dev/coop/CoopHud.hpp"
+#include "../dev/coop/CoopPvp.hpp"
+#include "Clones.hpp"
 #include "../mods/ViewportWindow.hpp"
 #include "Cam.hpp"
 #include "FrameHooks.hpp"
@@ -63,6 +65,20 @@ __declspec(naked) void asm_is_player() {
     }
 }
 #pragma pop_macro("naked")
+
+bool is_opponent(uintptr_t player, uintptr_t unit) {
+    constexpr uintptr_t kParamTable = 0x1E9C, kIsDead = 0x1E82;   // uPlayer: set up by his first update; dead
+    if (!Coop::mod_enabled || !coop_pvp::hits || !player || !unit || player == unit) {
+        return false;
+    }
+    const int other = index_of(unit);
+    if (other < 0) {
+        return false;
+    }
+    const uintptr_t owner = index_of(player) < 0 ? clones::owner_of(player) : 0;
+    return other != index_of(owner ? owner : player) && *reinterpret_cast<const uintptr_t*>(unit + kParamTable) &&
+           !*reinterpret_cast<const uint8_t*>(unit + kIsDead);
+}
 
 bool has_keyboard(uintptr_t player) {
     const int i = index_of(player);

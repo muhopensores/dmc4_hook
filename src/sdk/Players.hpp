@@ -15,6 +15,9 @@ bool __stdcall is_player(uintptr_t unit);   // index_of(unit) >= 0
 // For asm hooks, in place of comparing with sMediator::mpPlayer: the unit in eax; returns ZF clear (jnz) for a player,
 // set (jz) for anything else. Keeps every register, eax included, and xmm0-xmm7.
 void asm_is_player();
+// `unit` is another player `player` can hurt now: co-op's PvP hits are on and he is up. False for himself, his clones and
+// without PvP
+bool is_opponent(uintptr_t player, uintptr_t unit);
 bool has_keyboard(uintptr_t player);   // the keyboard's keys are this player's (co-op's Keyboard setting)
 uintptr_t keyboard_player();           // the player who has the keyboard (0 = nobody, or not in a stage)
 int  count();                          // players in the stage (1 without co-op, 0 outside a stage)

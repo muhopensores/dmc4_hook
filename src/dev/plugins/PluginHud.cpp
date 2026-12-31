@@ -6,6 +6,7 @@
 #include "../../sdk/Menus.hpp"
 #include "../../sdk/Devil4.hpp"
 #include "../../sdk/sMediator.hpp"
+#include "../coop/CoopHud.hpp"
 #include <vector>
 
 namespace plugins {
@@ -72,6 +73,11 @@ int __cdecl gold_orbs() {
     return count < 0 ? 0 : count > 3 ? 3 : count;
 }
 
+// version 71
+int __cdecl place_world(void* hud, dmc4_hud_sprite* placed, const float* point) {
+    return coop_hud::place_world((uintptr_t)hud, (uintptr_t)placed, point) ? 1 : 0;
+}
+
 const dmc4_hud_api g_hud = {
     sizeof(dmc4_hud_api),
     set_tick,
@@ -82,6 +88,7 @@ const dmc4_hud_api g_hud = {
     frame_part_count,
     keep_shown,
     gold_orbs,
+    place_world,
 };
 
 } // namespace

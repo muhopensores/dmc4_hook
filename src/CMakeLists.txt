@@ -663,6 +663,8 @@ set(SDK_SRC
     sdk/Cockpits.cpp
     sdk/HitSlow.hpp
     sdk/HitSlow.cpp
+    sdk/LastHit.hpp
+    sdk/LastHit.cpp
     sdk/ResourceHooks.hpp
     sdk/ResourceHooks.cpp
     sdk/EnemyClasses.hpp

@@ -8,6 +8,9 @@
 #include "../../mod.hpp"
 #include "../../sdk/Cam.hpp"
 #include "../../sdk/SimView.hpp"
+#include "../../sdk/Clones.hpp"
+#include "../../sdk/Devil4.hpp"
+#include "../../sdk/PlayerShells.hpp"
 #include "../../mods/MultiCharFixes.hpp"
 #include "../../mods/EnemyAI.hpp"
 #include <cstring>
@@ -224,6 +227,22 @@ int slot_of(uintptr_t player) {
     return part_slot(player, 1);
 }
 
+// Who is behind a unit of dmc4_hook's own: a plugin shell (sdk/PlayerShells: Ryu's arrows and Ninpo, Vergil's summoned
+// swords, the ninjas' rockets) is its owner's, a clone (sdk/Clones: Vergil's Doppelganger, Ryu's Ultimate Technique) the
+// player's it copies, through shells made by clones and the like. None of them is a uShell / uPlShl, so the class table
+// above doesn't know them: they ran, and their hits counted, as player 1 (Vibed\Ryu\coop.md). `unit` itself otherwise.
+// An owner may be gone: only addresses are compared until it is found on the player line.
+uintptr_t behind(uintptr_t unit) {
+    constexpr int kDeepest = 4, kPlayerLine = 13;
+    for (int depth = 0; unit && depth < kDeepest; ++depth) {
+        uintptr_t next = player_shells::owner_of_unit(unit);
+        if (!next && devil4_sdk::check_exists_in_moveline(reinterpret_cast<void*>(unit), kPlayerLine)) next = clones::owner_of(unit);
+        if (!next || next == unit) break;
+        unit = next;
+    }
+    return unit;
+}
+
 bool kind_of(uintptr_t dti, uintptr_t target) {
     for (int depth = 0; dti && depth < 32; depth++, dti = at<uintptr_t>(dti, kDtiParent)) {
         if (dti == target) {
@@ -247,11 +266,14 @@ int own_unit_owner(uintptr_t unit) {
     if (!any) {
         return -1;
     }
+    if (const uintptr_t source = behind(unit); source != unit) {   // a plugin shell, a clone
+        return slot_of(source);
+    }
     const uintptr_t vtable = at<uintptr_t>(unit, 0);
     const uintptr_t dti = reinterpret_cast<uintptr_t(__fastcall*)(uintptr_t, uintptr_t)>(at<uintptr_t>(vtable, kGetDTI))(unit, 0);
     for (const OwnedClass& c : kOwnedClasses) {
         if (kind_of(dti, c.dti)) {
-            const int slot = slot_of(at<uintptr_t>(unit, c.owner));
+            const int slot = slot_of(behind(at<uintptr_t>(unit, c.owner)));   // (a clone's weapon: its player's)
             if (slot >= 0) {
                 return slot;
             }
@@ -423,10 +445,13 @@ int player_slot(uintptr_t unit) {
     for (int i = 0; i < n; i++) {
         if (players[i].unit && players[i].unit == unit) return i;
     }
+    if (const uintptr_t source = behind(unit); source != unit) {   // a plugin shell, a clone
+        return part_slot(source, 0);
+    }
     const uintptr_t dti = dti_of(unit);
     for (const OwnedClass& c : kOwnedClasses) {
         if (kind_of(dti, c.dti)) {
-            const int slot = part_slot(at<uintptr_t>(unit, c.owner), 0);
+            const int slot = part_slot(behind(at<uintptr_t>(unit, c.owner)), 0);
             if (slot >= 0) return slot;
         }
     }
@@ -513,6 +538,10 @@ void pick_target(Aggro& a) {
 // The player (0-3) an enemy unit, its shell or the boss Dante's shot acts for, -1 if `unit` is none of them. A shell
 // counts only once its enemy is in the table (no read through a source that may be gone).
 int enemy_target(uintptr_t unit) {
+    if (const uintptr_t source = behind(unit); source != unit) {   // an enemy's plugin shell (the ninjas' bullets, rockets)
+        const Aggro* a = find_aggro(source);
+        return a ? a->slot : -1;
+    }
     const uintptr_t dti = dti_of(unit);
     if (kind_of(dti, kEnemyDti) || kind_of(dti, kDanteBossDti)) {
         Aggro* a = find_aggro(unit);

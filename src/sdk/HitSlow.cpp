@@ -1,6 +1,7 @@
 #include "HitSlow.hpp"
 #include "BlownRate.hpp"
 #include "FrameHooks.hpp"
+#include "LastHit.hpp"
 #include "Rollback.hpp"
 #include "../utility/FunctionHook.hpp"
 #include <spdlog/spdlog.h>
@@ -61,6 +62,7 @@ void start(uintptr_t victim, float rate, float timer, bool held) {
 }
 
 void __stdcall on_hit(uintptr_t group, uintptr_t victim) {
+    last_hit::note(group, victim);
     float rate = 1.0f;
     int timer = 0;
     if (!victim || !blown_rate::atkx_slow(group, rate, timer)) {
