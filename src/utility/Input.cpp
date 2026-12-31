@@ -1,4 +1,5 @@
 #include "Input.hpp"
+#include "../sdk/TestSwitch.hpp"
 
 #include <Windows.h>
 #include <utility>
@@ -116,6 +117,10 @@ namespace utility {
     // runs on the game window's thread (ModFramework::on_frame, from Present: it is). Otherwise (another thread of the game
     // has the focused window) the old per-key read.
     static void read_keyboard() {
+        // test runs: a test game comes to the front as it starts, and a key meant for another window then paused it (Tab as
+        // "Pause Game", Delete = this menu)
+        static const bool ignored = test_switch("DMC4_NO_HOTKEYS") != nullptr;
+        if (ignored) return;
         BYTE keys[256] = {};
         DWORD pid = 0;
         const HWND fg = GetForegroundWindow();
