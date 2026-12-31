@@ -666,7 +666,8 @@ Way way_to(uintptr_t enemy, const float* target, uint32_t abilities, float* out3
     abilities &= ~static_cast<uint32_t>(STANDS | PAUSES | FLIES);
     const bool wide = (abilities & WIDE) != 0, tall = (abilities & TALL) != 0;
     traveller.asked = now;
-    if (straight(own, from, to, wide, tall)) {
+    // the same cell: there is no next one to go to, and straight() says no to one standing past the cell's rim
+    if (from == to || straight(own, from, to, wide, tall)) {
         traveller.since = traveller.around_since = now;
         std::copy(own, own + 3, traveller.at);
         for (int axis = 0; axis < 3; ++axis) out3[axis] = target[axis];
@@ -705,6 +706,7 @@ Way way_to(uintptr_t enemy, const float* target, uint32_t abilities, float* out3
 
     // the farthest cell of the way it can go straight to; a leap starts a little before the edge, where the stage lets it stand
     int32_t aim = field.next[from], at = from;
+    if (aim < 0) return UNKNOWN;
     for (int hop = 0; hop < 18 && at >= 0; ++hop) {
         const int32_t next = field.next[at];
         if (next < 0) break;
