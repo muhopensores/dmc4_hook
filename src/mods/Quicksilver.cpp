@@ -2,9 +2,12 @@
 #include "glm/gtx/compatibility.hpp"
 #include "sdk/Devil4.hpp"
 #include "sdk/uFilter.hpp"
-#include "sdk/sMediator.hpp"
+#include "sdk/sArea.hpp"
+#include "sdk/sUnit.hpp"
 #include "sdk/uStageSet.hpp"
 #include "Console.hpp"
+#include "../Mutators.hpp"
+#include <cmath>
 
 bool Quicksilver::mod_enabled_nero = false;
 bool Quicksilver::mod_enabled_dante = false;
@@ -108,161 +111,168 @@ void screenBlinkEffect() {
 }
 #endif
 
-struct PostProcessingEffects {
-    uTvNoiseFilter* tv;
-    uColorCorrectFilter* cc;
+namespace {
+constexpr int kFilterLine = 0x1D;
+constexpr int kSlowLine = 1;
+
+Mutator* qs_mutator{};
+Mutator::FrameAction qs_request{};
+bool between_rooms{};
+
+aRoom* current_room() {
+    const auto* area = devil4_sdk::get_sArea();
+    return area ? area->aRoomPtr : nullptr;
+}
+
+// Game-owned units can disappear before our timer expires. Only read an address found on its original line.
+struct UnitRef {
+    cUnit* address{};
+    void* vtable{};
+    bool linked{};
+    bool moved{};
+
+    void spawn(void* object, int line) {
+        address = static_cast<cUnit*>(object);
+        vtable = address->vtable_ptr;
+        devil4_sdk::sUnit_spawn(object, line);
+    }
+
+    cUnit* find(sUnit* units, int line) {
+        if (!address) return nullptr;
+        int n = 0;
+        for (auto* u = units->mMoveLine[line].mTop; u && n < 8192; u = u->mp_next_unit, ++n) {
+            if (u != address) continue;
+            const auto state = u->flags.bits.mBeFlag;
+            if (u->vtable_ptr != vtable || state >= BEFLAG_PRE_DELETE || (moved && state != BEFLAG_MOVE)) {
+                address = nullptr;
+                return nullptr;
+            }
+            linked = true;
+            moved = state == BEFLAG_MOVE;
+            return u;
+        }
+        if (linked) address = nullptr;
+        return nullptr;
+    }
 };
 
-PostProcessingEffects pps;
-uStageSetTimeSlow* g_ss;
+struct Effect {
+    sUnit* units{};
+    aRoom* room{};
+    UnitRef tv{}, color{}, slow{};
+    bool waited_for_spawn{};
 
-void tv_noise_constructor_params(uTvNoiseFilter* tv) {
-    tv->mPriority ^= 2048;
-    tv->m_noise_power            = 0.06f;
-    tv->m_shock_noise_freq       = 0.02f;
-    tv->m_v_sync_noise_amplitude = 0.005f;
-}
-
-void u_color_correct_constructor_params(uColorCorrectFilter* cc) {
-    cc->mPriority ^= 2048;
-
-    /*cc->correctors[0].mType = CC_TYPE::TYPE_NEGA2;
-    cc->correctors[0].mEnable = true;*/
-
-    cc->mCorrector[0].type   = CcType::TYPE_CHROMA;
-    cc->mCorrector[0].mFactor = MtVector3 { 1.0f, 0.1f, 0.1f };
-    cc->mCorrector[0].mEnable = true;
-}
-
-void u_stage_set_time_slow_constructor_params(uStageSetTimeSlow* ss) {
-    g_ss           = ss;
-    ss->m_duration = 1100.0f; // hardcoded for now idk what they used
-}
-bool start_interpolating = false;
-
-void Quicksilver::qs_operator_new() {
-
-    constexpr uintptr_t u_stage_slow_constructor           = 0x00887440;
-    constexpr uintptr_t u_some_glob                        = 0x00E552CC;
-    constexpr uintptr_t spawn_shit                         = 0x008DC540;
-    constexpr uintptr_t u_color_correct_filter_constructor = 0x0093D9A0;
-    constexpr uintptr_t u_tv_noise_filter_constructor      = 0x00922290;
-    float tv_noise_arg1                                    = 0.06f;
-    float tv_noise_arg2                                    = 0.02f;
-    float tv_n_oise_arg3                                   = 0.005f;
-    start_interpolating                                    = true;
-
-    __asm {
-		pusha
-		pushf
-            // call screenBlinkEffect // not working on 4 lmao
-            // noise
-		call u_tv_noise_filter_constructor
-                /*xor [eax+0x4], 0x00000800
-                mov edx, [tvNoiseArg1]
-                mov [eax+0x34], edx
-                mov edx, [tvNoiseArg2]
-                mov [eax+0x68], edx
-                mov edx, [tvNOiseArg3]
-                mov [eax+0x6C], edx
-                mov [eax+0x44], 0x00000000*/
-		push eax
-		call tv_noise_constructor_params
-		pop eax
-		mov esi,eax
-		test esi, esi
-		jz bounce
-
-		mov dword ptr [pps.tv], esi
-		mov eax, u_some_glob
-		mov eax, [eax]
-		push 0x1D
-		call spawn_shit
-
-            // cc
-		call u_color_correct_filter_constructor
-		pusha
-		push eax
-		call u_color_correct_constructor_params
-		pop eax
-		popa
-                /*mov ecx, 00000800h
-                xor DWORD PTR [eax+0x4], ecx
-                mov ecx, 16
-                mov DWORD PTR [eax+0x58], ecx
-                mov [eax+0x74], 0x00000004
-                mov [eax+0x80], 0x00000000
-                mov [eax+0x84], 0x00000000
-                mov [eax+0x88], 0x00000000*/
-
-		mov esi, eax
-		test esi, esi
-		jz bounce
-		mov dword ptr [pps.cc], esi
-		mov eax, u_some_glob
-		mov eax, [eax]
-		push 0x1D
-		call spawn_shit
-
-            // slowdown
-
-		call u_stage_slow_constructor
-		pusha
-		push eax
-		call u_stage_set_time_slow_constructor_params
-		pop eax
-		popa
-		mov esi, eax
-		test esi, esi
-		jz bounce
-		mov eax, u_some_glob
-		mov eax, [eax]
-		push 01
-		call spawn_shit
-	bounce:
-		popf
-		popa
+    bool current() const {
+        return units && units == devil4_sdk::get_sUnit() && room && room == current_room();
     }
+
+    enum class State { Pending, Active, Lost };
+
+    State check_units() {
+        const auto* noise = tv.find(units, kFilterLine);
+        const auto* grade = color.find(units, kFilterLine);
+        const auto* time = slow.find(units, kSlowLine);
+        if (noise && grade && time) return State::Active;
+        if (!tv.address || !color.address || !slow.address) return State::Lost;
+        // A newly registered unit may not be visible until the next game update.
+        if (devil4_sdk::is_paused()) return State::Pending;
+        if (waited_for_spawn) return State::Lost;
+        waited_for_spawn = true;
+        return State::Pending;
+    }
+} effect;
+
+void finish_effect(bool release_units) {
+    const bool release = release_units && effect.current();
+    if (auto* timer = Quicksilver::get_timer()) timer->stop();
+    qs_request.countdown = nullptr;
+    auto old = effect;
+    effect = {};
+    if (!release) return;
+
+    if (auto* slow = old.slow.find(old.units, kSlowLine)) {
+        reinterpret_cast<uStageSetTimeSlow*>(slow)->m_time_left = 0.0f;
+    }
+    if (auto* tv = old.tv.find(old.units, kFilterLine)) uactor_sdk::despawn(tv);
+    if (auto* cc = old.color.find(old.units, kFilterLine)) uactor_sdk::despawn(cc);
 }
 
-void Quicksilver::on_timer_callback() {
-    g_ss->m_time_left = 0.0f;
-	uactor_sdk::despawn(pps.tv);
-	uactor_sdk::despawn(pps.cc);
-    // pps.tv->bitfield ^= 2048; // when using ^= 2048 on a player, the mesh was hidden but effects remained
-    // pps.cc->bitfield ^= 2048;
+void* construct(uintptr_t ctor) {
+    void* result = nullptr;
+    __asm {
+        pushad
+        call ctor
+        mov result, eax
+        popad
+    }
+    return result;
 }
+
+bool spawn_effect() {
+    auto* tv = static_cast<uTvNoiseFilter*>(construct(0x00922290));
+    if (!tv) return false;
+    tv->mPriority ^= 2048;
+    tv->m_noise_power = 0.06f;
+    tv->m_shock_noise_freq = 0.02f;
+    tv->m_v_sync_noise_amplitude = 0.005f;
+    effect.tv.spawn(tv, kFilterLine);
+
+    auto* cc = static_cast<uColorCorrectFilter*>(construct(0x0093D9A0));
+    if (!cc) return false;
+    cc->mPriority ^= 2048;
+    cc->mCorrector[0].type = CcType::TYPE_CHROMA;
+    cc->mCorrector[0].mFactor = MtVector3{1.0f, 0.1f, 0.1f};
+    cc->mCorrector[0].mEnable = true;
+    effect.color.spawn(cc, kFilterLine);
+
+    auto* slow = static_cast<uStageSetTimeSlow*>(construct(0x00887440));
+    if (!slow) return false;
+    slow->m_duration = 1100.0f;
+    effect.slow.spawn(slow, kSlowLine);
+    return true;
+}
+} // namespace
 
 std::optional<std::string> Quicksilver::on_initialize() {
-    /*m_command = std::hash<std::string>{}("\\Quicksilver");
-    m_shorthand = std::hash<std::string>{}("\\qs");*/
-    MutatorRegistry::define("Quicksilver")
-        .alias("qs")
-        .on_init([this]() {
-            sMediator* s_med_ptr = *(sMediator**)static_mediator_ptr;
-            uPlayer_old* u_local_plr = s_med_ptr->player_ptr;
-            if (u_local_plr) {
-                Quicksilver::qs_operator_new();
-            }
-        })
-        .set_timer(15.0f, []() { on_timer_callback(); });
+    static utility::Timer timer(15.0f, [] { finish_effect(true); });
+    m_timer = &timer;
+    qs_mutator = &MutatorRegistry::define("Quicksilver").alias("qs");
+    qs_mutator->m_frame_action = &qs_request;
 
-    // timer duration in float and callback function once it finishes
-    m_timer = new utility::Timer(15.0f, on_timer_callback);
-
-	console->system().RegisterCommand("quicksilver", "Trigger Quicksilver", [/*this*/]() {
-		start_quicksilver(15.0f);
-	});
-
-	utility::create_keyboard_hotkey(Quicksilver::m_hotkeys, {VK_OEM_PLUS}, __("QuickSilver"), "quicksilver_key");
-
+    console->system().RegisterCommand("quicksilver", "Trigger Quicksilver", [] {
+        start_quicksilver(15.0f);
+    });
+    utility::create_keyboard_hotkey(Quicksilver::m_hotkeys, {VK_OEM_PLUS}, __("QuickSilver"), "quicksilver_key");
     return Mod::on_initialize();
 }
 
 void Quicksilver::on_frame(fmilliseconds& dt) {
-    if (m_timer) {
-        m_timer->tick(dt);
+    if (!m_timer || between_rooms) return;
+    if (qs_request.requested.exchange(false) && qs_mutator->m_enabled && !devil4_sdk::is_not_in_gameplay()) {
+        start_quicksilver(15.0f);
+        if (m_timer->m_active) qs_request.countdown = m_timer;
     }
+    if (!m_timer->m_active) return;
+    if (!effect.current()) {
+        finish_effect(false);
+        return;
+    }
+    const auto state = effect.check_units();
+    if (state == Effect::State::Lost) finish_effect(true);
+    if (state == Effect::State::Active) m_timer->tick(dt);
+}
+
+void Quicksilver::on_stage_end() {
+    between_rooms = true;
+    qs_request.requested.store(false);
+    finish_effect(true);
+}
+
+void Quicksilver::on_stage_start() {
+    // Never use the previous room's addresses to clean up units in a new room.
+    qs_request.requested.store(false);
+    finish_effect(false);
+    between_rooms = false;
 }
 
 void Quicksilver::on_gui_frame(int display) {
@@ -277,23 +287,6 @@ void Quicksilver::on_gui_frame(int display) {
 		help_marker(_("Enable the hotkey for Quicksilver. By default this is = / +"));
 	}
 }
-#if 0
-void Quicksilver::on_twitch_command(std::size_t hash) {
-    // if (!m_timer->m_active) { return; }
-    if (hash == m_command || hash == m_shorthand) {
-        if (m_timer) {
-            if (m_timer->m_active == false) {
-                sMediator* s_med_ptr = *(sMediator**)static_mediator_ptr;
-                uPlayer_old* u_local_plr = s_med_ptr->player_ptr;
-                if (u_local_plr) {
-                    qs_operator_new();
-                    m_timer->start();
-                }
-            }
-        }
-    }
-}
-#endif
 void Quicksilver::on_update_input(utility::Input& input) {
 	if (uPlayer_old* player = devil4_sdk::get_local_player()) {
 		if (Quicksilver::m_hotkeys[0]->check(input)) {
@@ -312,17 +305,24 @@ void Quicksilver::on_update_input(utility::Input& input) {
 }
 
 void Quicksilver::start_quicksilver(float duration) {
-	if (m_timer) {
-        if (m_timer->m_active == false) {
-            qs_operator_new();
-            m_timer->m_duration = duration;
-            m_timer->start();
-        }
-		else {
-            m_timer->m_duration = duration;
-            m_timer->start();
-		}
-	}
+    if (!m_timer || between_rooms || !std::isfinite(duration) || duration <= 0.0f) return;
+    auto* units = devil4_sdk::get_sUnit();
+    auto* room = current_room();
+    if (!units || !room || !devil4_sdk::get_local_player()) return;
+    if (m_timer->m_active && !effect.current()) finish_effect(false);
+    if (m_timer->m_active) {
+        // A three-second Witch Time must not shorten an existing Quicksilver.
+        if (duration < m_timer->m_duration - m_timer->m_time.count()) return;
+        m_timer->m_duration = duration;
+        m_timer->start();
+        return;
+    }
+
+    effect.units = units;
+    effect.room = room;
+    m_timer->m_duration = duration;
+    m_timer->start();
+    if (!spawn_effect()) finish_effect(true);
 }
 
 void Quicksilver::on_config_load(const utility::Config& cfg) {

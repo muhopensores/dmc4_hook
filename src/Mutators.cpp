@@ -61,6 +61,11 @@ Mutator* MutatorRegistry::get_ptr(size_t hash) {
 }
 
 void MutatorRegistry::activate_mod(Mutator* m) {
+    if (m->m_frame_action) {
+        // CHAOS messages may arrive on the IRC thread. Check gameplay and enabled on the frame instead.
+        m->m_frame_action->requested.store(true);
+        return;
+    }
     if (devil4_sdk::is_not_in_gameplay()) { return; }
     if (!m->m_enabled) { return; }
 
@@ -214,6 +219,10 @@ void mutator_draw_mod_table(MutatorRegistry& registry) {
 }
 
 float mutator_is_mod_active(Mutator* mutator) {
+    if (mutator->m_frame_action) {
+        const auto* timer = mutator->m_frame_action->countdown;
+        return timer && timer->m_active ? timer->m_duration - timer->m_time.count() : -1.0f;
+    }
     auto timer = mutator->m_timer;
     if (timer) {
         return timer->m_duration - timer->m_time.count();
