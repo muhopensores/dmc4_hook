@@ -312,6 +312,7 @@ th {
 <li class="toc-level-3"><a href="#animation-overlay">Animation Overlay</a></li>
 <li class="toc-level-3"><a href="#battle-snapshot">Battle Snapshot</a></li>
 <li class="toc-level-3"><a href="#macro-setup">Macro Setup</a></li>
+<li class="toc-level-3"><a href="#shoot-a-clip">Two Camera Angles</a></li>
 <li class="toc-level-2"><a href="#timing-basics">Timing Basics</a></li>
 <li class="toc-level-2"><a href="#simple-recipes">Simple Recipes</a></li>
 <li class="toc-level-3"><a href="#action-name">Action Name</a></li>
@@ -370,8 +371,10 @@ TAP JUMP</code></pre></div>
 <ul>
 <li><a href="https://github.com/muhopensores/dmc4_hook/releases/latest"><code>dinput8.dll</code> from the latest official Hook release</a></li>
 <li><a href="macro.txt" download><code>macro.txt</code> starter template</a>, or a new plain-text file with that name</li>
-<li><code>macro.txt</code>, <code>macro_release.html</code>, and <code>macro_script_reference.html</code> kept together if you want their links to work offline</li>
 </ul>
+
+<p>Optional: Download <a href="macro_hook_actions.txt" download><code>macro_hook_actions.txt</code></a> for camera and training examples.</p>
+<p>For offline links to work, keep <code>macro_release.html</code>, <code>macro_script_reference.html</code> and <code>macro.txt</code> in the same folder. If you download the examples, keep them there too.</p>
 
 <ol>
 <li>Close the game.</li>
@@ -625,7 +628,7 @@ HOLD CAM_LEFT+CAM_RIGHT</code></pre></div>
 
 <h3 id="character-tags-and-action-mapping" data-search-heading="Character Tags And Action Mapping">Character Tags And Action Mapping<a class="heading-link" href="#character-tags-and-action-mapping" aria-label="Link to Character Tags And Action Mapping">#</a></h3>
 
-<p>Nero and Dante have separate controller settings. The character tag selects the corresponding GUI Action Mapping table.</p>
+<p>Nero and Dante have separate controller settings. The character tag selects the initial GUI Action Mapping table.</p>
 
 <p>Suppose the player's controls are:</p>
 
@@ -648,16 +651,17 @@ Dante MELEE = B / CIRCLE</code></pre></div>
 
 <h3 id="character-switcher-clips" data-search-heading="Character Switcher Clips">Character Switcher Clips<a class="heading-link" href="#character-switcher-clips" aria-label="Link to Character Switcher Clips">#</a></h3>
 
-<p>Use <code>[SWITCH]</code> when a macro intentionally changes character and later action names should follow whichever character is current:</p>
+<p>A <code>[SWITCH]</code> clip can start as either character. Action names always follow the active character's Action Mapping:</p>
 
 <div class="code-block"><button class="copy-code" type="button">Copy</button><pre><code class="language-text">[V][SWITCH] Switch route
 CHARACTER_SWITCH
 WAIT 20
-TAP STYLE_ACTION</code></pre></div>
+TAP MELEE</code></pre></div>
 
-<p>Normal <code>[Nero]</code> and <code>[Dante]</code> clips continue using their header character's Action Mapping for the entire clip.</p>
+<p>With only unnamed swaps (<code>CHARACTER_SWITCH</code>), <code>[Nero]</code> and <code>[Dante]</code> clips keep their header character's Action Mapping.</p>
 
 <p><code>CHARACTER_SWITCH</code> requires the Hook's <code>Character Switcher</code> feature to be enabled and ready. The switch is not guaranteed to finish on the same tick, so wait before sending the next character-specific action.</p>
+<p>Use <code>CHARACTER_SWITCH DANTE</code> or <code>CHARACTER_SWITCH NERO</code> to wait for a specific character. If that character is already active, no swap is needed. Once the command succeeds, action names follow the active character for the rest of the clip. The header still decides who can start it.</p>
 
 <h2 id="gamepad-shortcuts" data-search-heading="Gamepad Shortcuts">Gamepad Shortcuts<a class="heading-link" href="#gamepad-shortcuts" aria-label="Link to Gamepad Shortcuts">#</a></h2>
 
@@ -808,6 +812,7 @@ TAP MELEE</code></pre></div>
 <ul>
 <li>Macro Setup has its own GUI section below Battle Snapshot.</li>
 <li><code>Copy Current Setup</code> copies a ready-to-paste <code>[Setup]</code> block.</li>
+<li>To include current HP, DT and other gauges, check <code>Include resources when copying Setup</code>. You can also write <code>PlayerHP 100%</code>, <code>PlayerDT 60%</code> or <code>Exceed 3</code> (Nero) yourself. These are starting values, not locks.</li>
 <li>A file containing only <code>[Setup] ... [/Setup]</code> is valid. <code>Load Setup</code> does not require any macro clips.</li>
 <li><code>Load Setup</code> prepares the scene without starting a macro.</li>
 <li><code>Load Setup + Play Macro</code> prepares the scene, waits <code>Setup Play Delay Ticks</code>, then starts the selected clip.</li>
@@ -823,7 +828,20 @@ TAP MELEE</code></pre></div>
 
 <p>Generated enemies use the current game mode, difficulty, room, and Bloody Palace context. They are normal game-spawned enemies, but Setup does not reproduce every wave-script link, AI state, timer, projectile, effect, or other hidden battle state.</p>
 
-<p>See <code>macro_script_reference.html</code> for every setup field and supported enemy name.</p>
+<p>See <a href="macro_script_reference.html#macro-setup-blocks">Macro Setup Blocks</a> for every setup field and supported enemy name.</p>
+
+<h3 id="shoot-a-clip" data-search-heading="Two Camera Angles">Two Camera Angles<a class="heading-link" href="#shoot-a-clip" aria-label="Link to Two Camera Angles">#</a></h3>
+<p>In offline single-player, try this clip with either character. Keep the camera reset button released.</p>
+<div class="code-block"><button class="copy-code" type="button">Copy</button><pre><code class="language-text">[V][SWITCH] Two camera angles
+HIDE_HUD ON
+CAMERA_RESET RIGHT
+WAIT 120
+CAMERA_RESET LEFT
+WAIT 120
+HIDE_HUD OFF</code></pre></div>
+<p>The last line turns off Hide All HUD. Stop before that line and the HUD stays hidden. Run <code>HIDE_HUD OFF</code> in another clip or uncheck Hide All HUD in the menu.</p>
+<p>Hook settings work like the menu controls. Playback never changes them back for you. Stop Macro releases the macro's inputs and cancels pending requests, such as a camera reset or character switch. It does not undo actions that already happened.</p>
+<p>See <a href="macro_script_reference.html#hook-commands">Hook commands</a> for training settings and one-shot actions. A clip needs specific mods? List them in <a href="macro_script_reference.html#requirements">Requirements</a> to check them before playback without changing anyone's settings.</p>
 
 <h2 id="timing-basics" data-search-heading="Timing Basics">Timing Basics<a class="heading-link" href="#timing-basics" aria-label="Link to Timing Basics">#</a></h2>
 
@@ -959,7 +977,7 @@ TAP STYLE_ACTION</code></pre></div>
 <li>D-pad action is wrong: <code>LEFT</code>, <code>RIGHT</code>, <code>UP</code>, and <code>DOWN</code> are physical D-pad inputs. They do not inspect Action Mapping.</li>
 <li>Multi-input TAP fails: use <code>TAP JUMP+MELEE</code>, not <code>TAP JUMP MELEE</code>.</li>
 <li>Inputs happen together unexpectedly: <code>+</code> means simultaneous. Use separate <code>TAP</code> lines for sequence, or add <code>WAIT</code> for a larger gap.</li>
-<li>Character-specific actions are wrong after switching: use a <code>[SWITCH]</code> header and wait after <code>CHARACTER_SWITCH</code>.</li>
+<li>Wrong action after switching: name the character, as in <code>CHARACTER_SWITCH DANTE</code>. For a plain swap, use a <code>[SWITCH]</code> header and wait after <code>CHARACTER_SWITCH</code>.</li>
 <li>Gamepad shortcut does nothing: enable Gamepad Hotkeys, hold Back/Select first, then press the shortcut button.</li>
 <li>Back/Select no longer taunts: expected while Gamepad Hotkeys is enabled.</li>
 <li>Input stays held: click <code>Stop Macro</code>, then make sure every <code>HOLD</code> reaches a matching <code>RELEASE</code>, <code>RELEASE ALL</code>, or <code>CLEAR</code>.</li>

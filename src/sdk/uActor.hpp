@@ -457,6 +457,9 @@ class cLockonTarget {
     bool mIsNoInterTarget;
     int padding;
     MtVector3 mNearPos;
+
+public:
+    const uActor* model() const { return mpModel; }
 };
 static_assert(sizeof(cLockonTarget) == 0x50);
 #endif

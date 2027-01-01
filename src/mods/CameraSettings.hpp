@@ -36,6 +36,7 @@ public:
     static bool force_last_enemy_zoom;
     static bool pause_camera_enabled;
     static bool camera_lockon_corrects;
+    static bool camera_auto_correct_towards_cam_enabled;
     static bool disable_boss_camera;
     void toggle_boss_camera(bool toggle);
 

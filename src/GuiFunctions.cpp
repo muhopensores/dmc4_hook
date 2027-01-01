@@ -15,9 +15,9 @@
 #ifndef PUBLIC_BUILD
 #include "dev/shader_file.hpp"
 #include "dev/debug_server/Server.hpp"
-#include "utility/LargeAddress.hpp"
 #include "dev/netplay/SessionSettings.hpp"
 #endif
+#include "utility/LargeAddress.hpp"
 
 #include <shlobj.h>
 
@@ -414,6 +414,7 @@ namespace gui {
 
                         pmods->on_draw_ui<Payline>(DISPLAY_NERO_A); // needs its own line // keep on the last line, it has a download button
 
+#ifndef PUBLIC_BUILD
                         ImGui::SeparatorText(_("Styles and Moves"));
 
                         pmods->on_draw_ui<NeroStyle>(DISPLAY_NERO_A);
@@ -422,6 +423,7 @@ namespace gui {
                         pmods->on_draw_ui<FreeRide>(DISPLAY_NERO_A); // also in Dante's tab: one setting for both
                         pmods->on_draw_ui<WallRun>(DISPLAY_NERO_A);  // also in Dante's tab: one setting for both
                         pmods->on_draw_ui<GuardianDevil>(DISPLAY_NERO_A); // keep on the last line, it has a download button
+#endif
 
                         ImGui::SeparatorText(_("Speedups"));
 
@@ -574,11 +576,13 @@ namespace gui {
                         // ImGui::SameLine(sameLineWidth);
                         pmods->on_draw_ui<AerialDrive>(DISPLAY_DANTE_A);
 
+#ifndef PUBLIC_BUILD
                         ImGui::SeparatorText(_("New Moves"));
 
                         pmods->on_draw_ui<DanteAirDodge>(DISPLAY_DANTE_A);
                         pmods->on_draw_ui<FreeRide>(DISPLAY_DANTE_A); // also in Nero's tab: one setting for both
                         pmods->on_draw_ui<WallRun>(DISPLAY_DANTE_A);  // also in Nero's tab: one setting for both
+#endif
 
                         ImGui::SeparatorText(_("Accessibility"));
 
@@ -937,6 +941,7 @@ namespace gui {
 
                 pmods->on_draw_ui<BrainrotPalace>(DISPLAY_SYSTEM_A);
 
+#ifndef PUBLIC_BUILD
                 // the Character tabs' move mods: their readouts here, while they're on
                 pmods->on_draw_ui<WallRun>(DISPLAY_SYSTEM_A);
                 pmods->on_draw_ui<NeroStyle>(DISPLAY_SYSTEM_A);
@@ -951,7 +956,6 @@ namespace gui {
                 pmods->on_draw_ui<MoveDef>(DISPLAY_SYSTEM_A);
                 pmods->on_draw_ui<FileTracker>(DISPLAY_SYSTEM_A);
                 pmods->on_draw_ui<ViewportWindow>(DISPLAY_SYSTEM_A);
-#ifndef PUBLIC_BUILD
                 pmods->on_draw_ui<Plugins>(DISPLAY_SYSTEM_A);
                 pmods->on_draw_ui<Rebinding>(DISPLAY_SYSTEM_A);
                 pmods->on_draw_ui<Rooms>(DISPLAY_SYSTEM_A);

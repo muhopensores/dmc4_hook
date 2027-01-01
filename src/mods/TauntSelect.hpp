@@ -8,6 +8,7 @@ public:
 
     static bool mod_enabled;
     static bool mod_enabled2;
+    static void select_taunt(bool nero, int id);
     static uintptr_t jmp_ret1;
     static uintptr_t jmp_ret2;
     static uintptr_t jmp_ret3;

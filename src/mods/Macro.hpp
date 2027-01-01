@@ -5,6 +5,7 @@
 
 #include "../mod.hpp"
 #include "../sdk/Pad.hpp"
+#include "MacroHookActions.hpp"
 
 class uPlayer_old;
 
@@ -36,6 +37,7 @@ constexpr uint32_t MACRO_WAIT_COMPARE_LT = 5;
 constexpr uint32_t MACRO_WAIT_COMPARE_LTE = 6;
 
 struct MacroFrame {
+    macro_hook::Command hook_command{};
     uint32_t buttons = 0;
     uint32_t global_buttons = 0;
     uint32_t actions = 0;
@@ -77,6 +79,7 @@ struct MacroClip {
     std::vector<MacroSourceLine> source_lines{};
     uint32_t character_role = MACRO_CHARACTER_INVALID;
     bool switch_character_mode = false;
+    bool uses_hook_commands = false;
     uint32_t header_line = 0;
     std::vector<std::string> directives{};   // the text after each BOSS line (BossDante's clip conditions); playback ignores them
 };
