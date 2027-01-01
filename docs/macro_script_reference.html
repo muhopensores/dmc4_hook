@@ -283,6 +283,8 @@ th {
 <li class="toc-level-2"><a href="#detailed-command-reference">Detailed Command Reference</a></li>
 <li class="toc-level-3"><a href="#input-commands-2">Input Commands</a></li>
 <li class="toc-level-3"><a href="#complete-commands-2">Complete Commands</a></li>
+<li class="toc-level-3"><a href="#hook-commands">Camera, Training and One-Shot Actions</a></li>
+<li class="toc-level-3"><a href="#requirements">Requirements</a></li>
 <li class="toc-level-2"><a href="#timing-and-conditional-wait">Timing And Conditional Wait</a></li>
 <li class="toc-level-3"><a href="#wait">WAIT</a></li>
 <li class="toc-level-3"><a href="#wait_until">WAIT_UNTIL</a></li>
@@ -387,7 +389,7 @@ LEFT       press D-pad Left</code></pre></div>
 <li>write one command per line</li>
 <li>playback commands must be inside a clip; Setup fields belong inside <code>[Setup] ... [/Setup]</code></li>
 <li>use <code>[Nero]</code> or <code>[Dante]</code> for ordinary single-character clips</li>
-<li>use <code>[SWITCH]</code> when action names must follow the current character after <code>CHARACTER_SWITCH</code></li>
+<li>use <code>[SWITCH]</code> to follow the active character's mapping from the start</li>
 <li>the optional middle gamepad tag is the second button after the fixed Back/Select prefix</li>
 <li>clip hotkeys start that specific clip; GUI action hotkeys run the currently selected file and clip</li>
 <li>Macro injects DMC4 controller input, not Windows keyboard events</li>
@@ -566,6 +568,9 @@ HOLD CAM_LEFT+CAM_RIGHT</code></pre></div>
 <tr><td>Conditional wait</td><td><code>WAIT_UNTIL condition [max_ticks]</code></td><td><code>WAIT_UNTIL CAN_EXCEED</code></td></tr>
 <tr><td>Screen Freeze</td><td><code>FREEZE</code>, <code>UNFREEZE</code>, <code>TOGGLE_FREEZE</code></td><td><code>FREEZE</code></td></tr>
 <tr><td>Character Switcher</td><td><code>CHARACTER_SWITCH</code>, <code>SWITCH_CHARACTER</code></td><td><code>CHARACTER_SWITCH</code></td></tr>
+<tr><td><a href="#hook-commands">One-shot actions</a></td><td>Direct the camera, choose a character, heal enemies, reset BP time or trigger Quicksilver.</td><td><code>CAMERA_RESET RIGHT</code></td></tr>
+<tr><td><a href="#hook-commands">Hook settings</a></td><td>Change camera, HUD, training or taunt settings.</td><td><code>HIDE_HUD ON</code></td></tr>
+<tr><td><a href="#requirements">Requirements</a></td><td>Check Hook settings before playing.</td><td><code>[Requirements]</code></td></tr>
 <tr><td>Hook action</td><td><code>ONE_HIT_KILL ON/OFF/TOGGLE</code></td><td><code>ONE_HIT_KILL TOGGLE</code></td></tr>
 </tbody>
 </table></div>
@@ -580,7 +585,7 @@ HOLD CAM_LEFT+CAM_RIGHT</code></pre></div>
 
 <p>They also make scripts easier to read. <code>TAP MELEE</code> or <code>TAP DEVIL_TRIGGER</code> describes the intended game action, so the script usually needs fewer comments than a physical-button-only version such as <code>TAP Y</code> or <code>TAP LB</code>.</p>
 
-<p>Nero and Dante have separate Action Mapping tables. The clip header chooses the table:</p>
+<p>Nero and Dante have separate Action Mapping tables. The clip header chooses the initial table:</p>
 
 <div class="code-block"><button class="copy-code" type="button">Copy</button><pre><code class="language-text">[V][Nero]  uses Nero Action Mapping
 [V][Dante] uses Dante Action Mapping</code></pre></div>
@@ -590,9 +595,10 @@ HOLD CAM_LEFT+CAM_RIGHT</code></pre></div>
 <div class="code-block"><button class="copy-code" type="button">Copy</button><pre><code class="language-text">[V][SWITCH] Switch route
 CHARACTER_SWITCH
 WAIT 20
-TAP STYLE_ACTION</code></pre></div>
+TAP MELEE</code></pre></div>
 
-<p>This clip can start as Nero or Dante. After Character Switcher changes the active character, later action names are resolved through that current character's Action Mapping. Use a <code>WAIT</code> or another condition after <code>CHARACTER_SWITCH</code>; the switch is requested by the hook and is not guaranteed to be usable on the same tick.</p>
+<p>This clip can start as Nero or Dante. A plain <code>CHARACTER_SWITCH</code> requests a swap. Wait for it to finish before sending the next input.</p>
+<p>A <a href="#hook-commands">targeted switch</a> waits until the requested character is active. For example, once <code>CHARACTER_SWITCH DANTE</code> succeeds, <code>TAP MELEE</code> uses Dante's mapping even in a <code>[Nero]</code> clip.</p>
 
 <p>Shared action names are accepted by both characters. The script word is the same, but the output button is read from that character's table:</p>
 
@@ -604,17 +610,17 @@ TAP MELEE</code></pre></div>
 
 <p>If Nero Action Mapping has <code>MELEE = Y / TRIANGLE</code> and Dante Action Mapping has <code>MELEE = B / CIRCLE</code>, the Nero clip presses <code>Y / TRIANGLE</code> and the Dante clip presses <code>B / CIRCLE</code>.</p>
 
-<p>Character-only action names are different. <code>EXCEED</code> and <code>BRINGER</code> only make sense in <code>[Nero]</code> clips. <code>STYLE_ACTION</code>, <code>CHANGE_GUN</code>, and <code>CHANGE_SWORD</code> only make sense in <code>[Dante]</code> clips. If an action is not valid for the clip's character, the macro file will fail to load that line.</p>
+<p>Use <code>EXCEED</code> and <code>BRINGER</code> with Nero's mapping. Use <code>STYLE_ACTION</code>, <code>CHANGE_GUN</code>, and <code>CHANGE_SWORD</code> with Dante's. After a targeted switch, you can still <code>RELEASE</code> an action the macro was already holding for the previous character.</p>
 
 <p>Action Mapping can point an action to face buttons, bumpers, triggers, stick clicks, Back/Select, Start/Options, or D-pad directions. If your DMC4 controller settings put an action on D-pad, choose the same D-pad direction in the matching Nero or Dante Action Mapping table.</p>
 
-<p>Physical button names do not use Action Mapping. <code>TAP Y</code> always presses <code>Y / TRIANGLE</code>, even if Nero or Dante melee is set to <code>B / CIRCLE</code> in DMC4. <code>TAP MELEE</code> presses the mapped melee button for the header character, or for the current character in a <code>[SWITCH]</code> clip.</p>
+<p>Physical button names do not use Action Mapping. <code>TAP Y</code> always presses <code>Y / TRIANGLE</code>, even if <code>TAP MELEE</code> maps to <code>B / CIRCLE</code>.</p>
 
 <div class="table-wrap"><table>
 <thead><tr><th>Action name</th><th>Valid in</th><th>Aliases</th><th>Default Nero</th><th>Default Dante</th><th>Notes</th></tr></thead>
 <tbody>
-<tr><td><code>MELEE</code></td><td>Nero, Dante</td><td><code>MELEE_ATTACK</code>, <code>SWORD_ATTACK</code>, <code>ATTACK</code></td><td><code>Y / TRIANGLE</code></td><td><code>Y / TRIANGLE</code></td><td>The normal close-range attack button for the clip character, or the current character in a <code>[SWITCH]</code> clip.</td></tr>
-<tr><td><code>GUN</code></td><td>Nero, Dante</td><td><code>GUN_ATTACK</code>, <code>SHOOT</code>, <code>FIRE</code></td><td><code>X / SQUARE</code></td><td><code>X / SQUARE</code></td><td>The normal gun/shoot button for the clip character, or the current character in a <code>[SWITCH]</code> clip.</td></tr>
+<tr><td><code>MELEE</code></td><td>Nero, Dante</td><td><code>MELEE_ATTACK</code>, <code>SWORD_ATTACK</code>, <code>ATTACK</code></td><td><code>Y / TRIANGLE</code></td><td><code>Y / TRIANGLE</code></td><td>The mapped close-range attack button.</td></tr>
+<tr><td><code>GUN</code></td><td>Nero, Dante</td><td><code>GUN_ATTACK</code>, <code>SHOOT</code>, <code>FIRE</code></td><td><code>X / SQUARE</code></td><td><code>X / SQUARE</code></td><td>The mapped shoot button.</td></tr>
 <tr><td><code>EXCEED</code></td><td>Nero</td><td><code>NERO_EXCEED</code>, <code>EXCEED_INPUT</code></td><td><code>LT / L2</code></td><td>not valid</td><td>Nero's Red Queen rev/Exceed action. The game timing decides whether the result is a normal rev, Ex-Act, or Max-Act.</td></tr>
 <tr><td><code>JUMP</code></td><td>Nero, Dante</td><td>none</td><td><code>A / CROSS</code></td><td><code>A / CROSS</code></td><td>Jump.</td></tr>
 <tr><td><code>BRINGER</code></td><td>Nero</td><td><code>DEVIL_BRINGER</code></td><td><code>B / CIRCLE</code></td><td>not valid</td><td>Nero's Devil Bringer/Buster action button.</td></tr>
@@ -634,7 +640,7 @@ TAP MELEE</code></pre></div>
 <ul>
 <li>Use action names when you want the script to follow the player's Nero/Dante controller layout.</li>
 <li>Use physical button names when you deliberately want one exact controller button.</li>
-<li>If a row says <code>not valid</code> for the current character, that action name cannot be used in that character's clip.</li>
+<li><code>not valid</code> means that character has no mapping for the action.</li>
 <li>Shared names such as <code>MELEE</code> can map to different buttons for Nero and Dante.</li>
 <li>For new shared scripts, prefer the main action name in the first column. The alias column is mainly for reading older scripts.</li>
 </ul>
@@ -985,14 +991,14 @@ SWAP_CHARACTER</code></pre></div>
 
 <p>If Character Switcher is not enabled or ready, the command does nothing and the Macro status line reports it.</p>
 
-<p>By default, a clip keeps using the header character's Action Mapping for the whole playback. If a script switches characters and then uses action names for whichever character is current, use a <code>[SWITCH]</code> header:</p>
+<p>Use a <code>[SWITCH]</code> header to follow the active character's Action Mapping from the start:</p>
 
 <div class="code-block"><button class="copy-code" type="button">Copy</button><pre><code class="language-text">[V][SWITCH] Switch action route
 CHARACTER_SWITCH
 WAIT 20
-TAP STYLE_ACTION</code></pre></div>
+TAP MELEE</code></pre></div>
 
-<p>Without <code>[SWITCH]</code>, a normal <code>[Nero]</code> or <code>[Dante]</code> clip keeps resolving action names through its header character after the switch.</p>
+<p>A <code>[Nero]</code> or <code>[Dante]</code> clip keeps the header character's Action Mapping until a <a href="#hook-commands">targeted switch</a> succeeds. From then on, action names follow the active character, even after another plain <code>CHARACTER_SWITCH</code>. The header still controls who can start the clip.</p>
 
 <h4 id="hook-actions" data-search-heading="Hook Actions">Hook Actions<a class="heading-link" href="#hook-actions" aria-label="Link to Hook Actions">#</a></h4>
 
@@ -1012,6 +1018,70 @@ OHK ENABLE
 OHK DISABLE</code></pre></div>
 
 <p><code>ON</code> enables One Hit Kill, <code>OFF</code> disables it, and <code>TOGGLE</code> flips the current setting. <code>ENABLE</code>, <code>ENABLED</code>, <code>TRUE</code>, and <code>1</code> also mean on. <code>DISABLE</code>, <code>DISABLED</code>, <code>FALSE</code>, and <code>0</code> also mean off.</p>
+
+<h3 id="hook-commands" data-search-heading="Camera, Training and One-Shot Actions">Camera, Training and One-Shot Actions<a class="heading-link" href="#hook-commands" aria-label="Link to Camera, Training and One-Shot Actions">#</a></h3>
+
+<p>Use these commands on their own lines in offline single-player gameplay. Each takes a playback step and keeps your existing holds. The next line waits for the command to finish. If an action cannot run, playback stops and Macro status shows the line and reason.</p>
+
+<div class="code-block"><button class="copy-code" type="button">Copy</button><pre><code class="language-text">[V][SWITCH] Two camera angles
+HIDE_HUD ON
+CAMERA_RESET RIGHT
+WAIT 120
+CAMERA_RESET LEFT
+WAIT 120
+HIDE_HUD OFF</code></pre></div>
+
+<p>The HUD comes back because the last line turns Hide All HUD off. Stop early and it stays hidden. Each camera reset changes the angle once without changing your Side Reset preferences.</p>
+<p>Download the optional <a href="macro_hook_actions.txt" download><code>macro_hook_actions.txt</code></a> for more examples. Use Play Macro to try a clip without loading its Setup.</p>
+
+<h4>Actions that keep their result</h4>
+<div class="table-wrap"><table>
+<thead><tr><th>Command</th><th>What happens</th></tr></thead>
+<tbody>
+<tr><td><code>CAMERA_RESET LEFT</code> / <code>RIGHT</code> / <code>AUTO</code> / <code>BACK</code></td><td>Reset once to the player's left, right, nearer side or back. Release the reset button first. Uses the current Reset Camera mapping. A <code>TAP RESET_CAMERA</code> on the next line still follows the GUI settings. Macro inserts one release tick between the two resets only if needed.</td></tr>
+<tr><td><code>CHARACTER_SWITCH DANTE</code> / <code>NERO</code></td><td>Stay on the requested character if already there. Otherwise Character Switcher must be ready. Wait for the switch to settle before the next input; stop on failure. Later action names follow the active character. The header still controls who can start the clip.</td></tr>
+<tr><td><code>RESTORE_ENEMY_HP TARGET</code> / <code>ALL</code></td><td>Heal the locked enemy or all supported living enemies. TARGET never falls back to another enemy. No bosses or Gladius. Does not reset the clock.</td></tr>
+<tr><td><code>RESET_BP_TIMER</code></td><td>Set the clock to 2:00 on a Bloody Palace floor. Does not heal enemies or send a taunt.</td></tr>
+<tr><td><code>QUICKSILVER</code></td><td>Request the normal 15-second effect. If a time effect is already using the Quicksilver timer or the timer cannot start, playback stops with an error.</td></tr>
+</tbody></table></div>
+
+<h4>Hook settings</h4>
+<p>These commands change the same settings as the Hook menu. They stay in effect when the clip ends, stops or fails. Pausing, changing rooms or reloading a script does not make Macro undo them. Change them in the menu or run another command. <code>Save Config</code> uses the Hook's normal save rules.</p>
+<p>For example, use two single-line clips as separate hotkeys:</p>
+<div class="code-block"><button class="copy-code" type="button">Copy</button><pre><code class="language-text">[V][SWITCH] Hide HUD
+HIDE_HUD ON
+
+[B][SWITCH] Show HUD
+HIDE_HUD OFF</code></pre></div>
+<p>Stopping playback releases inputs held by the macro and cancels unfinished requests. It does not undo a completed reset, character switch or heal. Stop Macro does not cancel Quicksilver, but changing rooms can end it early.</p>
+<p>Setting a camera offset enables Camera Settings and Hotkeys. Distance and angle also set their lock-on values; FOV also sets its battle value. Use <code>0</code> to clear an offset. This leaves the camera settings switch on.</p>
+<div class="table-wrap"><table>
+<thead><tr><th>Command</th><th>Values</th></tr></thead>
+<tbody>
+<tr><td><code>CAMERA_FREEZE</code>, <code>CAMERA_AUTOCORRECT</code></td><td><code>ON</code> or <code>OFF</code>. Autocorrect covers both lock-on and attack correction.</td></tr>
+<tr><td><code>LAST_ENEMY_ZOOM</code></td><td><code>ON</code> forces zoom, <code>OFF</code> disables it, <code>DEFAULT</code> uses the game's rule.</td></tr>
+<tr><td><code>CAMERA_DISTANCE</code>, <code>CAMERA_HEIGHT</code></td><td>Offsets from the game's camera: distance -2000 to 2000, height -1000 to 1000.</td></tr>
+<tr><td><code>CAMERA_ANGLE</code>, <code>CAMERA_FOV</code></td><td>Offsets, not the absolute Setup FOV. Angle: -3.141593 to 3.141593 radians. FOV: -45 to 60.</td></tr>
+<tr><td><code>HIDE_HUD</code></td><td><code>ON</code> checks Hide All HUD. <code>OFF</code> unchecks it, just like the menu.</td></tr>
+<tr><td><code>FREEZE_ENEMIES</code>, <code>INFINITE_DT</code>, <code>INFINITE_HP PLAYER</code>, <code>INFINITE_HP ENEMY</code></td><td>Append <code>ON</code> or <code>OFF</code>. Changing <code>INFINITE_HP ENEMY</code> also changes No Death (All), just like the menu.</td></tr>
+<tr><td><code>DAMAGE_MULTIPLIER</code></td><td>Set the outgoing factor from 0 to 100, for example <code>0.5</code> for half damage. This enables the shared Damage Multipliers switch, so the existing incoming factor also applies. <code>OFF</code> disables the switch without overwriting the factors. Save Config stores the numbers, not the switch.</td></tr>
+<tr><td><code>EXCEED_LOCK</code></td><td>Nero: lock at <code>0</code>, <code>1</code>, <code>2</code> or <code>3</code>. <code>OFF</code> unlocks it. Unlocking does not rewind the gauge.</td></tr>
+<tr><td><code>TAUNT_SELECT</code></td><td>Nero: <code>GUITAR</code>, <code>SWORD_REV</code>, <code>SHALL_WE_DANCE</code>, <code>BYE_BYE</code>. Dante: <code>SHOWDOWN</code>, <code>SHOOT_SKY</code>, <code>HANDS_UP</code>. A name enables Taunt Select for the current character. <code>DEFAULT</code> disables it without erasing the selection. Send <code>TAP TAUNT</code> on the next line to perform it.</td></tr>
+</tbody></table></div>
+
+<h3 id="requirements" data-search-heading="Requirements">Requirements<a class="heading-link" href="#requirements" aria-label="Link to Requirements">#</a></h3>
+<p>Place one optional block before all clips, outside <code>[Setup]</code>. It applies to every clip in this file. A missing setting blocks playback, including Load Setup + Play and Load Snapshot + Play. It never turns a mod on or checks external files. Loading a setup without playback does not require these switches.</p>
+<div class="code-block"><button class="copy-code" type="button">Copy</button><pre><code class="language-text">[Requirements]
+Character Switcher
+Dante Infinite Air Hikes
+[/Requirements]
+
+[V][SWITCH] Switch and jump
+CHARACTER_SWITCH DANTE
+TAP JUMP</code></pre></div>
+<p>Write one name per line, without ON or OFF. Spaces, underscores and hyphens are accepted. For the following switches, use <code>Nero</code> or <code>Dante</code> as a prefix to check a specific character. Otherwise the check uses the character who starts playback:</p>
+<p>Infinite Air Hikes, Easy Enemy Step, Free Enemy Step, Selective Cancels, No Enemy Step Limit, Lower Enemy Step Limit, No Target Switch Limit, No DT Cooldown.</p>
+<p>Use these names without a character prefix: Character Switcher, Aerial Drive, Judgement Cut, Payline, Aerial Stinger, Aerial Rising Sun, Backforward Quickdrive, Down Trick, Fast Trick, Infinite Calibur, Infinite Sky Stars, Always Table Hopper, Grounded Gun Cancels, No Sword &amp; Gun Switch Limit, No Style Switch Limit, Same Tick Style Change.</p>
 
 <h2 id="timing-and-conditional-wait" data-search-heading="Timing And Conditional Wait">Timing And Conditional Wait<a class="heading-link" href="#timing-and-conditional-wait" aria-label="Link to Timing And Conditional Wait">#</a></h2>
 
@@ -1259,6 +1329,10 @@ TAP MELEE</code></pre></div>
 <tbody>
 <tr><td><code>Character Nero</code></td><td>Start as Nero. If Character Switcher is available and Dante is active, the mod switches to Nero before applying the setup.</td></tr>
 <tr><td><code>Character Dante</code></td><td>Start as Dante.</td></tr>
+<tr><td><code>PlayerHP 100%</code>, <code>PlayerDT 60%</code></td><td>Set current HP and DT, not their maximum. Use an amount or a percentage up to 100%. HP must stay positive; DT can be zero.</td></tr>
+<tr><td><code>Exceed 3</code></td><td>Nero only. Set the starting level from 0 to 3 once, without locking it.</td></tr>
+<tr><td><code>RG 50%</code>, <code>Disaster 0</code></td><td>Dante only. Use 0 to 100%, or an amount up to 30000 for Royal Guard and 10000 for Disaster.</td></tr>
+<tr><td><code>Enemy 1 Frost HP 50%</code></td><td>Set current HP on a supported living enemy. May also follow <code>Pos ... Face ...</code>. No bosses, Gladius, zero HP or values above max.</td></tr>
 <tr><td><code>Room BP 4</code></td><td>Load Bloody Palace floor 4. The player must already be inside Bloody Palace.</td></tr>
 <tr><td><code>Room 705</code> or <code>Room ID 705</code></td><td>Load room ID 705 through the Hook's Area Jump feature.</td></tr>
 <tr><td><code>Player x y z Face degrees</code></td><td>Restore player position and facing direction. <code>Face</code> is written in degrees.</td></tr>
@@ -1296,6 +1370,7 @@ TAP MELEE</code></pre></div>
 </table></div>
 
 <p>The easiest way to make a setup is to arrange the room in-game, open the Macro GUI, click <code>Copy Current Setup</code>, then paste the copied block before your clip sections. The copied values use high float precision so they can round-trip through the text file cleanly. Dead enemies and cleanup objects are not copied.</p>
+<p>For offline practice, check <code>Include resources when copying Setup</code> to include current amounts. Omitted resources are left alone. Loading applies the listed amounts once; stopping the clip does not undo them. Ordinary Play Macro does not load Setup.</p>
 
 <p>Generated enemies are created by DMC4's normal enemy factory in the current game context. Difficulty, game mode, room, and Bloody Palace state can affect their HP or behavior. Setup does not promise an exact copy of the original room wave: it does not restore wave membership, clear conditions, current AI decisions, internal timers, projectiles, effects, or other hidden battle state.</p>
 
@@ -1416,7 +1491,7 @@ RELEASE CAM_LEFT</code></pre></div>
 <li><code>TAP</code> does not wait for a move to finish. It only sends the input, then the next macro line may run.</li>
 <li><code>HOLD</code> does not release by itself. Release it later, clear macro input, or stop the macro.</li>
 <li><code>RELEASE</code> only releases macro-held input. It does not cancel a game action that already started.</li>
-<li>Action names and physical buttons are different. <code>TAP MELEE</code> follows the clip character's Action Mapping, or the current character in a <code>[SWITCH]</code> clip. <code>TAP Y</code> always presses the physical <code>Y / TRIANGLE</code> button.</li>
+<li><code>TAP MELEE</code> follows <a href="#character-action-names">Action Mapping</a>. <code>TAP Y</code> always presses the physical <code>Y / TRIANGLE</code> button.</li>
 <li>Movement names are left-stick directions. <code>MOVE_LEFT</code> is not the keyboard <code>A</code> key; <code>LEFT</code> is D-pad Left.</li>
 <li>Camera names are right-stick movement. <code>CAM_LEFT</code> or <code>RS_LEFT</code> moves the camera; <code>RS</code> is the right-stick click button.</li>
 <li><code>CHANGE_STYLE_RG</code> is only a readable alias for D-pad Down. It does not inspect Dante's controller settings or force Royalguard.</li>
@@ -1428,11 +1503,11 @@ RELEASE CAM_LEFT</code></pre></div>
 <ul>
 <li>Invalid token: check spelling, character tag, and Action Mapping validity, then save the macro file so it auto-reloads.</li>
 <li><code>Line X: section header must include [Nero], [Dante], or [Switch]</code>: add a character mode after the hotkey.</li>
-<li>Action names are wrong after <code>CHARACTER_SWITCH</code>: use a <code>[SWITCH]</code> header, for example <code>[V][SWITCH]</code>, and wait briefly after <code>CHARACTER_SWITCH</code>.</li>
-<li><code>Line X: invalid HOLD/TAP/RELEASE input</code>: the input name is misspelled or not valid for the clip's character.</li>
-<li><code>Macro file is too long or TAP input is invalid</code>: check that multi-input TAP uses <code>+</code>, that the optional final argument is a number, and that every action is valid for the clip character.</li>
+<li>Wrong action after switching: name the character, as in <code>CHARACTER_SWITCH DANTE</code>. For a plain swap, use a <code>[SWITCH]</code> header and wait after <code>CHARACTER_SWITCH</code>.</li>
+<li><code>Line X: invalid HOLD/TAP/RELEASE input</code>: check the spelling and the character mapping at that line.</li>
+<li><code>Macro file is too long or TAP input is invalid</code>: check that multi-input TAP uses <code>+</code>, that the optional final argument is a number, and that every action is valid for the mapping at that line.</li>
 <li><code>Macro file is too long</code>: the clip exceeded <code>600000</code> generated playback frames. Reduce very long <code>WAIT</code> or <code>TAP ... ticks</code> ranges.</li>
-<li>Exceed becomes the wrong action: make sure the clip header is <code>[...][Nero]</code>, use <code>EXCEED</code>, and set Nero Action Mapping <code>EXCEED</code> to your in-game Exceed button.</li>
+<li>Exceed becomes the wrong action: check that the line uses Nero's mapping and that <code>EXCEED</code> matches your in-game Exceed button.</li>
 <li><code>TAP L2</code> behaves differently from <code>TAP EXCEED</code>: <code>L2</code> is the physical trigger; <code>EXCEED</code> is the Nero action name.</li>
 <li>Camera does not move: use <code>CAM_LEFT</code> / <code>RS_LEFT</code>, not plain <code>RS</code>.</li>
 <li>Target does not change: use <code>CHANGE_TARGET</code> while locked on, and make sure the clip's Nero/Dante Action Mapping table matches your in-game controller settings.</li>

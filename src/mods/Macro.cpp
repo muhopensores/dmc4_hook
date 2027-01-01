@@ -1,5 +1,12 @@
 #include "Macro.hpp"
+#include "MacroCamera.hpp"
+#include "MacroRequirements.hpp"
+#include "MacroResources.hpp"
+#include "MacroTraining.hpp"
+#include "Quicksilver.hpp"
+#include "TauntSelect.hpp"
 #include "sdk/FrameHooks.hpp"
+#include "sdk/Players.hpp"
 #include "AreaJump.hpp"
 #include "CharSwitcher.hpp"
 #include "EnemySpawn.hpp"
@@ -9,6 +16,7 @@
 #include "WorkRate.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cctype>
 #include <cmath>
@@ -28,8 +36,10 @@
 #include "../sdk/sWorkRate.hpp"
 #include "../sdk/uDamage.hpp"
 #include "../sdk/uEnemy.hpp"
+#include "../sdk/uPlayer.hpp"
 #include "../utility/MessageDisplay.hpp"
 #include "../utility/String.hpp"
+#include "../utility/Timer.hpp"
 
 namespace {
 constexpr uint32_t MAX_PLAYBACK_FRAMES = 600000;
@@ -321,6 +331,7 @@ struct PositionSnapshot {
 };
 
 struct MacroSetupEnemy {
+    macro_hook::Amount hp{};
     uint32_t label_index = 0;
     int enemy_id = -1;
     bool position_valid = false;
@@ -329,7 +340,14 @@ struct MacroSetupEnemy {
     float facing_radians = 0.0f;
 };
 
+struct RequiredMod {
+    macro_hook::Requirement item{};
+    uint32_t line = 0;
+};
+
 struct MacroScenarioSetup {
+    std::vector<RequiredMod> requirements{};
+    macro_hook::Resources resources{};
     bool valid = false;
     uint32_t header_line = 0;
     uint32_t character_role = MACRO_CHARACTER_INVALID;
@@ -394,6 +412,42 @@ EnemyHitSample last_hit_confirmed_enemy{};
 bool has_last_hit_confirmed_enemy = false;
 PositionSnapshot position_snapshot{};
 MacroScenarioSetup macro_setup{};
+bool copy_setup_resources = false;
+
+struct ExceedRefresh {
+    uPlayer_old* player;
+    int32_t stock;
+};
+std::atomic<ExceedRefresh> pending_exceed_refresh{};
+
+// The pad tick queues at most one action. The frame callback runs the work
+// and acknowledges it before the next line can emit input.
+struct HookPlayback {
+    macro_hook::Command pending{};
+    const char* error{};
+    unsigned waited{};
+    bool switch_requested{};
+
+    bool has_pending_action() const { return pending.kind != macro_hook::Kind::None; }
+};
+HookPlayback hook_playback{};
+
+void cancel_pending_hook_action() {
+    if (!hook_playback.has_pending_action()) return;
+    if (hook_playback.pending.kind == macro_hook::Kind::CameraReset) macro_hook::cancel_camera_reset();
+    if (hook_playback.switch_requested) CharSwitcher::clear_macro_switch_request();
+    hook_playback = {};
+}
+
+bool single_player_actions_allowed() {
+    return !frame_hooks::ticks_driven() && !CharSwitcher::blocked && player_info::count() == 1;
+}
+
+bool setup_has_resources() {
+    return macro_setup.resources.any() || std::any_of(macro_setup.enemies.begin(), macro_setup.enemies.end(),
+        [](const MacroSetupEnemy& enemy) { return enemy.hp.set; });
+}
+
 MacroSetupLoadRuntime macro_setup_load{};
 uint32_t playback_delay_pending_ticks = 0;
 uint32_t playback_delay_pending_clip_index = INVALID_CLIP_INDEX;
@@ -857,7 +911,7 @@ void consume_gamepad_hotkey_buttons(cPeripheral* peripheral, uint32_t buttons) {
     clear_peripheral_buttons(peripheral, buttons);
 }
 
-enum class InputCleanup { Reset, PauseMenu };
+enum class InputCleanup { Reset, PreserveManual };
 
 bool clear_peripheral_output(cPeripheral* peripheral, uint32_t player_index, InputCleanup cleanup, uint32_t held_buttons) {
     if (!peripheral) {
@@ -866,7 +920,7 @@ bool clear_peripheral_output(cPeripheral* peripheral, uint32_t player_index, Inp
 
     __try {
         const uint32_t release_buttons = player_index < 4 ? last_player_owned_buttons[player_index] : 0;
-        if (cleanup == InputCleanup::PauseMenu) {
+        if (cleanup == InputCleanup::PreserveManual) {
             const uint32_t released = release_buttons & ~held_buttons;
             if (released != 0) {
                 peripheral->mPadBtnRel |= peripheral->mPadBtnOn & released;
@@ -925,11 +979,11 @@ void clear_global_macro_route(uint32_t player_index, InputCleanup cleanup = Inpu
     auto* pad = get_global_pad_safe();
     if (pad && (release_buttons != 0 || release_right_analog)) {
         auto& pad_info = pad->mPadInfo[0];
-        pad_info.mBtn.rel |= cleanup == InputCleanup::PauseMenu ? (release_buttons & pad_info.mBtn.on) : release_buttons;
+        pad_info.mBtn.rel |= cleanup == InputCleanup::PreserveManual ? (release_buttons & pad_info.mBtn.on) : release_buttons;
         pad_info.mBtn.on &= ~release_buttons;
         pad_info.mBtn.trg &= ~release_buttons;
         clear_press_values_for_buttons(pad_info.mPress, release_buttons);
-        if (release_right_analog && cleanup != InputCleanup::PauseMenu) {
+        if (release_right_analog && cleanup == InputCleanup::Reset) {
             pad_info.mAnlg[1].x = 0.0f;
             pad_info.mAnlg[1].y = 0.0f;
         }
@@ -941,7 +995,7 @@ void clear_global_macro_route(uint32_t player_index, InputCleanup cleanup = Inpu
 
 void clear_last_peripheral_output(InputCleanup cleanup = InputCleanup::Reset) {
     uint32_t held_buttons = 0;
-    if (cleanup == InputCleanup::PauseMenu) {
+    if (cleanup == InputCleanup::PreserveManual) {
         auto* pad = get_global_pad_safe();
         if (pad) {
             uint32_t routed = 0;
@@ -995,7 +1049,8 @@ bool pad_detour_work_pending() {
 }
 
 bool has_pending_macro_output() {
-    if (Macro::playback_enabled || Macro::clear_input_frames > 0 || snapshot_work_pending() || Macro::screen_pause_active) {
+    if (hook_playback.has_pending_action() || Macro::playback_enabled || Macro::clear_input_frames > 0 ||
+        snapshot_work_pending() || Macro::screen_pause_active) {
         return true;
     }
 
@@ -1033,8 +1088,10 @@ uint32_t character_role_from_player_safe(uPlayer_old* player) {
 
 void suspend_macro_runtime_for_transition(InputCleanup cleanup) {
     macro_cached_runtime_ready = false;
-    const bool should_clear_on_resume = cleanup != InputCleanup::PauseMenu && has_pending_macro_output();
+    pending_exceed_refresh.store({});
+    const bool should_clear_on_resume = cleanup == InputCleanup::Reset && has_pending_macro_output();
     const bool preserve_setup_load = macro_setup_transition_expected();
+    cancel_pending_hook_action();
     if (Macro::screen_pause_active) {
         set_screen_pause(false);
     }
@@ -1071,7 +1128,7 @@ void suspend_macro_runtime_for_transition_once() {
 
     auto* area = get_s_area_safe();
     const bool menu_paused = area && area->aGamePtr && area->aGamePtr->m_paused;
-    suspend_macro_runtime_for_transition(menu_paused ? InputCleanup::PauseMenu : InputCleanup::Reset);
+    suspend_macro_runtime_for_transition(menu_paused ? InputCleanup::PreserveManual : InputCleanup::Reset);
 }
 
 void ensure_keyboard_hotkeys(std::vector<std::unique_ptr<utility::Hotkey>>& hotkeys) {
@@ -2562,7 +2619,7 @@ bool setup_token_is(const std::string& token, const char* expected) {
 
 bool setup_token_is_option(const std::string& token) {
     const auto normalized = normalize_button_token(token);
-    return normalized == "POS" || normalized == "POSITION" ||
+    return normalized == "HP" || normalized == "POS" || normalized == "POSITION" ||
         normalized == "FACE" || normalized == "FACING" || normalized == "YAW" ||
         normalized == "ROT" || normalized == "ROTATION" ||
         normalized == "TARGET" || normalized == "LOOKAT" ||
@@ -2597,6 +2654,11 @@ std::string join_setup_name_tokens(const std::vector<std::string>& tokens, size_
     return result;
 }
 
+bool supports_enemy_hp(int id) {
+    // Gladius has different damage layouts for native and spawned instances.
+    return id != GLADIUS && !is_boss_enemy_id(id) && EnemyTracker::get_enemy_specific_damage_offset(id) != 0;
+}
+
 bool parse_macro_setup_line(const std::string& line, MacroScenarioSetup& setup, std::string& error) {
     const auto tokens = split_setup_tokens(line);
     if (tokens.empty()) {
@@ -2604,6 +2666,16 @@ bool parse_macro_setup_line(const std::string& line, MacroScenarioSetup& setup, 
     }
 
     const auto command = normalize_button_token(tokens[0]);
+    if (command == "PLAYERHP" || command == "PLAYERDT" || command == "EXCEED" ||
+        command == "RG" || command == "DISASTER") {
+        if (tokens.size() != 2) {
+            error = command + " expects one resource value";
+            return false;
+        }
+        if (!macro_hook::parse_resource(command, tokens[1], setup.resources, error)) return false;
+        setup.valid = true;
+        return true;
+    }
     if (command == "CHARACTER" || command == "CHAR" || command == "ACTIVE") {
         if (tokens.size() != 2 || !parse_character_role(tokens[1], setup.character_role)) {
             error = "invalid Setup Character line";
@@ -2822,15 +2894,26 @@ bool parse_macro_setup_line(const std::string& line, MacroScenarioSetup& setup, 
                 continue;
             }
 
+            if (option == "HP") {
+                if (enemy.hp.set || index >= tokens.size() || !macro_hook::parse_amount(tokens[index++], enemy.hp, false)) {
+                    error = "invalid or repeated Setup Enemy HP";
+                    return false;
+                }
+                continue;
+            }
             error = "unknown Setup Enemy option";
             return false;
         }
 
-        if (!enemy.position_valid && !enemy.facing_valid) {
-            error = "Setup Enemy needs Pos or Face";
+        if (!enemy.position_valid && !enemy.facing_valid && !enemy.hp.set) {
+            error = "Setup Enemy needs Pos, Face or HP";
             return false;
         }
 
+        if (enemy.hp.set && !supports_enemy_hp(enemy.enemy_id)) {
+            error = "Setup HP is not supported for this enemy type";
+            return false;
+        }
         setup.enemies.push_back(enemy);
         setup.valid = true;
         return true;
@@ -2843,17 +2926,6 @@ bool parse_macro_setup_line(const std::string& line, MacroScenarioSetup& setup, 
 uint32_t current_player_character_role() {
     auto* player = get_local_player_safe();
     return character_role_from_player_safe(player);
-}
-
-bool clip_matches_current_character(const MacroClip& clip) {
-    const uint32_t current_role = current_player_character_role();
-    if (current_role == MACRO_CHARACTER_INVALID) {
-        return false;
-    }
-    if (clip.switch_character_mode) {
-        return true;
-    }
-    return clip.character_role == current_role;
 }
 
 bool clip_matches_character_role(const MacroClip& clip, uint32_t role) {
@@ -3468,7 +3540,8 @@ bool parse_macro_input(
     std::string expression,
     ParsedMacroInput& input,
     uint32_t character_role,
-    bool switch_character_mode = false) {
+    bool switch_character_mode = false,
+    uint32_t releasable_actions = 0) {
     input = {};
 
     for (auto& c : expression) {
@@ -3510,7 +3583,8 @@ bool parse_macro_input(
         uint32_t action_index = 0;
         if (parse_action_name(token, action_index)) {
             if (action_index < MACRO_ACTION_COUNT) {
-                if (!macro_action_valid_for_parse(action_index, character_role, switch_character_mode)) {
+                if (!(releasable_actions & MACRO_ACTION_BIT(action_index)) &&
+                    !macro_action_valid_for_parse(action_index, character_role, switch_character_mode)) {
                     return false;
                 }
                 input.actions |= MACRO_ACTION_BIT(action_index);
@@ -3635,7 +3709,7 @@ void release_input(HeldMacroInput& held, const ParsedMacroInput& input) {
 }
 
 bool append_playback_frames(std::vector<MacroFrame>& frames, uint32_t frame_count, const MacroFrame& frame) {
-    if (frame_count == 0 || frames.size() + frame_count > MAX_PLAYBACK_FRAMES) {
+    if (frame_count == 0 || frame_count > MAX_PLAYBACK_FRAMES || frames.size() > MAX_PLAYBACK_FRAMES - frame_count) {
         return false;
     }
 
@@ -3672,6 +3746,13 @@ bool append_tap_macro(
     ParsedMacroInput input{};
     if (ticks == 0 || !parse_macro_input(input_expression, input, character_role, switch_character_mode)) {
         return false;
+    }
+
+    // A directed reset already pressed the mapped button. Give the next ordinary tap its own edge.
+    const auto reset = MACRO_ACTION_BIT(MACRO_ACTION_RESET_CAMERA);
+    if (!frames.empty() && frames.back().hook_command.kind == macro_hook::Kind::CameraReset &&
+        (input.actions & reset) && !(held.actions & reset)) {
+        if (!append_playback_frames(frames, 1, frame_from_held(held))) return false;
     }
 
     const auto saved_held = held;
@@ -3944,6 +4025,31 @@ void set_playback_status(const std::string& message) {
     strncpy_s(Macro::playback_status, message.c_str(), _TRUNCATE);
 }
 
+bool check_playback_requirements(uint32_t clip_index, uint32_t role) {
+    if (clip_index >= Macro::playback_clips.size()) {
+        set_playback_status("Playback blocked: no clip selected.");
+        return false;
+    }
+    const auto& clip = Macro::playback_clips[clip_index];
+    if (!clip_matches_character_role(clip, role)) {
+        set_playback_status(role == MACRO_CHARACTER_INVALID ? "Playback needs a valid Nero or Dante player." :
+            std::string("Selected clip requires ") + character_role_label(clip.character_role) +
+            "; playback would start as " + character_role_label(role) + ".");
+        return false;
+    }
+    if (clip.uses_hook_commands && !single_player_actions_allowed()) {
+        set_playback_status("Hook commands require offline single-player gameplay.");
+        return false;
+    }
+    for (const auto& req : macro_setup.requirements) {
+        if (const char* missing = macro_hook::missing_requirement(req.item, role)) {
+            set_playback_status("Line " + std::to_string(req.line) + ": missing requirement: " + missing + ".");
+            return false;
+        }
+    }
+    return true;
+}
+
 uEnemy_Old* select_hit_confirm_enemy(uPlayer_old* player) {
     if (!player) {
         return nullptr;
@@ -4163,6 +4269,12 @@ bool is_live_macro_setup_enemy(uEnemy_Old* enemy) {
     __except (GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
         return false;
     }
+}
+
+uDamage_Old* writable_enemy_health(uEnemy_Old* enemy) {
+    if (!is_live_macro_setup_enemy(enemy) || !supports_enemy_hp(enemy->ID)) return nullptr;
+    auto* damage = get_enemy_damage_block(enemy);
+    return damage && std::isfinite(damage->HPMax) && damage->HPMax > 0.0f ? damage : nullptr;
 }
 
 uint32_t count_live_macro_setup_enemies(int enemy_id) {
@@ -5034,7 +5146,14 @@ bool validate_macro_setup_room(sMediator* mediator, bool update_status) {
     return true;
 }
 
-bool match_macro_setup_enemies(std::vector<uEnemy_Old*>& matched_enemies, bool update_status) {
+struct SetupEnemyMatch {
+    uEnemy_Old* enemy{};
+    uDamage_Old* damage{};
+    float hp{};
+};
+
+// Keep one slot per Setup line, including gaps while preparing spawns. Never retain these pointers across ticks.
+bool match_macro_setup_enemies(std::vector<SetupEnemyMatch>& matched_enemies, bool update_status, bool allow_missing = false) {
     matched_enemies.clear();
     if (macro_setup.enemies.empty()) {
         return true;
@@ -5060,7 +5179,7 @@ bool match_macro_setup_enemies(std::vector<uEnemy_Old*>& matched_enemies, bool u
             break;
         }
 
-        if (!match) {
+        if (!match && !allow_missing) {
             if (update_status) {
                 char buffer[192]{};
                 std::snprintf(
@@ -5075,10 +5194,30 @@ bool match_macro_setup_enemies(std::vector<uEnemy_Old*>& matched_enemies, bool u
             return false;
         }
 
-        matched_enemies.push_back(match);
+        SetupEnemyMatch entry{match};
+        if (match && setup_enemy.hp.set) {
+            entry.damage = writable_enemy_health(match);
+            if (!entry.damage || !macro_hook::resolve_amount(setup_enemy.hp, entry.damage->HPMax, entry.hp) || entry.hp <= 0.0f) {
+                if (update_status) {
+                    set_playback_status("Macro Setup failed: unsupported or invalid HP for enemy " +
+                        std::to_string(setup_enemy.label_index) + ".");
+                }
+                return false;
+            }
+        }
+        matched_enemies.push_back(entry);
     }
 
     return true;
+}
+
+// Setup runs at Present. Create/remove the weapon effect only on the game thread, using the current live actor.
+void on_exceed_frame_end(void*) {
+    if (!pending_exceed_refresh.load(std::memory_order_relaxed).player) return;
+    const auto request = pending_exceed_refresh.exchange({});
+    if (!request.player || !macro_runtime_ready() || !single_player_actions_allowed()) return;
+    auto* player = get_local_player_safe();
+    if (player == request.player) macro_hook::refresh_exceed_effect(player, request.stock);
 }
 
 bool apply_macro_setup_unsafe(bool update_status) {
@@ -5124,9 +5263,30 @@ bool apply_macro_setup_unsafe(bool update_status) {
         return false;
     }
 
-    std::vector<uEnemy_Old*> matched_enemies{};
+    std::vector<SetupEnemyMatch> matched_enemies{};
     if (!match_macro_setup_enemies(matched_enemies, update_status)) {
         return false;
+    }
+
+    // Validate all requested values before touching the first position or gauge.
+    auto* camera = macro_setup.camera_valid ? get_local_camera_safe() : nullptr;
+    if (macro_setup.camera_valid && !camera) {
+        if (update_status) set_playback_status("Macro Setup failed: camera is unavailable.");
+        return false;
+    }
+    if (setup_has_resources() && !single_player_actions_allowed()) {
+        if (update_status) set_playback_status("Setup resources require offline single-player gameplay.");
+        return false;
+    }
+    if (const char* reason = macro_hook::validate_resources(macro_setup.resources, current_role, player)) {
+        if (update_status) set_playback_status(std::string("Macro Setup failed: ") + reason);
+        return false;
+    }
+    macro_hook::apply_resources(macro_setup.resources, player);
+    if (const auto stock = macro_setup.resources.exceed) {
+        static const bool ready = frame_hooks::install() &&
+            frame_hooks::add(frame_hooks::FRAME_END, on_exceed_frame_end, nullptr, "Macro Exceed") > 0;
+        if (ready) pending_exceed_refresh.store({player, *stock});
     }
 
     if (update_status) {
@@ -5148,12 +5308,14 @@ bool apply_macro_setup_unsafe(bool update_status) {
     }
 
     for (size_t index = 0; index < matched_enemies.size() && index < macro_setup.enemies.size(); ++index) {
-        auto* enemy = matched_enemies[index];
+        const auto& match = matched_enemies[index];
+        auto* enemy = match.enemy;
         const auto& setup_enemy = macro_setup.enemies[index];
         if (!enemy) {
             continue;
         }
 
+        if (match.damage) match.damage->HP = match.hp;
         if (setup_enemy.position_valid) {
             enemy->position = setup_enemy.position;
             enemy->velocity = {};
@@ -5163,15 +5325,7 @@ bool apply_macro_setup_unsafe(bool update_status) {
         }
     }
 
-    if (macro_setup.camera_valid) {
-        auto* camera = get_local_camera_safe();
-        if (!camera) {
-            if (update_status) {
-                set_playback_status("Macro Setup failed: camera is unavailable.");
-            }
-            return false;
-        }
-
+    if (camera) {
         camera->mCameraPos = macro_setup.camera_position;
         camera->mTargetPos = macro_setup.camera_target;
         if (macro_setup.camera_up_valid) {
@@ -5236,6 +5390,9 @@ std::string export_current_macro_setup() {
            << player->mPos.x << " " << player->mPos.y << " " << player->mPos.z
            << " Face " << setup_radians_to_degrees(player->facingDirection) << "\n";
 
+    if (copy_setup_resources) {
+        macro_hook::export_resources(stream, player, character_role_from_player_safe(player));
+    }
     if (auto* camera = get_local_camera_safe()) {
         stream << "Camera Pos "
                << camera->mCameraPos.x << " " << camera->mCameraPos.y << " " << camera->mCameraPos.z
@@ -5252,9 +5409,17 @@ std::string export_current_macro_setup() {
             continue;
         }
 
-        stream << "Enemy " << setup_enemy_index++ << " " << enemy_id_setup_label((int)enemy->ID)
+        const auto label = enemy_id_setup_label((int)enemy->ID);
+        stream << "Enemy " << setup_enemy_index++ << " "
+               << (std::strcmp(label, "Enemy") == 0 ? std::to_string((int)enemy->ID) : label)
                << " Pos " << enemy->position.x << " " << enemy->position.y << " " << enemy->position.z
-               << " Face " << setup_radians_to_degrees(enemy->rotation.y) << "\n";
+            << " Face " << setup_radians_to_degrees(enemy->rotation.y);
+        if (copy_setup_resources) {
+            if (auto* damage = writable_enemy_health(enemy)) {
+                macro_hook::export_enemy_hp(stream, damage->HP, damage->HPMax);
+            }
+        }
+        stream << "\n";
     }
 
     stream << "[/Setup]\n";
@@ -5325,6 +5490,147 @@ void apply_character_switch_action(const MacroFrame& frame) {
     else {
         set_playback_status("Character Switcher is not enabled or ready.");
     }
+}
+
+const uActor* locked_model_safe() {
+    const auto* player = reinterpret_cast<const uPlayer*>(get_local_player_safe());
+    if (!player) return nullptr;
+    // A real lock need not use the lock-on stance. Its target node belongs to the game.
+    __try {
+        const auto& lock = player->mLockOn;
+        const auto* target = static_cast<const cLockonTarget*>(lock.pTarget);
+        return lock.isLockOn && target ? target->model() : nullptr;
+    }
+    __except (GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
+        return nullptr;
+    }
+}
+
+const char* restore_enemy_hp(bool target_only) {
+    const void* target = target_only ? locked_model_safe() : nullptr;
+    if (target_only && !target) return "No enemy is locked on.";
+    bool restored = false;
+    for (auto* enemy : collect_enemy_chain()) {
+        if (target_only && enemy != target) continue;
+        if (auto* damage = writable_enemy_health(enemy)) {
+            if (damage->HP < damage->HPMax) damage->HP = damage->HPMax;
+            restored = true;
+        }
+    }
+    return restored ? nullptr : "No supported living enemy to heal.";
+}
+
+const char* run_hook_action(macro_hook::Command cmd) {
+    using macro_hook::Kind;
+    switch (cmd.kind) {
+    case Kind::RestoreEnemyHp:
+        return restore_enemy_hp(cmd.value == 1);
+    case Kind::ResetBpTimer: {
+        uint32_t floor{};
+        auto* mediator = get_s_mediator_safe();
+        if (!mediator || !read_current_bp_floor_safe(floor)) return "Not on a Bloody Palace floor.";
+        mediator->bpTimer = 7200.0f;
+        return nullptr;
+    }
+    case Kind::Quicksilver: {
+        const auto* timer = Quicksilver::get_timer();
+        if (!timer) return "Quicksilver is unavailable.";
+        if (timer->m_active) return "A time effect is already active.";
+        Quicksilver::start_quicksilver(15.0f);
+        return timer->m_active ? nullptr : "Quicksilver failed to start.";
+    }
+    case Kind::TauntSelect: {
+        const auto role = current_player_character_role();
+        if (role == MACRO_CHARACTER_INVALID) return "No active character.";
+        const bool nero = role == MACRO_CHARACTER_NERO;
+        if (cmd.value != 0 && (cmd.value < 0xA0) != nero) return "Taunt does not match the current character.";
+        TauntSelect::select_taunt(nero, static_cast<int>(cmd.value));
+        return nullptr;
+    }
+    case Kind::CameraFreeze:
+    case Kind::CameraAutocorrect:
+    case Kind::LastEnemyZoom:
+    case Kind::CameraDistance:
+    case Kind::CameraHeight:
+    case Kind::CameraAngle:
+    case Kind::CameraFov:
+        return macro_hook::apply_camera(cmd);
+    case Kind::ExceedLock:
+        if (cmd.value >= 0 && current_player_character_role() != MACRO_CHARACTER_NERO)
+            return "Exceed Lock requires Nero.";
+        [[fallthrough]];
+    case Kind::HideHud:
+    case Kind::FreezeEnemies:
+    case Kind::InfiniteDt:
+    case Kind::InfiniteHpPlayer:
+    case Kind::InfiniteHpEnemy:
+    case Kind::DamageMultiplier:
+        return macro_hook::apply_training(cmd);
+    default:
+        return "Invalid Hook command.";
+    }
+}
+
+void queue_hook_action(MacroFrame& frame, uint32_t& buttons, uint32_t player_index) {
+    hook_playback.pending = frame.hook_command;
+    if (frame.hook_command.kind != macro_hook::Kind::CameraReset) return;
+
+    // The direction must be armed on the same input tick as the mapped press.
+    const auto reset = action_button_for_role(MACRO_ACTION_RESET_CAMERA, playback_action_resolution_role());
+    auto* pad = get_global_pad_safe();
+    if (!reset || !pad || !single_player_actions_allowed()) {
+        hook_playback.error = "Camera reset is unavailable.";
+        return;
+    }
+    const auto routed = last_global_routed_buttons[player_index];
+    const auto manual = pad->mPad[0].field10_0x15c.On | (pad->mPadInfo[0].mBtn.on & ~routed);
+    if ((buttons | manual) & reset) {
+        hook_playback.error = "Release the camera reset button first.";
+        return;
+    }
+    if ((routed | Macro::last_buttons[player_index]) & reset) {
+        // Emit one release tick between consecutive resets and retry this line.
+        --Macro::playback_frame_index;
+        hook_playback.pending = {};
+        return;
+    }
+    auto* camera = get_local_camera_safe();
+    hook_playback.error = macro_hook::arm_camera_reset(static_cast<int>(frame.hook_command.value),
+        camera && !is_game_paused_safe() ? camera->mpCamPlayer : nullptr, get_local_player_safe());
+    if (!hook_playback.error) {
+        frame.actions |= MACRO_ACTION_BIT(MACRO_ACTION_RESET_CAMERA);
+        buttons |= reset;
+    }
+}
+
+const char* tick_hook_action() {
+    using macro_hook::Kind;
+    auto& run = hook_playback;
+    if (run.error) return run.error;
+    if (!single_player_actions_allowed()) return "Hook commands require offline single-player gameplay.";
+    if (run.pending.kind == Kind::CameraReset) {
+        if (macro_hook::camera_pending()) {
+            if (++run.waited >= 3) return "Camera did not accept the reset.";
+            return nullptr;
+        }
+    } else if (run.pending.kind == Kind::SwitchTo) {
+        const auto target = static_cast<uint32_t>(run.pending.value);
+        const bool at_target = current_player_character_role() == target;
+        if (!at_target || (CharSwitcher::mod_enabled && !CharSwitcher::is_switch_settled())) {
+            if (!CharSwitcher::mod_enabled) return "Character Switcher is disabled.";
+            if (!at_target && !run.switch_requested) {
+                if (!CharSwitcher::request_switch_to_role(target)) return "Character Switcher is not ready.";
+                run.switch_requested = true;
+            }
+            if (++run.waited >= 120) return "Timed out waiting for character switch.";
+            return nullptr;
+        }
+        Macro::playback_switch_character_mode = true;
+    } else if (const char* error = run_hook_action(run.pending)) {
+        return error;
+    }
+    run = {};
+    return nullptr;
 }
 
 void apply_one_hit_kill_action(const MacroFrame& frame) {
@@ -5819,7 +6125,8 @@ void Macro::queue_playback_after_loaded(uint32_t clip_index, bool setup_source) 
     const uint32_t delay_ticks = setup_source ? Macro::setup_play_delay_ticks : Macro::snapshot_play_delay_ticks;
     if (delay_ticks == 0) {
         restart_playback_clip(clip_index);
-        DISPLAY_MESSAGE(setup_source ? "Macro Setup loaded; Macro playback started" : "Snapshot loaded; Macro playback started");
+        DISPLAY_MESSAGE(!playback_enabled ? playback_status :
+            (setup_source ? "Macro Setup loaded; Macro playback started" : "Snapshot loaded; Macro playback started"));
         return;
     }
 
@@ -5902,6 +6209,20 @@ uint32_t Macro::begin_macro_setup_load(uint32_t play_after_load_clip_index) {
         return SNAPSHOT_LOAD_FAILED;
     }
 
+    if (setup_has_resources() && !single_player_actions_allowed()) {
+        set_playback_status("Setup resources require offline single-player gameplay.");
+        return SNAPSHOT_LOAD_FAILED;
+    }
+    const uint32_t role = macro_setup.character_role == MACRO_CHARACTER_INVALID ?
+        current_player_character_role() : macro_setup.character_role;
+    if (const char* reason = macro_hook::validate_resource_role(macro_setup.resources, role)) {
+        set_playback_status(std::string("Macro Setup failed: ") + reason);
+        return SNAPSHOT_LOAD_FAILED;
+    }
+    if (play_after_load_clip_index != INVALID_CLIP_INDEX && !check_playback_requirements(play_after_load_clip_index, role))
+        return SNAPSHOT_LOAD_FAILED;
+
+    clear_pending_player_resource_restore();
     clear_macro_setup_load_state();
     macro_setup_load.phase = MacroSetupLoadPhase::WAIT_CHARACTER;
     macro_setup_load.timeout_ticks = SETUP_CHARACTER_SWITCH_TIMEOUT_TICKS;
@@ -5986,6 +6307,7 @@ void Macro::tick_snapshot_character_switch() {
 
     --snapshot_switch_pending_ticks;
     if (snapshot_switch_pending_ticks == 0) {
+        CharSwitcher::clear_macro_switch_request();
         snapshot_switch_pending_clip_index = INVALID_CLIP_INDEX;
         update_input_active();
 
@@ -6075,6 +6397,10 @@ void Macro::tick_macro_setup_load() {
         }
 
         if (macro_setup_load.timeout_ticks == 0) {
+            if (const char* reason = macro_hook::validate_resource_layout(macro_setup.resources, get_local_player_safe())) {
+                fail(std::string("Macro Setup failed: ") + reason);
+                return;
+            }
             bool jump_started = false;
             if (macro_setup.bp_floor_valid) {
                 if (mediator->missionID != 50) {
@@ -6114,24 +6440,33 @@ void Macro::tick_macro_setup_load() {
         return;
 
     case MacroSetupLoadPhase::PREPARE_ENEMIES: {
-        int missing_enemy_id = -1;
-        uint32_t required_count = 0;
-        for (size_t index = 0; index < macro_setup.enemies.size(); ++index) {
-            const int enemy_id = macro_setup.enemies[index].enemy_id;
-            uint32_t occurrence = 0;
-            for (size_t earlier = 0; earlier <= index; ++earlier) {
-                if (macro_setup.enemies[earlier].enemy_id == enemy_id) {
-                    ++occurrence;
-                }
-            }
-            if (count_live_macro_setup_enemies(enemy_id) < occurrence) {
-                missing_enemy_id = enemy_id;
-                required_count = occurrence;
-                break;
-            }
+        const auto index_to_play = macro_setup_load.play_after_load_clip_index;
+        const auto role = current_player_character_role();
+        if (index_to_play != INVALID_CLIP_INDEX && !check_playback_requirements(index_to_play, role)) {
+            fail(playback_status);
+            return;
+        }
+        if (setup_has_resources() && !single_player_actions_allowed()) {
+            fail("Setup resources require offline single-player gameplay.");
+            return;
+        }
+        if (const char* reason = macro_hook::validate_resources(macro_setup.resources, role, get_local_player_safe())) {
+            fail(std::string("Macro Setup failed: ") + reason);
+            return;
+        }
+        std::vector<SetupEnemyMatch> matches;
+        if (!match_macro_setup_enemies(matches, true, true)) {
+            fail(playback_status);
+            return;
         }
 
-        if (missing_enemy_id >= 0) {
+        for (size_t index = 0; index < matches.size(); ++index) {
+            if (matches[index].enemy) continue;
+            const int missing_enemy_id = macro_setup.enemies[index].enemy_id;
+            uint32_t required_count = 1;
+            for (size_t earlier = 0; earlier < index; ++earlier) {
+                if (macro_setup.enemies[earlier].enemy_id == missing_enemy_id) ++required_count;
+            }
             SpawnableEnemyType spawn_type{};
             if (!macro_setup_enemy_spawn_type(missing_enemy_id, spawn_type)) {
                 fail(std::string("Macro Setup failed: ") + enemy_id_setup_label(missing_enemy_id) +
@@ -6290,11 +6625,13 @@ bool __stdcall Macro::dispatch_player_pad_update(cPeripheral* peripheral) {
     // (a friend's report, 2026-12-15). With no player 1 the update is skipped: the stock game never runs it then
     sMediator* mediator = devil4_sdk::get_sMediator();
     if (!mediator || !mediator->player_ptr) return true;
-    on_pad_update_tick(peripheral);
-
-    if (input_active) {
-        on_player_pad_update(peripheral);
-        return true;
+    // The delay or a hotkey can start playback on this very tick. Only the local actor advances either.
+    if (reinterpret_cast<uintptr_t>(peripheral) == reinterpret_cast<uintptr_t>(mediator->player_ptr) + offsetof(uPlayer, mPeripheral)) {
+        on_pad_update_tick(peripheral);
+        if (input_active) {
+            on_player_pad_update(peripheral);
+            return true;
+        }
     }
 
     return player_pad_update_fallback && player_pad_update_fallback(peripheral);
@@ -6306,6 +6643,7 @@ void Macro::set_pad_update_fallback(PadUpdateFallback fallback) {
 
 void Macro::prepare_for_external_transition() {
     macro_cached_runtime_ready = false;
+    pending_exceed_refresh.store({});
     if (!has_pending_macro_output()) {
         return;
     }
@@ -6375,18 +6713,19 @@ bool apply_macro_output_to_peripheral(
         player_index = 0;
     }
 
-    const uint32_t previous_buttons = Macro::last_buttons[player_index];
     const uint32_t action_role = playback_action_resolution_role();
     const uint32_t routed_global_buttons =
         macro_frame.global_buttons | resolve_global_action_buttons(macro_frame.actions, action_role);
     const uint32_t previous_global_buttons = last_global_routed_buttons[player_index];
 
     const uint32_t base_buttons = peripheral->mPadBtnOn;
+    // On the first tick after a reset our history is empty, but a physically held button is not a new press.
+    const uint32_t previous_buttons = Macro::last_buttons[player_index] | (base_buttons & ~peripheral->mPadBtnTrg);
     const uint32_t output_buttons = base_buttons | buttons;
 
     peripheral->mPadBtnOn = output_buttons;
     peripheral->mPadBtnTrg = output_buttons & ~previous_buttons;
-    peripheral->mPadBtnRel = previous_buttons & ~output_buttons;
+    peripheral->mPadBtnRel = (previous_buttons | peripheral->mPadBtnRel) & ~output_buttons;
     apply_button_press_values(peripheral, output_buttons);
 
     apply_global_pad_route_for_macro(macro_frame, routed_global_buttons, previous_global_buttons, player_index);
@@ -6438,8 +6777,19 @@ void Macro::write_test_input(cPeripheral* peripheral, uint32_t player_index) {
         else {
             begin_playback_timer_if_pending();
 
-            bool found_frame = false;
-            while (playback_frame_index < playback_frames.size()) {
+            bool found_frame = hook_playback.has_pending_action();
+            if (found_frame && playback_current_frame_index < playback_frames.size()) {
+                // Repeat only the held input, never another reset pulse or switch request.
+                if (hook_playback.pending.kind == macro_hook::Kind::CameraReset && !hook_playback.error &&
+                    macro_hook::cancel_camera_reset()) {
+                    hook_playback.error = "Camera did not accept the reset.";
+                }
+                macro_frame = playback_frames[playback_current_frame_index];
+                buttons = macro_frame.buttons | resolve_action_buttons(macro_frame.actions, playback_action_resolution_role());
+            } else if (found_frame) {
+                hook_playback.error = "The pending command is no longer available.";
+            }
+            while (!found_frame && playback_frame_index < playback_frames.size()) {
                 const uint32_t candidate_frame_index = playback_frame_index;
                 auto& candidate_frame = playback_frames[candidate_frame_index];
                 if (candidate_frame.wait_condition != MACRO_WAIT_NONE) {
@@ -6454,6 +6804,9 @@ void Macro::write_test_input(cPeripheral* peripheral, uint32_t player_index) {
 
                 macro_frame = candidate_frame;
                 buttons = macro_frame.buttons | resolve_action_buttons(macro_frame.actions, playback_action_resolution_role());
+                if (macro_frame.hook_command.kind != macro_hook::Kind::None) {
+                    queue_hook_action(macro_frame, buttons, player_index);
+                }
                 playback_current_frame_index = candidate_frame_index;
                 found_frame = true;
                 break;
@@ -6484,6 +6837,7 @@ void Macro::write_test_input(cPeripheral* peripheral, uint32_t player_index) {
 }
 
 void Macro::reset_input_state() {
+    cancel_pending_hook_action();
     std::fill_n(last_buttons, 4, 0);
     std::fill_n(last_player_owned_buttons, 4, 0);
     for (uint32_t player_index = 0; player_index < 4; ++player_index) {
@@ -6549,6 +6903,9 @@ static bool parse_macro_stream(std::istream& file, std::vector<MacroClip>& playb
     uint32_t line_number = 0;
     HeldMacroInput held_input{};
     bool in_setup_block = false;
+    bool in_requirements = false;
+    uint32_t parse_role = MACRO_CHARACTER_INVALID;
+    bool directed_switch = false;
     while (std::getline(file, line)) {
         ++line_number;
 
@@ -6586,6 +6943,21 @@ static bool parse_macro_stream(std::istream& file, std::vector<MacroClip>& playb
             std::string single_tag{};
             if (read_single_header_tag(single_tag)) {
                 const auto setup_tag = normalize_button_token(single_tag);
+                if (setup_tag == "REQUIREMENTS") {
+                    if (in_requirements || in_setup_block || !macro_setup.requirements.empty() || !playback_clips.empty()) {
+                        return fail_with_text(line_number, "expected one Requirements block before clips, outside Setup");
+                    }
+                    in_requirements = true;
+                    continue;
+                }
+                if (setup_tag == "/REQUIREMENTS") {
+                    if (!in_requirements || macro_setup.requirements.empty()) {
+                        return fail_with_text(line_number, "missing or empty Requirements block");
+                    }
+                    in_requirements = false;
+                    continue;
+                }
+                if (in_requirements) return fail_with_text(line_number, "expected [/Requirements]");
                 if (setup_tag == "SETUP" || setup_tag == "MACRO_SETUP") {
                     if (in_setup_block) {
                         return fail_with_text(line_number, "nested Setup block");
@@ -6596,7 +6968,6 @@ static bool parse_macro_stream(std::istream& file, std::vector<MacroClip>& playb
                     if (macro_setup.header_line != 0) {
                         return fail_with_text(line_number, "duplicate Setup block");
                     }
-                    macro_setup = {};
                     macro_setup.header_line = line_number;
                     in_setup_block = true;
                     continue;
@@ -6609,11 +6980,15 @@ static bool parse_macro_stream(std::istream& file, std::vector<MacroClip>& playb
                     if (!macro_setup.valid) {
                         return fail_with_text(line_number, "empty Setup block");
                     }
+                    if (auto* reason = macro_hook::validate_resource_role(macro_setup.resources, macro_setup.character_role)) {
+                        return fail_with_text(line_number, reason);
+                    }
                     in_setup_block = false;
                     continue;
                 }
             }
 
+            if (in_requirements) return fail_with_text(line_number, "expected [/Requirements] before clips");
             if (in_setup_block) {
                 return fail_with_text(line_number, "Setup block must end with [/Setup] before macro clips");
             }
@@ -6697,6 +7072,8 @@ static bool parse_macro_stream(std::istream& file, std::vector<MacroClip>& playb
             new_clip.gamepad_hotkey_button = gamepad_hotkey_button;
             new_clip.character_role = character_role;
             new_clip.switch_character_mode = switch_character_mode;
+            parse_role = character_role;
+            directed_switch = false;
             new_clip.name = trim_copy(line.substr(header_offset));
             new_clip.header_line = line_number;
             ensure_clip_name(new_clip, (uint32_t)playback_clips.size() - 1);
@@ -6704,6 +7081,16 @@ static bool parse_macro_stream(std::istream& file, std::vector<MacroClip>& playb
             continue;
         }
 
+        if (in_requirements) {
+            RequiredMod requirement{};
+            requirement.line = line_number;
+            std::string reason;
+            if (!macro_hook::parse_requirement(line, requirement.item, reason)) {
+                return fail_with_text(line_number, reason);
+            }
+            macro_setup.requirements.push_back(requirement);
+            continue;
+        }
         if (in_setup_block) {
             std::string setup_error{};
             if (!parse_macro_setup_line(line, macro_setup, setup_error)) {
@@ -6720,6 +7107,7 @@ static bool parse_macro_stream(std::istream& file, std::vector<MacroClip>& playb
         std::string first_token{};
         stream >> first_token;
         auto& current_clip = playback_clips.back();
+        const bool parse_switch_mode = parse_role == MACRO_CHARACTER_INVALID;
 
         uint32_t frame_count = 0;
         if (parse_integer(first_token, frame_count)) {
@@ -6735,7 +7123,7 @@ static bool parse_macro_stream(std::istream& file, std::vector<MacroClip>& playb
             }
 
             MacroFrame frame{};
-            if (!parse_playback_command(button_expression, frame, current_clip.character_role, current_clip.switch_character_mode)) {
+            if (!parse_playback_command(button_expression, frame, parse_role, parse_switch_mode)) {
                 return fail_with_message("Line %u: invalid input token.", line_number);
             }
 
@@ -6792,7 +7180,7 @@ static bool parse_macro_stream(std::istream& file, std::vector<MacroClip>& playb
             std::getline(stream, expression);
             expression = trim_copy(expression);
             ParsedMacroInput input{};
-            if (expression.empty() || !parse_macro_input(expression, input, current_clip.character_role, current_clip.switch_character_mode)) {
+            if (expression.empty() || !parse_macro_input(expression, input, parse_role, parse_switch_mode)) {
                 return fail_with_message("Line %u: invalid HOLD input.", line_number);
             }
 
@@ -6811,7 +7199,8 @@ static bool parse_macro_stream(std::istream& file, std::vector<MacroClip>& playb
             }
 
             ParsedMacroInput input{};
-            if (expression.empty() || !parse_macro_input(expression, input, current_clip.character_role, current_clip.switch_character_mode)) {
+            // A targeted switch changes the role, not the held set. RELEASE can still remove the old role's actions.
+            if (expression.empty() || !parse_macro_input(expression, input, parse_role, parse_switch_mode, held_input.actions)) {
                 return fail_with_message("Line %u: invalid RELEASE input.", line_number);
             }
 
@@ -6841,8 +7230,8 @@ static bool parse_macro_stream(std::istream& file, std::vector<MacroClip>& playb
                     held_input,
                     input_expression,
                     ticks,
-                    current_clip.character_role,
-                    current_clip.switch_character_mode)) {
+                    parse_role,
+                    parse_switch_mode)) {
                 error = "Macro file is too long or TAP input is invalid.";
                 return false;
             }
@@ -6870,8 +7259,8 @@ static bool parse_macro_stream(std::istream& file, std::vector<MacroClip>& playb
                     direction_expression,
                     input_expression,
                     ticks,
-                    current_clip.character_role,
-                    current_clip.switch_character_mode)) {
+                    parse_role,
+                    parse_switch_mode)) {
                 error = "Macro file is too long or DIR input is invalid.";
                 return false;
             }
@@ -6898,8 +7287,8 @@ static bool parse_macro_stream(std::istream& file, std::vector<MacroClip>& playb
                     back_expression,
                     forward_expression,
                     input_expression,
-                    current_clip.character_role,
-                    current_clip.switch_character_mode)) {
+                    parse_role,
+                    parse_switch_mode)) {
                 error = "Macro file is too long or BACK_FORWARD input is invalid.";
                 return false;
             }
@@ -6914,7 +7303,7 @@ static bool parse_macro_stream(std::istream& file, std::vector<MacroClip>& playb
             command == "SCREEN_RESUME" || command == "SCREEN_UNPAUSE" ||
             command == "TOGGLE_FREEZE" || command == "TOGGLE_PAUSE" || command == "SCREEN_PAUSE_TOGGLE") {
             ParsedMacroInput input{};
-            if (!parse_macro_input(command, input, current_clip.character_role, current_clip.switch_character_mode)) {
+            if (!parse_macro_input(command, input, parse_role, parse_switch_mode)) {
                 return fail_with_message("Line %u: invalid screen pause command.", line_number);
             }
 
@@ -6928,13 +7317,10 @@ static bool parse_macro_stream(std::istream& file, std::vector<MacroClip>& playb
             continue;
         }
 
-        if (command == "CHARACTER_SWITCH" || command == "SWITCH_CHARACTER" || command == "CHAR_SWITCH" ||
-            command == "CHARACTER_SWAP" || command == "SWAP_CHARACTER") {
-            std::string extra{};
-            if (stream >> extra) {
-                return fail_with_message("Line %u: invalid CHARACTER_SWITCH command.", line_number);
-            }
-
+        const bool switching = command == "CHARACTER_SWITCH" || command == "SWITCH_CHARACTER" ||
+            command == "CHAR_SWITCH" || command == "CHARACTER_SWAP" || command == "SWAP_CHARACTER";
+        if (switching && stream.eof()) {
+            if (directed_switch) parse_role = MACRO_CHARACTER_INVALID;
             auto frame = frame_from_character_switch();
             frame.source_line_index = add_macro_source_line(current_clip, line_number, line);
             if (!append_playback_frames(current_clip.frames, 1, frame)) {
@@ -6991,7 +7377,7 @@ static bool parse_macro_stream(std::istream& file, std::vector<MacroClip>& playb
             std::getline(stream, expression);
             expression = trim_copy(expression);
             ParsedMacroInput input{};
-            if (expression.empty() || !parse_macro_input(expression, input, current_clip.character_role, current_clip.switch_character_mode)) {
+            if (expression.empty() || !parse_macro_input(expression, input, parse_role, parse_switch_mode)) {
                 return fail_with_message("Line %u: invalid SET input.", line_number);
             }
 
@@ -7000,11 +7386,26 @@ static bool parse_macro_stream(std::istream& file, std::vector<MacroClip>& playb
             continue;
         }
 
-        {
-            return fail_with_message("Line %u: unknown command.", line_number);
+        std::string args, parse_error;
+        std::getline(stream, args);
+        std::transform(args.begin(), args.end(), args.begin(), [](unsigned char ch) { return (char)std::toupper(ch); });
+        auto frame = frame_from_held(held_input);
+        if (!macro_hook::parse_command(switching ? "CHARACTER_SWITCH" : command, args, frame.hook_command, parse_error)) {
+            return fail_with_text(line_number, parse_error.empty() ? "unknown command" : parse_error);
+        }
+        current_clip.uses_hook_commands = true;
+        if (frame.hook_command.kind == macro_hook::Kind::SwitchTo) {
+            // The header remains the entry requirement, not the role of later commands.
+            parse_role = static_cast<uint32_t>(frame.hook_command.value);
+            directed_switch = true;
+        }
+        frame.source_line_index = add_macro_source_line(current_clip, line_number, line);
+        if (!append_playback_frames(current_clip.frames, 1, frame)) {
+            return fail_with_text(line_number, "Macro file is too long");
         }
     }
 
+    if (in_requirements) return fail_with_text(line_number, "Requirements block is missing [/Requirements]");
     if (in_setup_block) {
         return fail_with_text(line_number, "Setup block is missing [/Setup]");
     }
@@ -7033,6 +7434,11 @@ bool Macro::parse_clip_file(const std::string& path, std::vector<MacroClip>& cli
         clips.clear();
         return false;
     }
+    if (!setup.requirements.empty() || std::any_of(clips.begin(), clips.end(), [](const MacroClip& c) { return c.uses_hook_commands; })) {
+        error = "Requirements and Hook commands need the player Macro system.";
+        clips.clear();
+        return false;
+    }
     return true;
 }
 
@@ -7041,6 +7447,12 @@ uint32_t Macro::frame_pad_buttons(const MacroFrame& frame, uint32_t role) {
 }
 
 bool Macro::load_playback_file() {
+    cancel_pending_hook_action();
+    if (macro_setup_load_pending()) {
+        CharSwitcher::clear_macro_switch_request();
+        clear_macro_setup_load_state();
+    }
+    clear_snapshot_play_delay();
     playback_frames.clear();
     playback_source_lines.clear();
     playback_clips.clear();
@@ -7122,11 +7534,17 @@ std::string Macro::resolve_playback_path() {
     return resolve_playback_path_text(get_selected_playback_path_text().c_str());
 }
 
+static void release_live_macro_input() {
+    if (Macro::screen_pause_active) set_screen_pause(false);
+    clear_last_peripheral_output(InputCleanup::PreserveManual);
+}
+
 bool Macro::reload_playback_file() {
     clear_snapshot_play_delay();
     const bool was_playing = playback_enabled;
+    if (was_playing) release_live_macro_input();
 
-    if (!load_playback_file()) {
+    if (!load_playback_file() || (was_playing && !check_playback_requirements(loaded_clip_index, current_player_character_role()))) {
         finalize_playback_timer();
         playback_enabled = false;
         update_input_active();
@@ -7134,7 +7552,6 @@ bool Macro::reload_playback_file() {
     }
 
     reset_input_state();
-
     playback_enabled = was_playing;
     if (was_playing) {
         queue_playback_timer_start();
@@ -7161,6 +7578,7 @@ bool Macro::reload_playback_file() {
 }
 
 void Macro::restart_playback_clip(uint32_t clip_index) {
+    cancel_pending_hook_action();
     clear_snapshot_play_delay();
 
     if (screen_pause_active) {
@@ -7183,22 +7601,12 @@ void Macro::restart_playback_clip(uint32_t clip_index) {
         return;
     }
 
-    if (!clip_matches_current_character(playback_clips[clip_index])) {
+    if (!check_playback_requirements(clip_index, current_player_character_role())) {
         playback_enabled = false;
         clear_playback_timer();
         update_input_active();
-        char message[128]{};
-        if (playback_clips[clip_index].switch_character_mode) {
-            std::snprintf(message, sizeof(message), "Selected Switch clip needs a valid Nero or Dante player.");
-        }
-        else {
-            std::snprintf(message, sizeof(message), "Selected clip is for %s; current character does not match.",
-                character_role_label(playback_clips[clip_index].character_role));
-        }
-        set_playback_status(message);
         return;
     }
-
     selected_clip_index = clip_index;
     mod_enabled = true;
     playback_enabled = true;
@@ -7232,6 +7640,7 @@ void Macro::restart_playback() {
 }
 
 void Macro::clear_snapshot_play_delay() {
+    if (snapshot_switch_pending_ticks > 0) CharSwitcher::clear_macro_switch_request();
     playback_delay_pending_ticks = 0;
     playback_delay_pending_clip_index = INVALID_CLIP_INDEX;
     playback_delay_pending_uses_setup = false;
@@ -7269,6 +7678,16 @@ bool Macro::load_snapshot_then_play() {
     reset_input_state();
     clear_last_peripheral_output();
 
+    if (!position_snapshot.valid) {
+        set_playback_status("Battle Snapshot load failed: no state captured.");
+        update_input_active();
+        return false;
+    }
+    if (!check_playback_requirements(clip_index, position_snapshot.player_character_role)) {
+        clear_snapshot_play_delay();
+        update_input_active();
+        return false;
+    }
     const uint32_t snapshot_load_result = load_position_snapshot_or_queue_character_switch(clip_index);
     if (snapshot_load_result == SNAPSHOT_LOAD_FAILED) {
         clear_snapshot_play_delay();
@@ -7280,7 +7699,7 @@ bool Macro::load_snapshot_then_play() {
     }
 
     queue_playback_after_loaded(clip_index, false);
-    return true;
+    return playback_enabled || playback_delay_pending_clip_index != INVALID_CLIP_INDEX;
 }
 
 bool Macro::load_macro_setup(bool play_after_load) {
@@ -7336,24 +7755,22 @@ void Macro::tick_playback_delay() {
     const bool uses_setup = playback_delay_pending_uses_setup;
     clear_snapshot_play_delay();
     restart_playback_clip(clip_index);
-    DISPLAY_MESSAGE(uses_setup ? "Macro Setup loaded; Macro playback started" : "Snapshot loaded; Macro playback started");
+    DISPLAY_MESSAGE(!playback_enabled ? playback_status :
+        (uses_setup ? "Macro Setup loaded; Macro playback started" : "Snapshot loaded; Macro playback started"));
 }
 
 void Macro::stop_all_input() {
+    cancel_pending_hook_action();
     clear_snapshot_play_delay();
     clear_macro_setup_load_state();
     clear_pending_player_resource_restore();
 
-    if (screen_pause_active) {
-        set_screen_pause(false);
-    }
-
+    release_live_macro_input();
     playback_enabled = false;
     finalize_playback_timer();
     CharSwitcher::clear_macro_switch_request();
     playback_frame_index = 0;
     playback_current_frame_index = INVALID_PLAYBACK_FRAME_INDEX;
-    clear_last_peripheral_output();
     clear_input_frames = 4;
     reset_hit_confirmed_wait_state();
     update_input_active();
@@ -7398,6 +7815,7 @@ void Macro::check_auto_reload_file() {
 
 void Macro::on_frame(fmilliseconds& dt) {
     (void)dt;
+    if (!playback_enabled || !mod_enabled) cancel_pending_hook_action();
     check_auto_reload_file();
 
     macro_cached_runtime_ready = mod_enabled && macro_runtime_ready();
@@ -7420,6 +7838,19 @@ void Macro::on_frame(fmilliseconds& dt) {
     }
 
     if (runtime_ready) {
+        if (hook_playback.has_pending_action()) {
+            if (const char* error = tick_hook_action()) {
+                uint32_t line = 0;
+                if (playback_current_frame_index < playback_frames.size()) {
+                    const auto source = playback_frames[playback_current_frame_index].source_line_index;
+                    if (source < playback_source_lines.size()) line = playback_source_lines[source].line_number;
+                }
+                stop_all_input();
+                set_playback_status("Line " + std::to_string(line) + ": " + error);
+                DISPLAY_MESSAGE(playback_status);
+                return;
+            }
+        }
         tick_macro_setup_load();
         tick_pending_player_resource_restore();
     }
@@ -7637,9 +8068,7 @@ void Macro::on_gui_frame(int display) {
                                 const bool is_selected = current_button == buttons[button_index].button;
                                 if (ImGui::Selectable(buttons[button_index].label, is_selected)) {
                                     action_button_map[role][action_index] = buttons[button_index].button;
-                                    reset_input_state();
-                                    reload_playback_file();
-                                    set_playback_status("Action mapping updated.");
+                                    if (reload_playback_file()) set_playback_status("Action mapping updated.");
                                 }
                                 if (is_selected) {
                                     ImGui::SetItemDefaultFocus();
@@ -7657,9 +8086,7 @@ void Macro::on_gui_frame(int display) {
                             action_button_map[role][action_index] = default_action_button_for_role(action_index, role);
                         }
                     }
-                    reset_input_state();
-                    reload_playback_file();
-                    set_playback_status("Action mapping restored to default.");
+                    if (reload_playback_file()) set_playback_status("Action mapping restored to default.");
                 }
             }
 
@@ -7729,7 +8156,7 @@ void Macro::on_gui_frame(int display) {
                 if (playback_start_busy()) {
                     set_playback_status("Playback already running; Load Snapshot + Play ignored.");
                 }
-                else if (load_snapshot_then_play()) {
+                else if (load_snapshot_then_play() && !playback_enabled) {
                     DISPLAY_MESSAGE(snapshot_switch_pending_ticks > 0 ? "Snapshot load queued" : "Snapshot loaded; Macro playback queued");
                 }
             }
@@ -7751,6 +8178,7 @@ void Macro::on_gui_frame(int display) {
                 setup_play_delay_ticks = (uint32_t)std::clamp(setup_delay_ticks, 0, (int)MAX_SNAPSHOT_PLAY_DELAY_TICKS);
             }
             ImGui::TextWrapped(_("%s"), macro_setup_label().c_str());
+        ImGui::Checkbox(_("Include resources when copying Setup"), &copy_setup_resources);
             if (ImGui::Button(_("Copy Current Setup"))) {
                 const auto setup_text = export_current_macro_setup();
                 if (setup_text.empty()) {
@@ -7840,7 +8268,7 @@ void Macro::handle_hotkey_actions(
     }
 
     if (load_snapshot_play_pressed) {
-        if (load_snapshot_then_play()) {
+        if (load_snapshot_then_play() && !playback_enabled) {
             DISPLAY_MESSAGE(snapshot_switch_pending_ticks > 0 ? "Snapshot load queued" : "Snapshot loaded; Macro playback queued");
         }
         return;
@@ -7848,7 +8276,7 @@ void Macro::handle_hotkey_actions(
 
     if (restart_pressed) {
         restart_playback();
-        DISPLAY_MESSAGE("Macro playback started");
+        DISPLAY_MESSAGE(playback_enabled ? "Macro playback started" : playback_status);
     }
 
     if (capture_snapshot_pressed) {
@@ -7967,7 +8395,7 @@ void Macro::poll_raw_keyboard(bool trigger_actions) {
             }
             else {
                 restart_playback_clip(clip_hotkey_index);
-                DISPLAY_MESSAGE("Macro clip playback started");
+                DISPLAY_MESSAGE(playback_enabled ? "Macro clip playback started" : playback_status);
             }
         }
     }
@@ -8065,7 +8493,7 @@ void Macro::poll_gamepad_hotkeys(cPeripheral* peripheral, bool trigger_actions) 
         }
         else {
             restart_playback_clip(clip_hotkey_index);
-            DISPLAY_MESSAGE("Macro clip playback started");
+            DISPLAY_MESSAGE(playback_enabled ? "Macro clip playback started" : playback_status);
         }
         return;
     }
@@ -8161,6 +8589,7 @@ bool Macro::on_message(HWND wnd, UINT message, WPARAM w_param, LPARAM l_param) {
 }
 
 void Macro::on_config_load(const utility::Config& cfg) {
+    cancel_pending_hook_action();
     ensure_keyboard_hotkeys(m_hotkeys);
     // Legacy keyboard_macro_* keys are intentionally preserved so existing tester configs keep working.
     mod_enabled = cfg.get<bool>("keyboard_macro_enabled").value_or(false);

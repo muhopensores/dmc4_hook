@@ -1,11 +1,12 @@
 ﻿#include "CameraSettings.hpp"
+#include "MacroCamera.hpp"
 #include "PhotoMode.hpp"
 #include "Windows.h"
 #include "..\sdk\Cam.hpp" // for side reset
 #include "..\sdk\Devil4.hpp" // for side reset
 
 static bool camera_sens_enabled = false;
-static bool camera_auto_correct_towards_cam_enabled = false;
+bool CameraSettings::camera_auto_correct_towards_cam_enabled = false;
 bool CameraSettings::mod_enabled = false;
 float CameraSettings::camera_height = 0;
 float CameraSettings::camera_distance = 0;
@@ -272,126 +273,63 @@ static bool CameraIsRight(cCameraPlayer* cam, uPlayer_old* player) {
     return difference < 0.0f;
 }
 
-naked void camera_reset_keyboard_proc(void) {
+static void __stdcall camera_reset_facing(cCameraPlayer* camera, uPlayer_old* player, float* facing) {
+    int direction = macro_hook::camera_detail::consume_reset(camera, player);
+    if (direction < 0) {
+        direction = !CameraSettings::camera_reset_enabled ? 0 :
+            CameraSettings::cam_left ? 1 : CameraSettings::cam_right ? 2 : 3;
+    }
+    if (direction == 3) direction = CameraIsRight(camera, player) ? 2 : 1;
+
+    *facing = player->facingDirection;
+    if (direction == 1) *facing -= degrees;
+    if (direction == 2) *facing += degrees;
+}
+
+// Both reset sites replace the same movss. Return only the new xmm0; the
+// caller's registers, flags and the two separate continuations stay intact.
+naked void camera_reset_direction_proc(void) {
     _asm {
-        cmp byte ptr [CameraSettings::camera_reset_enabled], 0
-        je originalcode
-
-        cmp byte ptr [CameraSettings::cam_left], 1
-        je camleft
-        cmp byte ptr [CameraSettings::cam_right], 1
-        je camright
-
-        push ebp
-        mov ebp, esp
-        sub esp, 0x84 // xmm + result
-        movups [esp+0x00], xmm0
-        movups [esp+0x10], xmm1
-        movups [esp+0x20], xmm2
-        movups [esp+0x30], xmm3
-        movups [esp+0x40], xmm4
-        movups [esp+0x50], xmm5
-        movups [esp+0x60], xmm6
-        movups [esp+0x70], xmm7
-
+        pushfd
         pushad
+        sub esp, 0x74
+        movups [esp+0x00], xmm1
+        movups [esp+0x10], xmm2
+        movups [esp+0x20], xmm3
+        movups [esp+0x30], xmm4
+        movups [esp+0x40], xmm5
+        movups [esp+0x50], xmm6
+        movups [esp+0x60], xmm7
+        lea eax, [esp+0x70]
+        push eax
         push edx // player
         push esi // camera
-        call CameraIsRight
-        add esp, 8
-
-        mov [ebp-4], al
+        call camera_reset_facing
+        movss xmm0, [esp+0x70]
+        movups xmm1, [esp+0x00]
+        movups xmm2, [esp+0x10]
+        movups xmm3, [esp+0x20]
+        movups xmm4, [esp+0x30]
+        movups xmm5, [esp+0x40]
+        movups xmm6, [esp+0x50]
+        movups xmm7, [esp+0x60]
+        add esp, 0x74
         popad
-        movups xmm0, [esp+0x00]
-        movups xmm1, [esp+0x10]
-        movups xmm2, [esp+0x20]
-        movups xmm3, [esp+0x30]
-        movups xmm4, [esp+0x40]
-        movups xmm5, [esp+0x50]
-        movups xmm6, [esp+0x60]
-        movups xmm7, [esp+0x70]
-        mov al, [ebp-4]
+        popfd
+        ret
+    }
+}
 
-        mov esp, ebp
-        pop ebp
-        test al, al
-        jnz camright
-
-    camleft:
-        movss xmm0, [edx+0x00001210]
-        subss xmm0, [degrees] // 90 degrees left
-        jmp retcode
-
-    camright:
-        movss xmm0, [edx+0x00001210]
-        addss xmm0, [degrees] // 90 degrees right
-        jmp retcode
-
-    originalcode:
-        movss xmm0, [edx+0x00001210]
-    retcode:
+naked void camera_reset_keyboard_proc(void) {
+    _asm {
+        call camera_reset_direction_proc
         jmp dword ptr [CameraSettings::camera_reset_keyboard_continue]
     }
 }
 
 naked void camera_reset_proc(void) {
     _asm {
-        cmp byte ptr [CameraSettings::camera_reset_enabled], 0
-        je originalcode
-
-        cmp byte ptr [CameraSettings::cam_left], 1
-        je camleft
-        cmp byte ptr [CameraSettings::cam_right], 1
-        je camright
-
-        push ebp
-        mov ebp, esp
-        sub esp, 0x84
-        movups [esp+0x00], xmm0
-        movups [esp+0x10], xmm1
-        movups [esp+0x20], xmm2
-        movups [esp+0x30], xmm3
-        movups [esp+0x40], xmm4
-        movups [esp+0x50], xmm5
-        movups [esp+0x60], xmm6
-        movups [esp+0x70], xmm7
-
-        pushad
-        push edx // player
-        push esi // camera
-        call CameraIsRight
-        add esp, 8
-        mov [ebp-4], al
-        popad
-
-        movups xmm0, [esp+0x00]
-        movups xmm1, [esp+0x10]
-        movups xmm2, [esp+0x20]
-        movups xmm3, [esp+0x30]
-        movups xmm4, [esp+0x40]
-        movups xmm5, [esp+0x50]
-        movups xmm6, [esp+0x60]
-        movups xmm7, [esp+0x70]
-
-        mov al, [ebp-4]
-        mov esp, ebp
-        pop ebp
-        test al, al
-        jnz camright
-
-    camleft:
-        movss xmm0, [edx+0x00001210]
-        subss xmm0, [degrees] // 90 degrees left
-        jmp retcode
-
-    camright:
-        movss xmm0, [edx+0x00001210]
-        addss xmm0, [degrees] // 90 degrees right
-        jmp retcode
-
-    originalcode:
-        movss xmm0, [edx+0x00001210]
-    retcode:
+        call camera_reset_direction_proc
         jmp dword ptr [CameraSettings::camera_reset_continue]
     }
 }
@@ -474,7 +412,7 @@ void CameraSettings::toggle_disable_last_enemy_zoom(bool toggle) {
         install_patch_offset(0x1A4DA, camera_disable_last_enemy_zoom_patch, "\xEB\x50", 2); // jmp
     }
     else {
-        install_patch_offset(0x1A4DA, camera_disable_last_enemy_zoom_patch, "\x75\x50", 2); // jne
+        camera_disable_last_enemy_zoom_patch.reset();
     }
 }
 
@@ -483,7 +421,7 @@ void CameraSettings::toggle_force_last_enemy_zoom(bool toggle) {
         install_patch_offset(0x1A4DA, camera_disable_last_enemy_zoom_patch, "\x90\x90", 2); // nop nop
     }
     else {
-        install_patch_offset(0x1A4DA, camera_disable_last_enemy_zoom_patch, "\x75\x50", 2); // jne
+        camera_disable_last_enemy_zoom_patch.reset();
     }
 }
 
@@ -799,7 +737,7 @@ void CameraSettings::on_config_load(const utility::Config& cfg) {
     camera_fov_in_battle = cfg.get<float>("camera_fov_battle").value_or(0.0f);
     camera_sens_enabled = cfg.get<bool>("increased_camera_sensitivity").value_or(false);
     camera_auto_correct_towards_cam_enabled = cfg.get<bool>("disable_camera_autocorrect_towards_camera").value_or(false);
-    if (camera_auto_correct_towards_cam_enabled) toggle_attack_towards_cam(camera_auto_correct_towards_cam_enabled);
+    toggle_attack_towards_cam(camera_auto_correct_towards_cam_enabled);
     camera_lookdown_enabled = cfg.get<bool>("camera_lookdown").value_or(false);
     if (camera_lookdown_enabled) toggle_camera_lookdown(camera_lookdown_enabled);
     camera_disable_lookdown_enabled = cfg.get<bool>("disable_camera_lookdown").value_or(false);
@@ -807,14 +745,14 @@ void CameraSettings::on_config_load(const utility::Config& cfg) {
     camera_reset_enabled = cfg.get<bool>("camera_reset").value_or(false);
     cam_left = cfg.get<bool>("left_side_reset").value_or(false);
     cam_right = cfg.get<bool>("right_side_reset").value_or(false);
-    disable_last_enemy_zoom = cfg.get<bool>("disable_last_enemy_zoom").value_or(false);
-    if (disable_last_enemy_zoom) toggle_disable_last_enemy_zoom(disable_last_enemy_zoom);
     force_last_enemy_zoom = cfg.get<bool>("force_last_enemy_zoom").value_or(false);
-    if (force_last_enemy_zoom) toggle_force_last_enemy_zoom(force_last_enemy_zoom);
+    disable_last_enemy_zoom = !force_last_enemy_zoom && cfg.get<bool>("disable_last_enemy_zoom").value_or(false);
+    if (force_last_enemy_zoom) toggle_force_last_enemy_zoom(true);
+    else toggle_disable_last_enemy_zoom(disable_last_enemy_zoom);
     pause_camera_enabled = cfg.get<bool>("pause_camera_enabled").value_or(false);
-    if (pause_camera_enabled) toggle_pause_camera(pause_camera_enabled);
+    toggle_pause_camera(pause_camera_enabled);
     camera_lockon_corrects = cfg.get<bool>("camera_lockon_corrects").value_or(false);
-    if (camera_lockon_corrects) toggle_camera_lockon_corrects(camera_lockon_corrects);
+    toggle_camera_lockon_corrects(camera_lockon_corrects);
     disable_boss_camera = cfg.get<bool>("disable_boss_camera").value_or(false);
     if (disable_boss_camera) toggle_boss_camera(disable_boss_camera);
 }

@@ -1,0 +1,89 @@
+# Offline practice. Choose a clip and press Play Macro, or use its shortcut.
+# Only Load Setup and Load Setup + Play apply these starting resources.
+# Settings stay changed after playback. Use the paired clips or the menu to change them.
+[Setup]
+Character Nero
+PlayerHP 100%
+PlayerDT 60%
+Exceed 3
+[/Setup]
+
+# Keep Reset Camera released. If you stop early, Shift+1 turns Hide All HUD off.
+[Ctrl+1][SWITCH] Right then left
+HIDE_HUD ON
+CAMERA_RESET RIGHT
+WAIT 120
+CAMERA_RESET LEFT
+WAIT 120
+HIDE_HUD OFF
+
+[Shift+1][SWITCH] Show HUD
+HIDE_HUD OFF
+
+[Ctrl+2][SWITCH] Nearest side then behind
+CAMERA_RESET AUTO
+WAIT 120
+CAMERA_RESET BACK
+WAIT 120
+
+[Ctrl+3][SWITCH] Training settings on
+FREEZE_ENEMIES ON
+INFINITE_DT ON
+INFINITE_HP PLAYER ON
+INFINITE_HP ENEMY ON
+
+[Shift+3][SWITCH] Training settings off
+FREEZE_ENEMIES OFF
+INFINITE_DT OFF
+INFINITE_HP PLAYER OFF
+INFINITE_HP ENEMY OFF
+
+# The selection does not press Taunt. The next line does.
+[Ctrl+4][Nero] Guitar
+TAUNT_SELECT GUITAR
+TAP TAUNT
+WAIT 120
+
+[Shift+4][Nero] Disable Taunt Select
+TAUNT_SELECT DEFAULT
+
+# Character Switcher must be ready if Dante is not already active.
+[Ctrl+5][SWITCH] Switch to Dante and use Style
+CHARACTER_SWITCH DANTE
+TAP STYLE_ACTION
+WAIT 60
+
+# Start while locked on. With no valid target, this stops without healing.
+[Ctrl+6][SWITCH] Heal only my target
+RESTORE_ENEMY_HP TARGET
+
+[Ctrl+7][SWITCH] Heal all supported enemies
+RESTORE_ENEMY_HP ALL
+
+[Ctrl+8][SWITCH] Reset BP clock only
+RESET_BP_TIMER
+
+[Ctrl+9][Nero] Lock Exceed and halve outgoing damage
+EXCEED_LOCK 3
+DAMAGE_MULTIPLIER 0.5
+
+[Shift+9][SWITCH] Unlock Exceed and disable Damage Multipliers
+EXCEED_LOCK OFF
+DAMAGE_MULTIPLIER OFF
+
+[Ctrl+0][SWITCH] Wide camera
+CAMERA_AUTOCORRECT OFF
+LAST_ENEMY_ZOOM OFF
+CAMERA_DISTANCE 150
+CAMERA_HEIGHT 50
+CAMERA_ANGLE 0.1
+CAMERA_FOV 5
+
+# These are explicit values, not a backup of your previous camera settings.
+[Shift+0][SWITCH] Zero camera offsets
+CAMERA_AUTOCORRECT ON
+LAST_ENEMY_ZOOM DEFAULT
+CAMERA_DISTANCE 0
+CAMERA_HEIGHT 0
+CAMERA_ANGLE 0
+CAMERA_FOV 0

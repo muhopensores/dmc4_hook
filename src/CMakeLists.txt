@@ -388,6 +388,16 @@ set(MODS_SRC
   mods/PhotoMode.cpp
   mods/Macro.hpp
   mods/Macro.cpp
+  mods/MacroHookActions.hpp
+  mods/MacroHookActions.cpp
+  mods/MacroCamera.hpp
+  mods/MacroCamera.cpp
+  mods/MacroRequirements.hpp
+  mods/MacroRequirements.cpp
+  mods/MacroResources.hpp
+  mods/MacroResources.cpp
+  mods/MacroTraining.hpp
+  mods/MacroTraining.cpp
   mods/StageCallback.hpp
   mods/StageCallback.cpp
   mods/Cock.hpp

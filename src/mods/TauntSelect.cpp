@@ -9,6 +9,12 @@ uintptr_t TauntSelect::jmp_ret3 = NULL;
 static int danteSelectedTauntID = 0;
 static int neroSelectedTauntID = 0;
 
+void TauntSelect::select_taunt(bool nero, int id) {
+    // DEFAULT unchecks Taunt Select without replacing the last menu selection.
+    if (id != 0) (nero ? neroSelectedTauntID : danteSelectedTauntID) = id;
+    (nero ? mod_enabled2 : mod_enabled) = id != 0;
+}
+
 const char* danteTauntNames[] = {
 	__("0x00 Idle"),
 	__("0x01 Walk forward"),
