@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <functional>
 #include "utility/Timer.hpp"
 #include "utility/String.hpp"
@@ -33,6 +34,12 @@ public:
 
     InitFunction m_init = []{};
     utility::Timer* m_timer{ nullptr };
+    // For effects shared with other inputs: chat only posts a request. The mod owns the countdown.
+    struct FrameAction {
+        std::atomic<bool> requested{};
+        const utility::Timer* countdown{};
+    };
+    FrameAction* m_frame_action{};
     std::vector<size_t> m_aliases {};
 
     // below are hacks because i dont want to target C++20 with designated initializer lists support

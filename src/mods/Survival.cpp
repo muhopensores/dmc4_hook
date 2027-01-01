@@ -818,9 +818,8 @@ static PowerUpSystem::PowerUpDefinition createQuicksilverPowerUp() {
         200.0f,                     // radius
         0.0f,                       // effectDuration
         []() {                      // onActivate
-            if (!Quicksilver::get_timer()->m_active) {
-                Quicksilver::get_timer()->start();
-                Quicksilver::qs_operator_new();
+            if (const auto* timer = Quicksilver::get_timer(); timer && !timer->m_active) {
+                Quicksilver::start_quicksilver(15.0f);
             }
         },
         [](float dt) {              // onUpdate

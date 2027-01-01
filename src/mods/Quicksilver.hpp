@@ -11,8 +11,6 @@ public:
     static bool mod_enabled_nero;
     static bool mod_enabled_dante;
 
-    static void qs_operator_new();
-    static void on_timer_callback();
     static utility::Timer* get_timer() {
         return m_timer;
     }
@@ -26,6 +24,8 @@ public:
     std::optional<std::string> on_initialize() override;
 
     void on_frame(fmilliseconds& dt) override;
+    void on_stage_start() override;
+    void on_stage_end() override;
     void on_gui_frame(int display) override;
 
     void on_update_input(utility::Input& input) override;
@@ -34,9 +34,5 @@ public:
     void on_config_save(utility::Config& cfg) override;
 
 private:
-    static utility::Timer* m_timer; // i've kept those as ptrs to avoid malloc/free calls
-                           // all the time which would cause memory fragmenation
-                           // not sure how modern c++ handles this shit idk
-    std::size_t m_command;
-    std::size_t m_shorthand;
+    static utility::Timer* m_timer;
 };
